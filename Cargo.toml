@@ -1,0 +1,28 @@
+[package]
+name = "baremcp"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal Rust MCP server: direct local shell, SSH bridge, and basic file ops in one static binary"
+license = "MIT"
+repository = "https://github.com/soyelmismo/baremcp"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "time", "net", "signal", "fs", "sync"] }
+tower-http = { version = "0.6", features = ["cors"] }
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
