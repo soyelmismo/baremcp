@@ -4,10 +4,10 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::mcp::{JsonRpcRequest, JsonRpcResponse, McpServer};
+use super::dispatch::{DispatchBody, dispatch_payload, parse_jsonrpc_payload};
+use crate::mcp::{JsonRpcResponse, McpServer};
 
 pub const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_BATCH_SIZE: usize = 64;
 
 enum ReadLineStatus {
     Eof,
@@ -130,64 +130,18 @@ pub async fn run_stdio_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             continue;
         }
 
-        let payload: Value = match serde_json::from_str(trimmed) {
+        let payload = match parse_jsonrpc_payload(trimmed) {
             Ok(v) => v,
-            Err(e) => {
-                let err = JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {e}"));
-                write_json_line(&mut writer, &err).await?;
+            Err(err_resp) => {
+                write_json_line(&mut writer, &err_resp).await?;
                 continue;
             }
         };
 
-        match payload {
-            Value::Array(items) => {
-                if items.is_empty() {
-                    let err =
-                        JsonRpcResponse::err(Value::Null, -32600, "invalid request: empty batch");
-                    write_json_line(&mut writer, &err).await?;
-                    continue;
-                }
-                if items.len() > MAX_BATCH_SIZE {
-                    let err = JsonRpcResponse::err(
-                        Value::Null,
-                        -32600,
-                        format!("invalid request: batch size exceeds limit of {MAX_BATCH_SIZE}"),
-                    );
-                    write_json_line(&mut writer, &err).await?;
-                    continue;
-                }
-
-                let mut out = Vec::new();
-                for item in items {
-                    match serde_json::from_value::<JsonRpcRequest>(item) {
-                        Ok(req) => {
-                            if let Some(resp) = server.handle_request(req).await {
-                                out.push(resp);
-                            }
-                        }
-                        Err(e) => out.push(JsonRpcResponse::err(
-                            Value::Null,
-                            -32600,
-                            format!("invalid request: {e}"),
-                        )),
-                    }
-                }
-                if !out.is_empty() {
-                    write_json_line(&mut writer, &out).await?;
-                }
-            }
-            single => match serde_json::from_value::<JsonRpcRequest>(single) {
-                Ok(req) => {
-                    if let Some(resp) = server.handle_request(req).await {
-                        write_json_line(&mut writer, &resp).await?;
-                    }
-                }
-                Err(e) => {
-                    let err =
-                        JsonRpcResponse::err(Value::Null, -32600, format!("invalid request: {e}"));
-                    write_json_line(&mut writer, &err).await?;
-                }
-            },
+        match dispatch_payload(&server, payload).await.body {
+            DispatchBody::Empty => {}
+            DispatchBody::Single(resp) => write_json_line(&mut writer, &resp).await?,
+            DispatchBody::Batch(batch) => write_json_line(&mut writer, &batch).await?,
         }
     }
 

@@ -1,27 +1,23 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
-use uuid::Uuid;
 
-use crate::mcp::{JsonRpcRequest, JsonRpcResponse, McpServer};
+use super::dispatch::{DispatchBody, dispatch_payload, is_pure_initialize, parse_jsonrpc_payload};
+use super::session::{SessionStore, is_allowed_origin};
+use crate::mcp::McpServer;
 use crate::oauth::{
     OAuthConfig, constant_time_eq, extract_request_token, oauth_routes, www_authenticate_header,
 };
 
 const SESSION_HEADER: &str = "mcp-session-id";
-const MAX_SESSIONS: usize = 1024;
-const SESSION_TTL: Duration = Duration::from_secs(3600);
-const MAX_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct HttpConfig {
@@ -31,7 +27,7 @@ pub struct HttpConfig {
 
 struct HttpState {
     server: Arc<McpServer>,
-    sessions: RwLock<HashMap<String, Instant>>,
+    sessions: SessionStore,
     token: Option<String>,
     public_url: Option<String>,
     oauth_enabled: bool,
@@ -62,7 +58,7 @@ pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
 
     let state = Arc::new(HttpState {
         server,
-        sessions: RwLock::new(HashMap::new()),
+        sessions: SessionStore::new(),
         token: cfg.token,
         public_url: cfg.public_url,
         oauth_enabled: oauth_active,
@@ -151,72 +147,14 @@ fn check_auth(state: &HttpState, headers: &HeaderMap, uri: &Uri) -> bool {
     constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
-fn extract_origin(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let (scheme, rest) = trimmed.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
+fn check_request_guards(state: &HttpState, headers: &HeaderMap, uri: &Uri) -> Option<Response> {
+    if !check_auth(state, headers, uri) {
+        return Some(unauthorized_response(state));
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
+    if !is_allowed_origin(headers, state.public_url.as_deref(), state.token.is_some()) {
+        return Some(forbidden_origin_response());
     }
-    Some(format!(
-        "{}://{}",
-        scheme.to_ascii_lowercase(),
-        authority.to_ascii_lowercase()
-    ))
-}
-
-fn is_valid_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
-}
-
-fn is_loopback_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
-    let Some(authority) = lower.strip_prefix("http://") else {
-        return false;
-    };
-    if authority.contains(['/', '?', '#', '@']) {
-        return false;
-    }
-    if authority == "localhost" || authority == "127.0.0.1" || authority == "[::1]" {
-        return true;
-    }
-    if let Some(port) = authority.strip_prefix("localhost:") {
-        return is_valid_port(port);
-    }
-    if let Some(port) = authority.strip_prefix("127.0.0.1:") {
-        return is_valid_port(port);
-    }
-    if let Some(port) = authority.strip_prefix("[::1]:") {
-        return is_valid_port(port);
-    }
-    false
-}
-
-fn check_origin(state: &HttpState, headers: &HeaderMap) -> bool {
-    // If auth mode is active and check_auth already succeeded, the request carries a valid token.
-    if state.token.is_some() {
-        return true;
-    }
-    let Some(raw_origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin) = raw_origin.to_str() else {
-        return false;
-    };
-    let trimmed = origin.trim();
-    if is_loopback_origin(trimmed) {
-        return true;
-    }
-    if let Some(public_url) = state.public_url.as_deref()
-        && let Some(expected_origin) = extract_origin(public_url)
-        && trimmed.eq_ignore_ascii_case(&expected_origin)
-    {
-        return true;
-    }
-    false
+    None
 }
 
 fn forbidden_origin_response() -> Response {
@@ -256,49 +194,8 @@ fn session_not_found_response() -> Response {
         .into_response()
 }
 
-fn is_initialize_value(v: &Value) -> bool {
-    v.get("method").and_then(Value::as_str) == Some("initialize")
-}
-
-async fn validate_and_touch_session(state: &HttpState, sid: &str) -> bool {
-    let now = Instant::now();
-    let mut sessions = state.sessions.write().await;
-    if let Some(ts) = sessions.get_mut(sid) {
-        if now.saturating_duration_since(*ts) < SESSION_TTL {
-            *ts = now;
-            return true;
-        }
-        sessions.remove(sid);
-    }
-    false
-}
-
-async fn insert_new_session(state: &HttpState) -> String {
-    let sid = Uuid::new_v4().to_string();
-    let now = Instant::now();
-    let mut sessions = state.sessions.write().await;
-    sessions.retain(|_, ts| now.saturating_duration_since(*ts) < SESSION_TTL);
-    if sessions.len() >= MAX_SESSIONS
-        && let Some(oldest_key) = sessions
-            .iter()
-            .min_by_key(|(_, ts)| **ts)
-            .map(|(k, _)| k.clone())
-    {
-        sessions.remove(&oldest_key);
-    }
-    sessions.insert(sid.clone(), now);
-    sid
-}
-
 async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
-    let now = Instant::now();
-    let sessions = state
-        .sessions
-        .read()
-        .await
-        .values()
-        .filter(|ts| now.saturating_duration_since(**ts) < SESSION_TTL)
-        .count();
+    let sessions = state.sessions.active_count().await;
     Json(json!({
         "status": "ok",
         "name": "baremcp",
@@ -315,11 +212,8 @@ async fn mcp_get_handler(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if !check_auth(&state, &headers, &uri) {
-        return unauthorized_response(&state);
-    }
-    if !check_origin(&state, &headers) {
-        return forbidden_origin_response();
+    if let Some(resp) = check_request_guards(&state, &headers, &uri) {
+        return resp;
     }
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
@@ -329,14 +223,11 @@ async fn mcp_delete_handler(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if !check_auth(&state, &headers, &uri) {
-        return unauthorized_response(&state);
-    }
-    if !check_origin(&state, &headers) {
-        return forbidden_origin_response();
+    if let Some(resp) = check_request_guards(&state, &headers, &uri) {
+        return resp;
     }
     if let Some(sid) = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
-        state.sessions.write().await.remove(sid);
+        state.sessions.remove(sid).await;
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -347,132 +238,44 @@ async fn mcp_post_handler(
     uri: Uri,
     body: String,
 ) -> Response {
-    if !check_auth(&state, &headers, &uri) {
-        return unauthorized_response(&state);
-    }
-    if !check_origin(&state, &headers) {
-        return forbidden_origin_response();
+    if let Some(resp) = check_request_guards(&state, &headers, &uri) {
+        return resp;
     }
 
-    let payload: Value = match serde_json::from_str(&body) {
+    let payload = match parse_jsonrpc_payload(&body) {
         Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(JsonRpcResponse::err(
-                    Value::Null,
-                    -32700,
-                    format!("parse error: {e}"),
-                )),
-            )
-                .into_response();
-        }
+        Err(err_resp) => return (StatusCode::BAD_REQUEST, Json(err_resp)).into_response(),
     };
-
-    if let Value::Array(ref items) = payload {
-        if items.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(JsonRpcResponse::err(
-                    Value::Null,
-                    -32600,
-                    "invalid request: empty batch",
-                )),
-            )
-                .into_response();
-        }
-        if items.len() > MAX_BATCH_SIZE {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(JsonRpcResponse::err(
-                    Value::Null,
-                    -32600,
-                    format!("invalid request: batch size exceeds limit of {MAX_BATCH_SIZE}"),
-                )),
-            )
-                .into_response();
-        }
-    }
 
     let incoming_sid = headers
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let is_pure_initialize = match &payload {
-        Value::Array(items) => items.iter().all(is_initialize_value),
-        single => is_initialize_value(single),
-    };
-
     let mut validated_sid = false;
-    if !is_pure_initialize && let Some(ref sid) = incoming_sid {
-        if !validate_and_touch_session(&state, sid).await {
+    if !is_pure_initialize(&payload)
+        && let Some(ref sid) = incoming_sid
+    {
+        if !state.sessions.validate_and_touch(sid).await {
             return session_not_found_response();
         }
         validated_sid = true;
     }
 
-    let (responses, is_batch, init_succeeded) = match payload {
-        Value::Array(items) => {
-            let mut out = Vec::new();
-            let mut init_ok = false;
-            for item in items {
-                match serde_json::from_value::<JsonRpcRequest>(item) {
-                    Ok(req) => {
-                        let is_init = req.method == "initialize";
-                        if let Some(r) = state.server.handle_request(req).await {
-                            if is_init && r.result.is_some() && r.error.is_none() {
-                                init_ok = true;
-                            }
-                            out.push(r);
-                        }
-                    }
-                    Err(e) => out.push(JsonRpcResponse::err(
-                        Value::Null,
-                        -32600,
-                        format!("invalid request: {e}"),
-                    )),
-                }
-            }
-            (out, true, init_ok)
-        }
-        single => match serde_json::from_value::<JsonRpcRequest>(single) {
-            Ok(req) => {
-                let is_init = req.method == "initialize";
-                let r = state.server.handle_request(req).await;
-                let init_ok = is_init
-                    && r.as_ref()
-                        .is_some_and(|resp| resp.result.is_some() && resp.error.is_none());
-                (r.into_iter().collect(), false, init_ok)
-            }
-            Err(e) => (
-                vec![JsonRpcResponse::err(
-                    Value::Null,
-                    -32600,
-                    format!("invalid request: {e}"),
-                )],
-                false,
-                false,
-            ),
-        },
-    };
+    let outcome = dispatch_payload(&state.server, payload).await;
 
-    let session_id = if init_succeeded {
-        Some(insert_new_session(&state).await)
+    let session_id = if outcome.init_succeeded {
+        Some(state.sessions.insert_new().await)
     } else if validated_sid {
         incoming_sid
     } else {
         None
     };
 
-    let mut resp = if responses.is_empty() {
-        StatusCode::ACCEPTED.into_response()
-    } else if is_batch {
-        (StatusCode::OK, Json(responses)).into_response()
-    } else if let Some(first) = responses.into_iter().next() {
-        (StatusCode::OK, Json(first)).into_response()
-    } else {
-        StatusCode::ACCEPTED.into_response()
+    let mut resp = match outcome.body {
+        DispatchBody::Empty => StatusCode::ACCEPTED.into_response(),
+        DispatchBody::Single(single) => (StatusCode::OK, Json(single)).into_response(),
+        DispatchBody::Batch(batch) => (StatusCode::OK, Json(batch)).into_response(),
     };
 
     if let Some(sid) = session_id
