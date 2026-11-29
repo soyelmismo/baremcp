@@ -1,19 +1,204 @@
+# .github/workflows/ci.yml — unified strict CI/CD pipeline for baremcp.
+#
+# Gates:
+#   1. msrv            — verifies declared rust-version + cargo check --locked
+#   2. rust-checks     — toolchain sync + fmt + clippy (-D warnings) + test --locked
+#   3. cargo-deny      — advisories (RUSTSEC), bans (no duplicates), licenses, sources
+#   4. coverage        — cargo-llvm-cov lcov.info artifact
+#   5. prepare-version — computes next SemVer tag from Conventional Commits (main only)
+#   6. release         — builds static linux-x86_64 musl binary, tags vX.Y.Z, publishes Release
+
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Keep in sync with rust-toolchain.toml; rust-checks verifies equality.
+  RUST_TOOLCHAIN: '1.97.1'
 
 jobs:
-  check:
+  msrv:
+    name: Rust MSRV 1.96
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+          toolchain: '1.96.0'
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: msrv-1.96.0
+      - name: Verify declared MSRV
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          with open('Cargo.toml', 'rb') as manifest:
+              assert tomllib.load(manifest)['package']['rust-version'] == '1.96'
+          PY
+      - name: Check locked crate on MSRV
+        run: cargo +1.96.0 check --all-targets --locked
+
+  rust-checks:
+    name: Rust fmt + clippy + test
+    runs-on: ubuntu-latest
+    needs: [msrv]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify pinned Rust toolchain
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          with open('rust-toolchain.toml', 'rb') as toolchain:
+              assert tomllib.load(toolchain)['toolchain']['channel'] == os.environ['RUST_TOOLCHAIN']
+          PY
+      - name: Install pinned Rust toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt,clippy
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --all-targets --locked
+
+  cargo-deny:
+    name: Cargo Deny (advisories, bans, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+
+  coverage:
+    name: Rust Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    needs: [rust-checks]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@9299c56f1fb893650f348425bb02c3acf492ebd2 # cargo-llvm-cov, pinned
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Generate code coverage
+        run: cargo llvm-cov --locked --lcov --output-path lcov.info
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 7
+
+  prepare-version:
+    name: Compute next SemVer tag
+    runs-on: ubuntu-latest
+    needs: [msrv, rust-checks, cargo-deny]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    outputs:
+      should_release: ${{ steps.calc.outputs.should_release }}
+      tag: ${{ steps.calc.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Calculate next SemVer tag
+        id: calc
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git describe --exact-match --tags HEAD >/dev/null 2>&1; then
+            echo "HEAD is already tagged; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LAST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+          if [ -z "$LAST_TAG" ]; then
+            NEXT_TAG="v0.1.0"
+          else
+            COMMITS=$(git log "${LAST_TAG}..HEAD" --format="%s%n%b")
+            if [ -z "$COMMITS" ]; then
+              echo "No commits since ${LAST_TAG}; skipping."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            VER="${LAST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+
+            if echo "$COMMITS" | grep -Eq 'BREAKING CHANGE|^[a-z]+(\([^)]+\))?!:'; then
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+            elif echo "$COMMITS" | grep -Eq '^feat(\([^)]+\))?:'; then
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          echo "Next SemVer tag: ${NEXT_TAG}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build static binary & publish Release
+    runs-on: ubuntu-latest
+    needs: [prepare-version]
+    if: needs.prepare-version.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static Linux x86_64 binary
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/baremcp dist/baremcp-linux-x86_64
+          (cd dist && sha256sum baremcp-linux-x86_64 > SHA256SUMS.txt)
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" \
+            dist/baremcp-linux-x86_64 \
+            dist/SHA256SUMS.txt \
+            --title "baremcp $TAG" \
+            --generate-notes
