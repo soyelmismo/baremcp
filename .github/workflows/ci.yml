@@ -6,7 +6,8 @@
 #   3. cargo-deny      — advisories (RUSTSEC), bans (no duplicates), licenses, sources
 #   4. coverage        — cargo-llvm-cov lcov.info artifact
 #   5. prepare-version — computes next SemVer tag from Conventional Commits (main only)
-#   6. release         — builds static linux-x86_64 musl binary, tags vX.Y.Z, publishes Release
+#   6. build           — multi-platform release matrix (linux x86_64 musl/gnu, linux arm64, windows x86_64)
+#   7. release         — tags vX.Y.Z, generates SHA256SUMS.txt, publishes GitHub Release
 
 name: CI
 
@@ -168,10 +169,83 @@ jobs:
           echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
 
-  release:
-    name: Build static binary & publish Release
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.asset }}
     needs: [prepare-version]
+    if: needs.prepare-version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            os_family: linux
+            apt_pkg: musl-tools
+            asset: baremcp-linux-x86_64
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            os_family: linux
+            asset: baremcp-linux-x86_64-gnu
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-latest
+            os_family: linux
+            apt_pkg: gcc-aarch64-linux-gnu
+            cross_cc: aarch64-linux-gnu-gcc
+            asset: baremcp-linux-arm64
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            os_family: windows
+            asset: baremcp-windows-x86_64.exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust toolchain + target
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install Linux build dependencies
+        if: matrix.apt_pkg != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt_pkg }}
+      - name: Configure Linux cross-linker env
+        if: matrix.cross_cc != ''
+        run: |
+          TARGET_UPPER="$(printf '%s' '${{ matrix.target }}' | tr '[:lower:]-' '[:upper:]_')"
+          {
+            echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.cross_cc }}"
+            echo "CC_${{ matrix.target }}=${{ matrix.cross_cc }}"
+          } >> "$GITHUB_ENV"
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Stage release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ matrix.os_family }}" = "windows" ]; then
+            cp "target/${{ matrix.target }}/release/baremcp.exe" "dist/${{ matrix.asset }}"
+          else
+            cp "target/${{ matrix.target }}/release/baremcp" "dist/${{ matrix.asset }}"
+          fi
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Tag & publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare-version, build]
     if: needs.prepare-version.outputs.should_release == 'true'
     permissions:
       contents: write
@@ -179,30 +253,29 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+      - name: Download all release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build static Linux x86_64 binary
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
         run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl
-          mkdir -p dist
-          cp target/x86_64-unknown-linux-musl/release/baremcp dist/baremcp-linux-x86_64
-          (cd dist && sha256sum baremcp-linux-x86_64 > SHA256SUMS.txt)
+          set -euo pipefail
+          (cd dist && sha256sum baremcp-* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
       - name: Create tag and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-version.outputs.tag }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "Release $TAG"
           git push origin "$TAG"
           gh release create "$TAG" \
-            dist/baremcp-linux-x86_64 \
+            dist/baremcp-* \
             dist/SHA256SUMS.txt \
             --title "baremcp $TAG" \
             --generate-notes
