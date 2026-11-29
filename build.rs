@@ -64,21 +64,20 @@ fn strip_comments_and_strings(line: &str, state: &mut ScanState) -> String {
             i += 2;
             continue;
         }
-        let raw_prefix_len =
-            if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
-                if bytes[i] == b'r' {
-                    Some(1)
-                } else if (bytes[i] == b'b' || bytes[i] == b'c')
-                    && i + 1 < len
-                    && bytes[i + 1] == b'r'
-                {
-                    Some(2)
-                } else {
-                    None
-                }
+        let raw_prefix_len = if i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+        {
+            if bytes[i] == b'r' {
+                Some(1)
+            } else if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r'
+            {
+                Some(2)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         if let Some(prefix_len) = raw_prefix_len {
             let mut j = i + prefix_len;
             while j < len && bytes[j] == b'#' {
