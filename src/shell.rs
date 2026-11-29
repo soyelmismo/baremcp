@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -58,15 +57,6 @@ pub fn build_stdin_script(
         script.push('\n');
     }
     script
-}
-
-pub fn resolve_local_path(default_cwd: &Path, path: &str) -> PathBuf {
-    let p = Path::new(path);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        default_cwd.join(p)
-    }
 }
 
 pub async fn read_capped<R: AsyncRead + Unpin>(
