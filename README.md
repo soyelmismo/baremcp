@@ -1,16 +1,17 @@
 # baremcp
 
-Minimal Rust MCP server: direct local shell and SSH terminal bridge in a single static binary.
+Minimal Rust MCP server: direct local shell, SSH terminal bridge, and built-in OAuth 2.1 in a single static binary.
 
-Replaces multi-server MCP stacks (unified proxies, allowlist-restricted shell wrappers, Node.js filesystem servers) with one small binary exposing **Streamable HTTP** (`/mcp`, `/health`) and **stdio** transports.
+Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`, `server-filesystem`) so only **Nginx** and **`baremcp`** need to run.
 
 ## Features
 
 - **Direct shell execution (`exec`)**: runs commands via `bash -l -s` locally or `ssh <host> bash -l -s` remotely, piping the command over `stdin` so pipes (`|`), redirects (`>`), `&&`, subshells, and heredocs work natively without quoting issues.
 - **Multi-host over SSH**: pass `host: "local"` (default) or any `user@host` / `~/.ssh/config` alias.
 - **Host discovery (`list_hosts`)**: lists `"local"` plus concrete `Host` aliases parsed from `~/.ssh/config`.
+- **Built-in OAuth 2.1 + API Key Auth**: when `--token` (`BAREMCP_TOKEN`) and `--public-url` (`BAREMCP_PUBLIC_URL`) are set, serves RFC 9728 / RFC 8414 discovery, RFC 7591 `/oauth/register`, PKCE (`S256`/`plain`) `/oauth/authorize`, and `/oauth/token` (`authorization_code` + `refresh_token`), plus `WWW-Authenticate` on `401`.
 - **Two transports**:
-  - **Streamable HTTP** (`POST /mcp`, `DELETE /mcp`, `GET /health`) with `Mcp-Session-Id`, CORS, and optional `--token` Bearer auth.
+  - **Streamable HTTP** (`POST /mcp`, `DELETE /mcp`, `GET /health`) with `Mcp-Session-Id`, CORS, and auth (`Authorization: Bearer`, `x-api-key`, `?token=`, `?api_key=`).
   - **Stdio** (`--stdio`) for local MCP clients.
 - **Built-in guardrails**: configurable timeout per command (`timeout_secs`) and output size cap (`--max-output-bytes`).
 
@@ -23,17 +24,15 @@ cp target/release/baremcp ~/.local/bin/baremcp
 
 ## Usage
 
-### Streamable HTTP (default)
+### Streamable HTTP with OAuth 2.1 (behind Nginx)
 
 ```bash
-baremcp --bind 0.0.0.0:8010 --cwd "$HOME"
+BAREMCP_TOKEN="<your-api-key>" \
+BAREMCP_PUBLIC_URL="https://mcp.listo.click" \
+baremcp --bind 127.0.0.1:8010 --cwd "$HOME"
 ```
 
-Optional Bearer token authentication:
-
-```bash
-BAREMCP_TOKEN="secret" baremcp --bind 0.0.0.0:8010
-```
+See `nginx/mcp.listo.click.conf` for a minimal passthrough Nginx vhost (no hardcoded secrets, no separate OAuth port).
 
 ### Stdio
 
@@ -44,6 +43,9 @@ baremcp --stdio --cwd "$HOME"
 ### Systemd User Service
 
 ```bash
+mkdir -p ~/.config/baremcp
+printf 'BAREMCP_TOKEN=<your-api-key>\n' > ~/.config/baremcp/env
+chmod 600 ~/.config/baremcp/env
 cp systemd/baremcp.service ~/.config/systemd/user/baremcp.service
 systemctl --user daemon-reload
 systemctl --user enable --now baremcp.service

@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use baremcp::executor::ExecConfig;
 use baremcp::mcp::McpServer;
-use baremcp::transport;
+use baremcp::transport::{self, HttpConfig};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "baremcp",
     version,
-    about = "Minimal Rust MCP server: direct local shell and SSH terminal bridge"
+    about = "Minimal Rust MCP server: direct local shell, SSH terminal bridge, and built-in OAuth 2.1"
 )]
 struct Cli {
     /// Run over stdio instead of Streamable HTTP
@@ -34,9 +34,13 @@ struct Cli {
     #[arg(long, env = "BAREMCP_MAX_OUTPUT_BYTES", default_value_t = 262_144)]
     max_output_bytes: usize,
 
-    /// Optional Bearer token required for HTTP requests to /mcp
+    /// Optional API key / Bearer token required for HTTP requests to /mcp
     #[arg(long, env = "BAREMCP_TOKEN")]
     token: Option<String>,
+
+    /// Public base URL (e.g. https://mcp.listo.click) to enable built-in OAuth 2.1 discovery and endpoints
+    #[arg(long, env = "BAREMCP_PUBLIC_URL")]
+    public_url: Option<String>,
 }
 
 fn default_cwd() -> PathBuf {
@@ -62,7 +66,15 @@ async fn main() {
     let res = if cli.stdio {
         transport::run_stdio(server).await
     } else {
-        transport::run_http(server, cli.bind, cli.token).await
+        transport::run_http(
+            server,
+            cli.bind,
+            HttpConfig {
+                token: cli.token,
+                public_url: cli.public_url,
+            },
+        )
+        .await
     };
 
     if let Err(e) = res {

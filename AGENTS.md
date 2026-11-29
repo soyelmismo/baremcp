@@ -17,6 +17,7 @@ Directivas arquitectónicas, guardas de compilación y estándares de calidad ob
 baremcp/
 ├── build.rs                # Guardas en compile-time sobre src/
 ├── Cargo.toml              # Lints estrictos (unsafe_code = forbid) y perfil release mínimo
+├── nginx/                  # Plantilla mínima de proxy reverso passthrough
 ├── systemd/baremcp.service # Plantilla systemd user unit
 ├── src/
 │   ├── lib.rs              # Superficie pública reutilizable del crate
@@ -24,18 +25,19 @@ baremcp/
 │   ├── shell.rs            # Primitivos puros: quoting, script stdin, lectura acotada
 │   ├── executor.rs         # Ejecución local (bash -l -s) y remota (ssh) con timeout
 │   ├── hosts.rs            # Descubrimiento de alias en ~/.ssh/config
+│   ├── oauth.rs            # OAuth 2.1 (RFC 9728/8414/7591, PKCE S256) y auth helpers
 │   ├── tools.rs            # Esquemas JSON y dispatch de herramientas MCP
 │   ├── mcp.rs              # Manejador JSON-RPC 2.0 / MCP agnóstico de transporte
 │   └── transport/
 │       ├── mod.rs          # Reexportación de transportes
 │       ├── stdio.rs        # Transporte stdio línea por línea
-│       └── http.rs         # Transporte Streamable HTTP (/mcp, /health, Mcp-Session-Id)
+│       └── http.rs         # Transporte Streamable HTTP (/mcp, /health, OAuth, auth)
 └── tests/                  # Toda la suite de pruebas (100% offline)
 ```
 
 ### Reglas de frontera:
 - `mcp.rs`, `tools.rs`, `executor.rs`, `hosts.rs` y `shell.rs` no dependen de `axum` ni de HTTP.
-- `transport/` solo adapta I/O (HTTP o stdio) hacia `McpServer::handle_request`.
+- `oauth.rs` y `transport/` solo adaptan HTTP/OAuth/stdio hacia `McpServer::handle_request`.
 - `cargo test` debe ejecutarse 100% offline sin depender de hosts SSH externos.
 
 ## 3. Guardas Obligatorias en `build.rs`

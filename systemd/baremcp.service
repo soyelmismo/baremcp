@@ -1,5 +1,5 @@
 [Unit]
-Description=baremcp - Minimal Rust MCP Server (Shell + SSH)
+Description=baremcp - Minimal Rust MCP Server (Shell + SSH + OAuth 2.1)
 After=network.target network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -8,7 +8,11 @@ StartLimitIntervalSec=0
 Type=simple
 WorkingDirectory=%h
 Environment="PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=%h/.local/bin/baremcp --bind 0.0.0.0:8010 --cwd %h
+Environment="BAREMCP_BIND=127.0.0.1:8010"
+Environment="BAREMCP_PUBLIC_URL=https://mcp.listo.click"
+# Store BAREMCP_TOKEN in ~/.config/baremcp/env (chmod 600)
+EnvironmentFile=-%h/.config/baremcp/env
+ExecStart=%h/.local/bin/baremcp --cwd %h
 Restart=always
 RestartSec=2s
 KillMode=control-group
