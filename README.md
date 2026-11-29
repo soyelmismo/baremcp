@@ -4,20 +4,28 @@ Minimal Rust MCP server: direct local shell, SSH terminal bridge, and built-in O
 
 Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`, `server-filesystem`) so only **Nginx** and **`baremcp`** need to run.
 
+> **Deploying with an AI agent?** Hand [`AGENTS.md`](AGENTS.md) to your agent — it contains a concise, end-to-end deployment runbook (architecture detection, secure token generation, systemd setup, Nginx reverse proxy, firewall & external verification).
+
 ## Features
 
 - **Direct shell execution (`exec`)**: runs commands via `bash -l -s` locally or `ssh <host> bash -l -s` remotely, piping the command over `stdin` so pipes (`|`), redirects (`>`), `&&`, subshells, and heredocs work natively without quoting issues.
-- **Hardened multi-host SSH**: built-in `ControlMaster=auto` (`ControlPersist=300` in private `0700` socket dir), TCP/SSH keepalives (`ServerAliveInterval=15`), `StrictHostKeyChecking=accept-new`, and strict host validation.
+- **Hardened multi-host SSH**: built-in `ControlMaster` multiplexing (`-O check` + `ControlPersist=300` in private `0700` socket dir), TCP/SSH keepalives (`ServerAliveInterval=15`), `StrictHostKeyChecking=accept-new`, and strict host validation.
 - **Host discovery (`list_hosts`)**: lists `"local"` plus concrete `Host` aliases parsed from `~/.ssh/config`.
-- **Built-in OAuth 2.1 + API Key Auth**: when `--token` (`BAREMCP_TOKEN`) and `--public-url` (`BAREMCP_PUBLIC_URL`) are set, serves RFC 9728 / RFC 8414 discovery, RFC 7591 `/oauth/register`, PKCE (`S256`/`plain`) `/oauth/authorize`, and `/oauth/token` (`authorization_code` + `refresh_token`), plus `WWW-Authenticate` on `401`.
+- **Built-in OAuth 2.1 + API Key Auth**: when `--token` (`BAREMCP_TOKEN`) and `--public-url` (`BAREMCP_PUBLIC_URL`) are set, serves RFC 9728 / RFC 8414 discovery, RFC 7591 `/oauth/register`, PKCE `S256` `/oauth/authorize` (with CSRF + owner token confirmation), and `/oauth/token` (`authorization_code` + rotating `refresh_token`), plus `WWW-Authenticate` on `401`.
 - **Two transports**:
-  - **Streamable HTTP** (`POST /mcp`, `DELETE /mcp`, `GET /health`) with `Mcp-Session-Id`, CORS, and auth (`Authorization: Bearer`, `x-api-key`, `?token=`, `?api_key=`).
-  - **Stdio** (`--stdio`) for local MCP clients.
-- **Built-in guardrails**: configurable timeout per command (`timeout_secs`) and output size cap (`--max-output-bytes`).
+  - **Streamable HTTP** (`POST /mcp`, `DELETE /mcp`, `GET /health`) with `Mcp-Session-Id`, Origin validation, and auth (`Authorization: Bearer`, `x-api-key`, `?token=`, `?api_key=`).
+  - **Stdio** (`--stdio`) with bounded line reading and JSON-RPC 2.0 batch support.
 
 ## Install
 
-### From GitHub Releases (static Linux x86_64 binary)
+### From GitHub Releases
+
+| Platform | Binary |
+| --- | --- |
+| Linux `x86_64` (static musl) | `baremcp-linux-x86_64` |
+| Linux `x86_64` (glibc) | `baremcp-linux-x86_64-gnu` |
+| Linux `aarch64` / `arm64` | `baremcp-linux-arm64` |
+| Windows `x86_64` | `baremcp-windows-x86_64.exe` |
 
 ```bash
 curl -fsSL https://github.com/soyelmismo/baremcp/releases/latest/download/baremcp-linux-x86_64 \
@@ -28,7 +36,7 @@ chmod +x ~/.local/bin/baremcp
 ### Build from source
 
 ```bash
-cargo build --release
+cargo build --release --locked
 install -m 755 target/release/baremcp ~/.local/bin/baremcp
 ```
 
@@ -37,7 +45,7 @@ install -m 755 target/release/baremcp ~/.local/bin/baremcp
 ### Streamable HTTP with OAuth 2.1 (behind Nginx)
 
 ```bash
-BAREMCP_TOKEN="<your-api-key>" \
+BAREMCP_TOKEN="$(openssl rand -hex 32)" \
 BAREMCP_PUBLIC_URL="https://mcp.listo.click" \
 baremcp --bind 127.0.0.1:8010 --cwd "$HOME"
 ```
@@ -54,7 +62,7 @@ baremcp --stdio --cwd "$HOME"
 
 ```bash
 mkdir -p ~/.config/baremcp
-printf 'BAREMCP_TOKEN=<your-api-key>\n' > ~/.config/baremcp/env
+printf 'BAREMCP_TOKEN=%s\n' "$(openssl rand -hex 32)" > ~/.config/baremcp/env
 chmod 600 ~/.config/baremcp/env
 cp systemd/baremcp.service ~/.config/systemd/user/baremcp.service
 systemctl --user daemon-reload

@@ -1,75 +1,67 @@
-# AGENTS.md — Guía de Ingeniería y Calidad de Código para baremcp
+# AGENTS.md — baremcp Agent Deployment & Engineering Guide
 
-Directivas arquitectónicas, guardas de compilación y estándares de calidad obligatorios para cualquier agente o desarrollador que opere en **baremcp**.
+## Part 1: Automated Deployment Runbook (For AI Agents)
 
-## 1. Filosofía de Trabajo
+If a user hands you this file to deploy **baremcp** on their server or workstation, follow these steps end-to-end without leaving the server exposed or unverified:
 
-1. **Zero-Chat & Máximo SNR:** Emitir código limpio, parches exactos y respuestas técnicas de alta densidad. Cero texto de relleno.
-2. **Jerarquía Lazy de Implementación:**
-   `Stdlib > Reusar módulos/helpers locales > API nativa > Dependencia actual > Código mínimo`
-3. **Causa Raíz:** Corregir siempre el diseño de tipos o la función base. Prohibido parchar síntomas locales.
-4. **Cero Dependencias Inútiles:** No añadir crates a `Cargo.toml` sin justificación crítica.
-5. **Terminal Pura y Archivos Minimalistas:** Sin tools redundantes de gestión de archivos; todo se resuelve sobre una terminal sólida (`exec` + `list_hosts`). Cada archivo en `src/` tiene una sola responsabilidad clara y se expone vía `src/lib.rs`.
+### 1. Detect Architecture & Download the Prebuilt Binary
+1. Check OS and CPU architecture (`uname -s`, `uname -m`).
+2. Download the matching binary and checksums from the latest GitHub Release (`https://github.com/soyelmismo/baremcp/releases/latest/download/`):
+   - Linux `x86_64` (static musl, works on Arch/Debian/Ubuntu/Alpine): `baremcp-linux-x86_64`
+   - Linux `x86_64` (glibc): `baremcp-linux-x86_64-gnu`
+   - Linux `aarch64` / `arm64`: `baremcp-linux-arm64`
+   - Windows `x86_64`: `baremcp-windows-x86_64.exe`
+3. Verify the binary against `SHA256SUMS.txt` (`sha256sum -c`). If no prebuilt binary matches the host platform, fall back to building from source (`cargo build --release --locked`).
+4. Install it to `~/.local/bin/baremcp` (or `/usr/local/bin/baremcp` for a root/system service) with `chmod 755`.
 
-## 2. Mapa del Proyecto y Fronteras
+### 2. Generate a Secure Token & Configure the Service
+1. Generate a 256-bit random API key using `openssl rand -hex 32` (never reuse weak passwords or hardcode tokens in configs).
+2. Store it in a private environment file (`~/.config/baremcp/env` or `/etc/baremcp/env`) with `chmod 600`:
+   ```env
+   BAREMCP_TOKEN=<generated-hex-token>
+   ```
+3. Install `systemd/baremcp.service` (user unit under `~/.config/systemd/user/` or system unit under `/etc/systemd/system/`):
+   - Bind to `127.0.0.1:8010` (keep port `8010` loopback-only behind Nginx, or bind to a private Tailscale/WireGuard IP only if Nginx runs on another host).
+   - Set `BAREMCP_PUBLIC_URL=https://<user-domain>` so built-in OAuth 2.1 discovery and `WWW-Authenticate` work automatically.
+   - Keep `EnvironmentFile=` **without** a leading `-` so the service fails closed if the secret file is missing.
+4. Enable and start the service, then verify `curl -fsS http://127.0.0.1:8010/health` returns `{"status":"ok","oauth":true,...}`.
 
-```text
-baremcp/
-├── build.rs                # Guardas en compile-time sobre src/ (multilínea + whitespace)
-├── Cargo.toml              # Lints estrictos (unsafe_code = forbid), MSRV 1.96 y release mínimo
-├── deny.toml               # Políticas cargo-deny (RUSTSEC, licencias, 0 duplicados)
-├── rust-toolchain.toml     # Toolchain fijado en sincronía con CI
-├── nginx/                  # Plantilla mínima de proxy reverso passthrough
-├── systemd/baremcp.service # Plantilla systemd user unit (fail-closed)
-├── src/
-│   ├── lib.rs              # Superficie pública reutilizable del crate
-│   ├── main.rs             # CLI delgado (clap) -> stdio o Streamable HTTP fail-closed
-│   ├── shell.rs            # Primitivos puros: validación SSH, socket 0700, quoting, lectura UTF-8 acotada
-│   ├── executor.rs         # Ejecución local (bash -l -s) y remota (ssh ControlMaster) con process_group y deadline
-│   ├── hosts.rs            # Descubrimiento validado de alias en ~/.ssh/config
-│   ├── tools.rs            # Esquemas JSON estrictos y dispatch de herramientas MCP
-│   ├── mcp.rs              # Manejador JSON-RPC 2.0 / MCP agnóstico de transporte
-│   ├── oauth/
-│   │   ├── mod.rs          # Reexportación pública de OAuth 2.1
-│   │   ├── crypto.rs       # PKCE S256, constant_time_eq, base64url, redirect_uri, HTML escape
-│   │   ├── state.rs        # Estado acotado en memoria con TTL y evicción (codes, csrf, clients, refresh)
-│   │   └── handlers.rs     # Endpoints RFC 9728/8414/7591, /oauth/authorize (CSRF + owner_token), /oauth/token
-│   └── transport/
-│       ├── mod.rs          # Reexportación pública de transportes
-│       ├── dispatch.rs     # Despacho JSON-RPC 2.0 compartido (single + batch acotado)
-│       ├── session.rs      # SessionStore con TTL/evicción y validación de Origin
-│       ├── stdio.rs        # Transporte stdio con lectura de línea acotada
-│       └── http.rs         # Transporte Streamable HTTP (/mcp, /health, OAuth, auth)
-└── tests/                  # Toda la suite de pruebas y contratos (100% offline)
-```
+### 3. Locate Nginx & Configure the Reverse Proxy
+1. Locate the active Nginx installation and vhost directory on the host (check `/etc/nginx/sites-enabled`, `/etc/nginx/conf.d`, `/containers/config/nginx`, or running Docker/Podman Nginx containers).
+2. Create or update the HTTPS vhost using `nginx/mcp.listo.click.conf` as a template:
+   - Single `location /` passthrough to `http://127.0.0.1:8010` (no separate OAuth port, no hardcoded tokens or auth `if` blocks in Nginx — `baremcp` handles OAuth 2.1 and token verification).
+   - Keep `proxy_buffering off`, `proxy_http_version 1.1`, `client_max_body_size 2m`, and `proxy_read_timeout 86400s`.
+   - Reuse the host's existing TLS certificate (or issue one via Certbot/ACME if missing).
+3. Test the config (`nginx -t`) and reload Nginx cleanly.
 
-### Reglas de frontera:
-- `mcp.rs`, `tools.rs`, `executor.rs`, `hosts.rs` y `shell.rs` no dependen de `axum` ni de HTTP.
-- `oauth/` y `transport/` solo adaptan HTTP/OAuth/stdio hacia `McpServer::handle_request`.
-- `cargo test` debe ejecutarse 100% offline sin depender de hosts SSH externos.
+### 4. Verify Ports, Firewall & External Reachability
+1. Check host firewall rules (`ufw`, `firewalld`, `nftables`/`iptables`) to ensure the public HTTPS port (`443` or the user's chosen external port) is allowed while `8010` is **not** exposed to the public internet.
+2. Test the live endpoint from outside (or via the public domain `https://<domain>`):
+   - `GET https://<domain>/health` → `200 OK`
+   - `GET https://<domain>/.well-known/oauth-protected-resource` → `200 OK`
+   - `POST https://<domain>/mcp` (no token) → `401 Unauthorized` with `WWW-Authenticate`
+   - `POST https://<domain>/mcp` (`{"jsonrpc":"2.0","id":1,"method":"initialize"}` with `Authorization: Bearer <token>`) → `200 OK`
 
-## 3. Guardas Obligatorias en `build.rs`
+### 5. Final Handoff to the User
+After verification succeeds (or if an external network boundary blocks reachability), report clearly to the user:
+1. **Ready-to-use MCP URL:** `https://<domain>/mcp` and the path to the secret file holding `BAREMCP_TOKEN`.
+2. **How to add more SSH hosts:**
+   - Add a `Host <alias>` block (`HostName`, `User`, `IdentityFile`, optional `Port`) to `~/.ssh/config` on the machine running `baremcp`.
+   - Copy the machine's SSH public key (`~/.ssh/id_ed25519.pub`) to `~/.ssh/authorized_keys` on each target machine.
+   - `baremcp` will automatically discover every alias via `list_hosts` and multiplex connections via `ControlMaster`.
+3. **Ports & external access (if blocked outside the host):**
+   - Tell the user exactly which upstream firewall rule to open: allow inbound **TCP 443** (HTTPS) on their cloud security group (OCI/AWS/GCP/Hetzner) or router port-forward to Nginx, and keep **TCP 8010** closed externally. If deploying privately over Tailscale/WireGuard, note the required Tailscale ACL / Serve rule instead.
 
-`build.rs` inspecciona cada archivo `.rs` dentro de `src/` en tiempo de compilación (incluyendo análisis multilínea/normalizado) y falla el build si detecta:
-- `.unwrap()` o `.expect(` en `src/`.
-- `allow(dead_code)`, `allow(unused_imports)` o `allow(clippy::too_many_arguments)`.
-- `unbounded_channel` o `static mut`.
-- `#[cfg(test)]`, tests inline (`#[test]`, `#[tokio::test]`, `mod tests { ... }`) o archivos `*_test.rs` / `tests.rs` dentro de `src/`. Todas las pruebas viven en `tests/`.
+---
 
-## 4. Directivas de Rust Moderno (Edition 2024)
+## Part 2: Engineering & Code Quality Rules (For Contributors)
 
-- **Primitivos nativos:** usar `std::sync::LazyLock` / `OnceLock`, `let-else`, cadenas `if let ... && ...`, `is_some_and`, `split_once`.
-- **Cero `unsafe`:** `unsafe_code = "forbid"` en `Cargo.toml`.
-- **Seguridad UTF-8 y memoria:** nunca indexar `&str[..n]` sin validar char boundary; acotar siempre stdout/stderr por `max_output_bytes` recortando secuencias UTF-8 incompletas.
-- **Concurrencia limpia:** nunca retener locks (`RwLock`/`Mutex`) a través de `.await`; usar `process_group(0)`, `kill_on_drop(true)` y deadlines compartidos en todo subproceso.
-- **Cero silenciado de linters:** corregir siempre la causa raíz en lugar de usar `#[allow(clippy::...)]`.
-
-## 5. Verificación Obligatoria Pre-Commit
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --all-targets --locked
-```
-
-Commits atómicos en formato Conventional Commits (`feat(...)`, `fix(...)`, `refactor(...)`, `docs(...)`, `test(...)`, `ci(...)`).
+- **Pure shell & minimal modules:** Only `exec` and `list_hosts`; no redundant filesystem tools. `src/lib.rs` exposes reusable modules (`shell`, `executor`, `hosts`, `mcp`, `tools`, `oauth/{mod,crypto,state,handlers}`, `transport/{mod,dispatch,session,stdio,http}`).
+- **Compile-time guards (`build.rs`):** Fails compilation if `src/` contains `.unwrap()`, `.expect(`, `allow(dead_code)`, `allow(unused_imports)`, `allow(clippy::too_many_arguments)`, `unbounded_channel`, `static mut`, `#[cfg(test)]`, or any inline tests. All tests live in `tests/` and run 100% offline.
+- **Strict Rust Edition 2024:** `unsafe_code = "forbid"`, MSRV `1.96`, pinned `rust-toolchain.toml`, zero duplicate dependencies (`deny.toml`). Never hold locks across `.await`.
+- **Mandatory pre-commit gate:**
+  ```bash
+  cargo fmt --all -- --check
+  cargo clippy --all-targets --locked -- -D warnings
+  cargo test --all-targets --locked
+  ```
