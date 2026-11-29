@@ -1,0 +1,18 @@
+[Unit]
+Description=baremcp - Minimal Rust MCP Server (Shell + SSH + Files)
+After=network.target network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment="PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=%h/.local/bin/baremcp --bind 0.0.0.0:8010 --cwd %h
+Restart=always
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
