@@ -1,9 +1,47 @@
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub fn is_local_host(host: Option<&str>) -> bool {
     matches!(host, None | Some("") | Some("local") | Some("localhost"))
+}
+
+pub fn validate_ssh_host(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("SSH host cannot be empty".to_string());
+    }
+    if host.starts_with('-') {
+        return Err(format!("invalid SSH host '{host}': cannot start with '-'"));
+    }
+    let valid = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']'));
+    if !valid {
+        return Err(format!(
+            "invalid SSH host '{host}': contains illegal characters"
+        ));
+    }
+    Ok(())
+}
+
+pub fn ssh_control_socket_path(host: &str) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("baremcp-ssh");
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create SSH socket dir: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set 0700 on SSH socket dir: {e}"))?;
+    }
+
+    let mut hasher = DefaultHasher::new();
+    host.hash(&mut hasher);
+    Ok(dir.join(format!("{:016x}.sock", hasher.finish())))
 }
 
 pub fn shell_quote(s: &str) -> String {
