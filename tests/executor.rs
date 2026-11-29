@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use baremcp::executor::{ExecConfig, ExecRequest, run_exec};
 use baremcp::shell::{shell_quote, ssh_control_socket_path, validate_ssh_host};
 
@@ -20,6 +23,13 @@ fn ssh_host_validation_and_socket_path_work() {
     let sock = ssh_control_socket_path("root@listo.click").expect("socket path");
     assert!(sock.to_string_lossy().ends_with(".sock"));
     assert!(sock.parent().expect("parent").exists());
+}
+
+#[test]
+fn exec_request_rejects_unknown_fields() {
+    let raw = r#"{"command":"echo hi","extra_field":123}"#;
+    let res: Result<ExecRequest, _> = serde_json::from_str(raw);
+    assert!(res.is_err());
 }
 
 #[tokio::test]
@@ -70,4 +80,219 @@ async fn local_exec_enforces_timeout() {
 
     assert!(out.timed_out);
     assert_eq!(out.exit_code, -1);
+}
+
+#[tokio::test]
+async fn local_exec_large_stdin_and_simultaneous_output_no_deadlock() {
+    let cfg = ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 256 * 1024,
+    };
+
+    // Build a >120KB script that emits output continuously while being read on stdin.
+    let mut script = String::with_capacity(140_000);
+    for i in 0..2500 {
+        script.push_str(&format!(
+            "echo 'line_{i:04}_0123456789abcdef0123456789abcdef'\n"
+        ));
+    }
+    assert!(script.len() > 100_000);
+
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: script,
+            host: None,
+            cwd: None,
+            timeout_secs: Some(10),
+            env: None,
+        },
+    )
+    .await
+    .expect("large stdin script should complete without deadlock");
+
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.timed_out);
+    assert!(out.stdout.contains("line_0000_"));
+    assert!(out.stdout.contains("line_2499_"));
+}
+
+#[tokio::test]
+async fn local_exec_timeout_kills_background_child_holding_stdout() {
+    let cfg = ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    };
+
+    let start = Instant::now();
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "sleep 10 & sleep 10".to_string(),
+            host: Some("local".to_string()),
+            cwd: None,
+            timeout_secs: Some(1),
+            env: None,
+        },
+    )
+    .await
+    .expect("timeout with background child should return promptly");
+    let elapsed = start.elapsed();
+
+    assert!(out.timed_out);
+    assert_eq!(out.exit_code, -1);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "expected fast return after timeout, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn local_exec_nonexistent_cwd_returns_explicit_error() {
+    let cfg = ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    };
+
+    let err = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "pwd".to_string(),
+            host: None,
+            cwd: Some("baremcp_definitely_missing_dir_9f8e7d6c".to_string()),
+            timeout_secs: Some(5),
+            env: None,
+        },
+    )
+    .await
+    .expect_err("nonexistent cwd should return an error");
+
+    assert!(
+        err.contains("cwd"),
+        "expected error to mention cwd, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn local_exec_relative_cwd_resolves_against_default_cwd() {
+    let base = std::env::temp_dir().join(format!("baremcp-rel-cwd-{}", std::process::id()));
+    let sub = base.join("nested");
+    std::fs::create_dir_all(&sub).expect("create nested dir");
+
+    let cfg = ExecConfig {
+        default_cwd: base.clone(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    };
+
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "pwd -P".to_string(),
+            host: None,
+            cwd: Some("nested".to_string()),
+            timeout_secs: Some(5),
+            env: None,
+        },
+    )
+    .await
+    .expect("relative cwd should resolve against default_cwd");
+
+    let expected = std::fs::canonicalize(&sub).expect("canonicalize nested dir");
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout.trim(), expected.to_string_lossy());
+}
+
+#[tokio::test]
+async fn local_exec_relative_default_cwd_works_without_double_entry() {
+    let cfg = ExecConfig {
+        default_cwd: PathBuf::from("."),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    };
+
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "pwd -P".to_string(),
+            host: None,
+            cwd: None,
+            timeout_secs: Some(5),
+            env: None,
+        },
+    )
+    .await
+    .expect("relative default_cwd should succeed");
+
+    let expected = std::fs::canonicalize(".").expect("canonicalize dot");
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout.trim(), expected.to_string_lossy());
+}
+
+#[tokio::test]
+async fn local_exec_detached_child_holding_fd_preserves_partial_stdout() {
+    let cfg = ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    };
+
+    let start = Instant::now();
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "printf 'partial-ok\\n'; (sleep 5 &)".to_string(),
+            host: None,
+            cwd: None,
+            timeout_secs: Some(5),
+            env: None,
+        },
+    )
+    .await
+    .expect("detached child holding fd should still return captured stdout");
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.timed_out);
+    assert!(
+        out.stdout.contains("partial-ok"),
+        "expected stdout to preserve 'partial-ok', got: {:?}",
+        out.stdout
+    );
+    assert!(out.truncated);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected fast return despite open fd, took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_exec_signal_termination_returns_128_plus_signal() {
+    let cfg = ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    };
+
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "kill -9 $$".to_string(),
+            host: None,
+            cwd: None,
+            timeout_secs: Some(5),
+            env: None,
+        },
+    )
+    .await
+    .expect("signal-terminated process should return ExecOutput");
+
+    assert!(!out.timed_out);
+    assert_eq!(out.exit_code, 137);
 }

@@ -116,13 +116,103 @@ fn strip_comments_and_strings(line: &str, state: &mut ScanState) -> String {
     out
 }
 
-fn check_line_guards(path: &Path, line_no: usize, code: &str) {
-    let trimmed = code.trim();
-    if trimmed.is_empty() {
+fn tokenize_code(code: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = code.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            let mut ident = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    ident.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ident);
+        } else {
+            tokens.push(ch.to_string());
+            chars.next();
+        }
+    }
+
+    tokens
+}
+
+fn check_allow_attributes(path: &Path, compact: &str) {
+    let forbidden_lints = [
+        (
+            "dead_code",
+            "ALLOW(DEAD_CODE) FORBIDDEN IN SRC",
+            "Remove dead code instead of silencing warnings.",
+        ),
+        (
+            "clippy::too_many_arguments",
+            "ALLOW(CLIPPY::TOO_MANY_ARGUMENTS) FORBIDDEN IN SRC",
+            "Group arguments into a dedicated parameter struct.",
+        ),
+        (
+            "unused_imports",
+            "ALLOW(UNUSED_IMPORTS) FORBIDDEN IN SRC",
+            "Remove unused imports instead of silencing warnings.",
+        ),
+    ];
+
+    let bytes = compact.as_bytes();
+    let needle = "allow(";
+    let mut search_from = 0;
+
+    while let Some(rel_idx) = compact[search_from..].find(needle) {
+        let idx = search_from + rel_idx;
+        let is_attr_context = idx > 0 && matches!(bytes[idx - 1], b'[' | b',');
+        let content_start = idx + needle.len();
+
+        if is_attr_context {
+            let mut depth = 1usize;
+            let mut end = content_start;
+            while end < bytes.len() && depth > 0 {
+                match bytes[end] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    end += 1;
+                }
+            }
+            let inner = &compact[content_start..end];
+            for lint in inner.split(',') {
+                for (forbidden, label, advice) in forbidden_lints {
+                    assert!(
+                        lint != forbidden,
+                        "{label}: `{}` contains `allow({inner})`. {advice}",
+                        path.display(),
+                    );
+                }
+            }
+        }
+
+        search_from = content_start;
+    }
+}
+
+fn check_file_guards(path: &Path, stripped_full: &str) {
+    let compact: String = stripped_full
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+
+    if compact.is_empty() {
         return;
     }
 
-    let forbidden_tokens = [
+    let forbidden_compact = [
         (
             ".unwrap()",
             "UNWRAP FORBIDDEN IN SRC",
@@ -134,61 +224,67 @@ fn check_line_guards(path: &Path, line_no: usize, code: &str) {
             "Handle errors explicitly instead of panicking with `.expect(...)`.",
         ),
         (
-            "allow(dead_code)",
-            "ALLOW(DEAD_CODE) FORBIDDEN IN SRC",
-            "Remove dead code instead of silencing warnings.",
-        ),
-        (
-            "allow(clippy::too_many_arguments)",
-            "ALLOW(CLIPPY::TOO_MANY_ARGUMENTS) FORBIDDEN IN SRC",
-            "Group arguments into a dedicated parameter struct.",
-        ),
-        (
-            "allow(unused_imports)",
-            "ALLOW(UNUSED_IMPORTS) FORBIDDEN IN SRC",
-            "Remove unused imports instead of silencing warnings.",
-        ),
-        (
             "unbounded_channel",
             "UNBOUNDED_CHANNEL FORBIDDEN IN SRC",
             "Use bounded channels with explicit backpressure.",
         ),
         (
-            "static mut",
-            "STATIC MUT FORBIDDEN IN SRC",
-            "Use safe synchronization primitives instead of `static mut`.",
+            "#[cfg(test)]",
+            "CFG(TEST) FORBIDDEN IN SRC",
+            "Move all test code into `tests/`.",
+        ),
+        (
+            "#[test]",
+            "INLINE TEST FORBIDDEN IN SRC",
+            "Move all tests into `tests/`.",
+        ),
+        (
+            "#[tokio::test]",
+            "INLINE TEST FORBIDDEN IN SRC",
+            "Move all tests into `tests/`.",
+        ),
+        (
+            "#[tokio::test(",
+            "INLINE TEST FORBIDDEN IN SRC",
+            "Move all tests into `tests/`.",
+        ),
+        (
+            "::test]",
+            "INLINE TEST FORBIDDEN IN SRC",
+            "Move all tests into `tests/`.",
         ),
     ];
 
-    for (needle, label, advice) in forbidden_tokens {
+    for (needle, label, advice) in forbidden_compact {
         assert!(
-            !trimmed.contains(needle),
-            "{label}: `{}:{line_no}` contains `{trimmed}`. {advice}",
+            !compact.contains(needle),
+            "{label}: `{}` contains `{needle}`. {advice}",
             path.display(),
         );
     }
 
-    let is_inline_test_attr = trimmed == "#[test]"
-        || trimmed.starts_with("#[test]")
-        || trimmed == "#[tokio::test]"
-        || trimmed.starts_with("#[tokio::test(")
-        || trimmed.starts_with("#[tokio::test]")
-        || trimmed.contains("::test]");
-    assert!(
-        !is_inline_test_attr,
-        "INLINE TEST FORBIDDEN IN SRC: `{}:{line_no}` contains `{trimmed}`. Move all tests into `tests/`.",
-        path.display(),
-    );
+    check_allow_attributes(path, &compact);
 
-    if let Some(after_mod) = trimmed.strip_prefix("mod ")
-        && let Some(mod_name) = after_mod.split('{').next().map(str::trim)
-        && after_mod.contains('{')
-        && (mod_name == "tests" || mod_name.ends_with("_tests") || mod_name.ends_with("_test"))
-    {
-        panic!(
-            "INLINE TEST MODULE FORBIDDEN IN SRC: `{}:{line_no}` defines `mod {mod_name} {{ ... }}`. Move it into `tests/`.",
-            path.display(),
-        );
+    let tokens = tokenize_code(stripped_full);
+    for window in tokens.windows(2) {
+        if window[0] == "static" && window[1] == "mut" {
+            panic!(
+                "STATIC MUT FORBIDDEN IN SRC: `{}` contains `static mut`. Use safe synchronization primitives instead of `static mut`.",
+                path.display(),
+            );
+        }
+    }
+
+    for window in tokens.windows(3) {
+        if window[0] == "mod" && window[2] == "{" {
+            let mod_name = window[1].as_str();
+            if mod_name == "tests" || mod_name.ends_with("_tests") || mod_name.ends_with("_test") {
+                panic!(
+                    "INLINE TEST MODULE FORBIDDEN IN SRC: `{}` defines `mod {mod_name} {{ ... }}`. Move it into `tests/`.",
+                    path.display(),
+                );
+            }
+        }
     }
 }
 
@@ -223,10 +319,12 @@ fn verify_src_guards(src_dir: &Path) {
             let content = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
             let mut state = ScanState::default();
-            for (idx, line) in content.lines().enumerate() {
-                let code = strip_comments_and_strings(line, &mut state);
-                check_line_guards(&path, idx + 1, &code);
+            let mut stripped_full = String::with_capacity(content.len());
+            for line in content.lines() {
+                stripped_full.push_str(&strip_comments_and_strings(line, &mut state));
+                stripped_full.push('\n');
             }
+            check_file_guards(&path, &stripped_full);
         }
     }
 

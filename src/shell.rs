@@ -1,47 +1,206 @@
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::net::Ipv6Addr;
+use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+const MAX_CONTROL_SOCKET_PATH_BYTES: usize = 88;
+
 pub fn is_local_host(host: Option<&str>) -> bool {
     matches!(host, None | Some("") | Some("local") | Some("localhost"))
+}
+
+fn is_valid_host_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('-')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_valid_ipv6_host(hostname: &str) -> bool {
+    let candidate =
+        if let Some(inner) = hostname.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inner
+        } else if hostname.contains('[') || hostname.contains(']') {
+            return false;
+        } else {
+            hostname
+        };
+    candidate.parse::<Ipv6Addr>().is_ok()
 }
 
 pub fn validate_ssh_host(host: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("SSH host cannot be empty".to_string());
     }
-    if host.starts_with('-') {
-        return Err(format!("invalid SSH host '{host}': cannot start with '-'"));
+
+    let hostname = if let Some((user, rest)) = host.split_once('@') {
+        if !is_valid_host_token(user) {
+            return Err(format!("invalid SSH user in host '{host}'"));
+        }
+        rest
+    } else {
+        host
+    };
+
+    if hostname.is_empty() {
+        return Err(format!("invalid SSH host '{host}': hostname is empty"));
     }
-    let valid = host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']'));
-    if !valid {
+    if hostname.starts_with('-') {
+        return Err(format!(
+            "invalid SSH host '{host}': hostname cannot start with '-'"
+        ));
+    }
+    if hostname.contains('@') {
+        return Err(format!(
+            "invalid SSH host '{host}': contains multiple '@' characters"
+        ));
+    }
+
+    if is_valid_ipv6_host(hostname) {
+        return Ok(());
+    }
+
+    if hostname == "." || hostname == ".." || !is_valid_host_token(hostname) {
         return Err(format!(
             "invalid SSH host '{host}': contains illegal characters"
         ));
     }
+
+    Ok(())
+}
+
+fn is_valid_socket_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        s.len() <= MAX_CONTROL_SOCKET_PATH_BYTES
+            && !s.contains('%')
+            && !s.chars().any(char::is_whitespace)
+    })
+}
+
+#[cfg(unix)]
+fn current_uid() -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| format!("failed to determine current uid from /proc/self: {e}"))
+}
+
+#[cfg(unix)]
+fn is_owned_dir(path: &Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.file_type().is_dir() && meta.uid() == expected_uid
+    })
+}
+
+#[cfg(unix)]
+fn ensure_secure_socket_dir(dir: &Path, expected_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to create SSH socket dir '{}': {e}",
+                dir.display()
+            ));
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to inspect SSH socket dir '{}': {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "insecure SSH socket dir '{}': path is a symlink",
+            dir.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "insecure SSH socket dir '{}': path is not a directory",
+            dir.display()
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(format!(
+            "insecure SSH socket dir '{}': owned by uid {}, expected {expected_uid}",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(format!(
+            "insecure SSH socket dir '{}': mode {:04o}, expected 0700",
+            dir.display(),
+            mode
+        ));
+    }
+
     Ok(())
 }
 
 pub fn ssh_control_socket_path(host: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("baremcp-ssh");
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create SSH socket dir: {e}"))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed to set 0700 on SSH socket dir: {e}"))?;
-    }
-
     let mut hasher = DefaultHasher::new();
     host.hash(&mut hasher);
-    Ok(dir.join(format!("{:016x}.sock", hasher.finish())))
+    let sock_name = format!("{:016x}.sock", hasher.finish());
+
+    #[cfg(unix)]
+    {
+        let uid = current_uid()?;
+        let primary_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| is_owned_dir(p, uid))
+            .map(|p| p.join("baremcp-ssh"))
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("baremcp-ssh-{uid}")));
+
+        let primary_sock = primary_dir.join(&sock_name);
+        let (dir, sock_path) = if is_valid_socket_path(&primary_sock) {
+            (primary_dir, primary_sock)
+        } else {
+            let fallback_dir = PathBuf::from(format!("/tmp/bm-{uid}"));
+            let fallback_sock = fallback_dir.join(&sock_name);
+            if !is_valid_socket_path(&fallback_sock) {
+                return Err(format!(
+                    "SSH control socket path '{}' is invalid or exceeds {MAX_CONTROL_SOCKET_PATH_BYTES} bytes",
+                    fallback_sock.display()
+                ));
+            }
+            (fallback_dir, fallback_sock)
+        };
+
+        ensure_secure_socket_dir(&dir, uid)?;
+        Ok(sock_path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let dir = std::env::temp_dir().join("baremcp-ssh");
+        match std::fs::DirBuilder::new().create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to create SSH socket dir '{}': {e}",
+                    dir.display()
+                ));
+            }
+        }
+        let sock_path = dir.join(&sock_name);
+        if !is_valid_socket_path(&sock_path) {
+            return Err(format!(
+                "SSH control socket path '{}' is invalid or exceeds {MAX_CONTROL_SOCKET_PATH_BYTES} bytes",
+                sock_path.display()
+            ));
+        }
+        Ok(sock_path)
+    }
 }
 
 pub fn shell_quote(s: &str) -> String {
@@ -97,16 +256,54 @@ pub fn build_stdin_script(
     script
 }
 
+pub fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    if let Some(last) = buf.utf8_chunks().last() {
+        let invalid = last.invalid();
+        if !invalid.is_empty()
+            && let Err(err) = std::str::from_utf8(invalid)
+            && err.error_len().is_none()
+        {
+            let new_len = buf.len().saturating_sub(invalid.len());
+            buf.truncate(new_len);
+        }
+    }
+}
+
 pub async fn read_capped<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<(String, bool)> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let res = read_capped_cancelable(reader, max_bytes, rx).await;
+    drop(tx);
+    res
+}
+
+pub async fn read_capped_cancelable<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<(String, bool)> {
     let mut buf = Vec::new();
     let mut truncated = false;
     let mut chunk = [0u8; 8192];
 
     loop {
-        let n = reader.read(&mut chunk).await?;
+        if *stop_rx.borrow() {
+            truncated = true;
+            break;
+        }
+        let n = tokio::select! {
+            biased;
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    truncated = true;
+                    break;
+                }
+                continue;
+            }
+            res = reader.read(&mut chunk) => res?,
+        };
         if n == 0 {
             break;
         }
@@ -121,6 +318,10 @@ pub async fn read_capped<R: AsyncRead + Unpin>(
         } else {
             truncated = true;
         }
+    }
+
+    if truncated {
+        trim_incomplete_utf8_tail(&mut buf);
     }
 
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))

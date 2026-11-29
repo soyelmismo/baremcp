@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::executor::ExecConfig;
@@ -8,11 +8,25 @@ use crate::tools;
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
+#[derive(Debug, Default)]
+pub enum RequestIdField {
+    #[default]
+    Absent,
+    Present(Value),
+}
+
+fn deserialize_id<'de, D>(deserializer: D) -> Result<RequestIdField, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(RequestIdField::Present)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: Option<String>,
-    #[serde(default)]
-    pub id: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_id")]
+    pub id: RequestIdField,
     pub method: String,
     #[serde(default)]
     pub params: Option<Value>,
@@ -67,15 +81,34 @@ impl McpServer {
     }
 
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-        let id = req.id?;
+        let id = match req.id {
+            RequestIdField::Absent => return None,
+            RequestIdField::Present(id) => id,
+        };
 
-        if let Some(version) = req.jsonrpc.as_deref()
-            && version != "2.0"
+        if !matches!(id, Value::String(_) | Value::Number(_)) {
+            return Some(JsonRpcResponse::err(
+                Value::Null,
+                -32600,
+                "invalid request id",
+            ));
+        }
+
+        if req.jsonrpc.as_deref() != Some("2.0") {
+            let msg = match req.jsonrpc.as_deref() {
+                Some(version) => format!("unsupported jsonrpc version: {version}"),
+                None => "missing or invalid jsonrpc version".to_string(),
+            };
+            return Some(JsonRpcResponse::err(id, -32600, msg));
+        }
+
+        if let Some(params) = &req.params
+            && !params.is_object()
         {
             return Some(JsonRpcResponse::err(
                 id,
-                -32600,
-                format!("unsupported jsonrpc version: {version}"),
+                -32602,
+                "params must be a JSON object",
             ));
         }
 
@@ -109,10 +142,17 @@ impl McpServer {
                         "missing required parameter: name",
                     ));
                 };
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                let args = match params.get("arguments") {
+                    None => json!({}),
+                    Some(val) if val.is_object() => val.clone(),
+                    Some(_) => {
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "parameter 'arguments' must be a JSON object",
+                        ));
+                    }
+                };
                 match tools::call_tool(&self.cfg, name, args).await {
                     Ok(result) => JsonRpcResponse::ok(id, result),
                     Err(msg) => JsonRpcResponse::err(id, -32602, msg),
