@@ -2,7 +2,7 @@
 name = "baremcp"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal Rust MCP server: direct local shell, SSH bridge, and basic file ops in one static binary"
+description = "Minimal Rust MCP server: direct local shell and SSH terminal bridge in one static binary"
 license = "MIT"
 repository = "https://github.com/soyelmismo/baremcp"
 

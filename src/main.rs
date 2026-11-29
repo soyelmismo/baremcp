@@ -11,7 +11,7 @@ use clap::Parser;
 #[command(
     name = "baremcp",
     version,
-    about = "Minimal Rust MCP server: direct local shell, SSH bridge, and basic file ops"
+    about = "Minimal Rust MCP server: direct local shell and SSH terminal bridge"
 )]
 struct Cli {
     /// Run over stdio instead of Streamable HTTP
@@ -22,7 +22,7 @@ struct Cli {
     #[arg(long, env = "BAREMCP_BIND", default_value = "0.0.0.0:8010")]
     bind: SocketAddr,
 
-    /// Default working directory for local commands and relative file paths
+    /// Default working directory for local shell commands
     #[arg(long, env = "BAREMCP_CWD")]
     cwd: Option<PathBuf>,
 

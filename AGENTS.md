@@ -9,7 +9,7 @@ Directivas arquitectónicas, guardas de compilación y estándares de calidad ob
    `Stdlib > Reusar módulos/helpers locales > API nativa > Dependencia actual > Código mínimo`
 3. **Causa Raíz:** Corregir siempre el diseño de tipos o la función base. Prohibido parchar síntomas locales.
 4. **Cero Dependencias Inútiles:** No añadir crates a `Cargo.toml` sin justificación crítica.
-5. **Archivos Minimalistas y Reutilizables:** Cada archivo en `src/` tiene una sola responsabilidad clara y se expone vía `src/lib.rs` para consumo reutilizable y pruebas externas.
+5. **Terminal Pura y Archivos Minimalistas:** Sin tools redundantes de gestión de archivos; todo se resuelve sobre una terminal sólida (`exec` + `list_hosts`). Cada archivo en `src/` tiene una sola responsabilidad clara y se expone vía `src/lib.rs`.
 
 ## 2. Mapa del Proyecto y Fronteras
 
@@ -23,7 +23,6 @@ baremcp/
 │   ├── main.rs             # CLI delgado (clap) -> stdio o Streamable HTTP
 │   ├── shell.rs            # Primitivos puros: quoting, script stdin, lectura acotada
 │   ├── executor.rs         # Ejecución local (bash -l -s) y remota (ssh) con timeout
-│   ├── files.rs            # Lectura/escritura de archivos local y vía SSH
 │   ├── hosts.rs            # Descubrimiento de alias en ~/.ssh/config
 │   ├── tools.rs            # Esquemas JSON y dispatch de herramientas MCP
 │   ├── mcp.rs              # Manejador JSON-RPC 2.0 / MCP agnóstico de transporte
@@ -35,7 +34,7 @@ baremcp/
 ```
 
 ### Reglas de frontera:
-- `mcp.rs`, `tools.rs`, `executor.rs`, `files.rs`, `hosts.rs` y `shell.rs` no dependen de `axum` ni de HTTP.
+- `mcp.rs`, `tools.rs`, `executor.rs`, `hosts.rs` y `shell.rs` no dependen de `axum` ni de HTTP.
 - `transport/` solo adapta I/O (HTTP o stdio) hacia `McpServer::handle_request`.
 - `cargo test` debe ejecutarse 100% offline sin depender de hosts SSH externos.
 

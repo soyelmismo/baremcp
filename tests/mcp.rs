@@ -42,7 +42,7 @@ async fn initialize_and_tools_list_work() {
         .as_array()
         .expect("tools array")
         .len();
-    assert_eq!(tools, 4);
+    assert_eq!(tools, 2);
 }
 
 #[tokio::test]
