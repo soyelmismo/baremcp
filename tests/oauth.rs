@@ -6,20 +6,29 @@ use baremcp::oauth::{
     base64url_encode, constant_time_eq, html_escape, is_safe_redirect_uri, verify_pkce,
 };
 use baremcp::transport::{HttpConfig, build_router};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+const VALID_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const VALID_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
 #[test]
-fn pkce_s256_and_plain_verify_correctly() {
-    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-    let challenge = base64url_encode(&Sha256::digest(verifier.as_bytes()));
-    assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    assert!(verify_pkce(verifier, &challenge, "S256"));
-    assert!(!verify_pkce("wrong-verifier", &challenge, "S256"));
-    assert!(verify_pkce("plain-code", "plain-code", "plain"));
-    assert!(!verify_pkce("other", "plain-code", "plain"));
+fn pkce_s256_enforced_and_plain_rejected() {
+    let challenge = base64url_encode(&Sha256::digest(VALID_VERIFIER.as_bytes()));
+    assert_eq!(challenge, VALID_CHALLENGE);
+    assert!(verify_pkce(VALID_VERIFIER, &challenge, "S256"));
+    assert!(!verify_pkce(
+        "wrong-verifier-with-sufficient-length-1234567890",
+        &challenge,
+        "S256"
+    ));
+    // Empty challenge, short verifier, and plain/unknown methods must be rejected.
+    assert!(!verify_pkce(VALID_VERIFIER, "", "S256"));
+    assert!(!verify_pkce("too-short", &challenge, "S256"));
+    assert!(!verify_pkce(VALID_VERIFIER, VALID_VERIFIER, "plain"));
+    assert!(!verify_pkce(VALID_VERIFIER, VALID_VERIFIER, "unknown"));
 }
 
 #[test]
@@ -36,8 +45,16 @@ fn security_helpers_handle_edge_cases() {
     assert!(is_safe_redirect_uri("https://claude.ai/api/mcp/callback"));
     assert!(is_safe_redirect_uri("http://localhost:3000/cb"));
     assert!(is_safe_redirect_uri("http://127.0.0.1:8080/cb"));
+    assert!(is_safe_redirect_uri("http://[::1]:8080/cb"));
+
     assert!(!is_safe_redirect_uri("javascript:alert(1)"));
     assert!(!is_safe_redirect_uri("http://evil.example/cb"));
+    assert!(!is_safe_redirect_uri("http://localhost.evil.com/cb"));
+    assert!(!is_safe_redirect_uri("http://127.0.0.1.evil.com/cb"));
+    assert!(!is_safe_redirect_uri("http://localhost@evil.com/cb"));
+    assert!(!is_safe_redirect_uri("https://client.test/cb#frag"));
+    assert!(!is_safe_redirect_uri("https://"));
+    assert!(!is_safe_redirect_uri("https://client.test/cb\r\nX: 1"));
 }
 
 async fn raw_http_request(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
@@ -59,8 +76,28 @@ async fn raw_http_request(addr: std::net::SocketAddr, req: &str) -> (u16, String
     (status, head.to_string(), body.to_string())
 }
 
-#[tokio::test]
-async fn full_oauth_pkce_flow_and_mcp_auth_work_end_to_end() {
+fn extract_csrf_token(html: &str) -> String {
+    let marker = r#"name="csrf_token" value=""#;
+    let rest = html.split_once(marker).expect("csrf hidden input").1;
+    rest.split_once('"').expect("closing quote").0.to_string()
+}
+
+fn extract_code_from_location(head: &str) -> String {
+    let location = head
+        .lines()
+        .find_map(|l| l.strip_prefix("location: "))
+        .expect("location header");
+    location
+        .split("code=")
+        .nth(1)
+        .expect("code param")
+        .split('&')
+        .next()
+        .expect("code value")
+        .to_string()
+}
+
+async fn spawn_test_app() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let server = Arc::new(McpServer::new(ExecConfig {
         default_cwd: std::env::temp_dir(),
         default_timeout_secs: 10,
@@ -73,12 +110,17 @@ async fn full_oauth_pkce_flow_and_mcp_auth_work_end_to_end() {
             public_url: Some("https://mcp.example.test".into()),
         },
     );
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn full_oauth_pkce_flow_refresh_rotation_and_mcp_auth_work_end_to_end() {
+    let (addr, handle) = spawn_test_app().await;
 
     // 1. /mcp without token returns 401 + WWW-Authenticate resource_metadata
     let (status, head, _) = raw_http_request(
@@ -89,7 +131,7 @@ async fn full_oauth_pkce_flow_and_mcp_auth_work_end_to_end() {
     assert_eq!(status, 401);
     assert!(head.contains("https://mcp.example.test/.well-known/oauth-protected-resource"));
 
-    // 2. Discovery metadata
+    // 2. Discovery metadata advertises only S256
     let (status, _, body) = raw_http_request(
         addr,
         "GET /.well-known/oauth-authorization-server HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -101,29 +143,49 @@ async fn full_oauth_pkce_flow_and_mcp_auth_work_end_to_end() {
         meta["token_endpoint"],
         "https://mcp.example.test/oauth/token"
     );
+    assert_eq!(meta["code_challenge_methods_supported"], json!(["S256"]));
 
-    // 3. Authorize with PKCE S256 & approve=1
-    let verifier = "verifier-1234567890-abcdef";
-    let challenge = base64url_encode(&Sha256::digest(verifier.as_bytes()));
-    let auth_req = format!(
-        "GET /oauth/authorize?client_id=pc&redirect_uri=https://client.test/cb&state=xyz&code_challenge={challenge}&code_challenge_method=S256&approve=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    // 3. Dynamic client registration persists redirect_uris
+    let reg_body = r#"{"client_name":"Test Client","redirect_uris":["https://client.test/cb"]}"#;
+    let reg_req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reg_body}",
+        reg_body.len()
     );
-    let (status, head, _) = raw_http_request(addr, &auth_req).await;
-    assert_eq!(status, 303);
-    let location = head
-        .lines()
-        .find_map(|l| l.strip_prefix("location: "))
-        .expect("location header");
-    let code = location
-        .split("code=")
-        .nth(1)
-        .expect("code param")
-        .split('&')
-        .next()
-        .expect("code value");
+    let (status, _, body) = raw_http_request(addr, &reg_req).await;
+    assert_eq!(status, 201);
+    let reg: Value = serde_json::from_str(&body).expect("register json");
+    let client_id = reg["client_id"].as_str().expect("client_id").to_string();
 
-    // 4. Exchange code for access_token
-    let form = format!("grant_type=authorization_code&code={code}&code_verifier={verifier}");
+    // 4. GET /oauth/authorize?approve=1 does NOT auto-approve; returns form with security headers
+    let auth_req = format!(
+        "GET /oauth/authorize?client_id={client_id}&redirect_uri=https://client.test/cb&state=xyz&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256&approve=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (status, head, body) = raw_http_request(addr, &auth_req).await;
+    assert_eq!(status, 200);
+    let head_lower = head.to_ascii_lowercase();
+    assert!(head_lower.contains("x-frame-options: deny"));
+    assert!(head_lower.contains("content-security-policy: frame-ancestors 'none'"));
+    assert!(head_lower.contains("cache-control: no-store"));
+    let csrf = extract_csrf_token(&body);
+
+    // 5. POST /oauth/authorize with valid csrf_token + owner_token issues code
+    let approve_form = format!("csrf_token={csrf}&owner_token=test-secret-key");
+    let approve_req = format!(
+        "POST /oauth/authorize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_form}",
+        approve_form.len()
+    );
+    let (status, head, _) = raw_http_request(addr, &approve_req).await;
+    assert_eq!(status, 303);
+    let code = extract_code_from_location(&head);
+
+    // Reusing the same CSRF token must fail
+    let (status, _, _) = raw_http_request(addr, &approve_req).await;
+    assert_eq!(status, 403);
+
+    // 6. Exchange code for access_token + refresh_token
+    let form = format!(
+        "grant_type=authorization_code&code={code}&code_verifier={VALID_VERIFIER}&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.test%2Fcb"
+    );
     let tok_req = format!(
         "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
         form.len()
@@ -132,8 +194,33 @@ async fn full_oauth_pkce_flow_and_mcp_auth_work_end_to_end() {
     assert_eq!(status, 200);
     let tok: Value = serde_json::from_str(&body).expect("token json");
     assert_eq!(tok["access_token"], "test-secret-key");
+    let refresh_1 = tok["refresh_token"]
+        .as_str()
+        .expect("refresh_token")
+        .to_string();
 
-    // 5. Call /mcp initialize with Bearer token
+    // 7. Refresh token rotates and rejects reuse or wrong client_id
+    let ref_form =
+        format!("grant_type=refresh_token&refresh_token={refresh_1}&client_id={client_id}");
+    let ref_req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ref_form}",
+        ref_form.len()
+    );
+    let (status, _, body) = raw_http_request(addr, &ref_req).await;
+    assert_eq!(status, 200);
+    let tok2: Value = serde_json::from_str(&body).expect("refresh json");
+    assert_eq!(tok2["access_token"], "test-secret-key");
+    let refresh_2 = tok2["refresh_token"]
+        .as_str()
+        .expect("rotated refresh")
+        .to_string();
+    assert_ne!(refresh_1, refresh_2);
+
+    // Reusing old refresh_1 must fail
+    let (status, _, _) = raw_http_request(addr, &ref_req).await;
+    assert_eq!(status, 400);
+
+    // 8. Call /mcp initialize with Bearer token
     let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
     let mcp_req = format!(
         "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
@@ -143,6 +230,198 @@ async fn full_oauth_pkce_flow_and_mcp_auth_work_end_to_end() {
     assert_eq!(status, 200);
     let init: Value = serde_json::from_str(&body).expect("init json");
     assert_eq!(init["result"]["serverInfo"]["name"], "baremcp");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn oauth_rejects_auth_bypasses_mismatches_and_downgrades() {
+    let (addr, handle) = spawn_test_app().await;
+
+    // 1. Refresh token without valid token must fail (prevents unauthenticated bypass)
+    let bad_ref = "grant_type=refresh_token";
+    let req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_ref}",
+        bad_ref.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 400);
+
+    let forged_ref = "grant_type=refresh_token&refresh_token=ref_forged&client_id=pc";
+    let req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{forged_ref}",
+        forged_ref.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 400);
+
+    // 2. Missing PKCE or plain PKCE must fail at /oauth/authorize
+    let (status, _, _) = raw_http_request(
+        addr,
+        "GET /oauth/authorize?client_id=pc&redirect_uri=https://client.test/cb HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let plain_req = format!(
+        "GET /oauth/authorize?client_id=pc&redirect_uri=https://client.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = raw_http_request(addr, &plain_req).await;
+    assert_eq!(status, 400);
+
+    // 3. Register rejects unsafe redirect_uri; authorize rejects unregistered redirect_uri for registered client
+    let bad_reg = r#"{"client_name":"Evil","redirect_uris":["http://localhost.evil.com/cb"]}"#;
+    let req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_reg}",
+        bad_reg.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 400);
+
+    let ok_reg = r#"{"client_name":"Good","redirect_uris":["https://good.test/cb"]}"#;
+    let req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_reg}",
+        ok_reg.len()
+    );
+    let (status, _, body) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 201);
+    let reg: Value = serde_json::from_str(&body).expect("reg json");
+    let client_id = reg["client_id"].as_str().expect("client_id");
+
+    let mismatch_reg_req = format!(
+        "GET /oauth/authorize?client_id={client_id}&redirect_uri=https://other.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = raw_http_request(addr, &mismatch_reg_req).await;
+    assert_eq!(status, 400);
+
+    // 4. Wrong owner_token returns 403
+    let auth_req = format!(
+        "GET /oauth/authorize?client_id={client_id}&redirect_uri=https://good.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, body) = raw_http_request(addr, &auth_req).await;
+    assert_eq!(status, 200);
+    let csrf = extract_csrf_token(&body);
+
+    let bad_owner = format!("csrf_token={csrf}&owner_token=wrong-secret");
+    let req = format!(
+        "POST /oauth/authorize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_owner}",
+        bad_owner.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 403);
+
+    // 5. Mismatched redirect_uri or client_id at /oauth/token must fail
+    let (status, _, body) = raw_http_request(addr, &auth_req).await;
+    assert_eq!(status, 200);
+    let csrf = extract_csrf_token(&body);
+
+    let ok_owner = format!("csrf_token={csrf}&owner_token=test-secret-key");
+    let req = format!(
+        "POST /oauth/authorize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_owner}",
+        ok_owner.len()
+    );
+    let (status, head, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 303);
+    let code = extract_code_from_location(&head);
+
+    let bad_tok = format!(
+        "grant_type=authorization_code&code={code}&code_verifier={VALID_VERIFIER}&client_id=wrong-client&redirect_uri=https%3A%2F%2Fgood.test%2Fcb"
+    );
+    let req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_tok}",
+        bad_tok.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 400);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn oauth_enforces_map_capacity_limits() {
+    let (addr, handle) = spawn_test_app().await;
+
+    let auth_req = format!(
+        "GET /oauth/authorize?client_id=cap&redirect_uri=https://client.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+
+    // Fill MAX_CSRF_TOKENS (1024) entries, then verify 1025th returns 503
+    for _ in 0..1024 {
+        let (status, _, _) = raw_http_request(addr, &auth_req).await;
+        assert_eq!(status, 200);
+    }
+    let (status, _, _) = raw_http_request(addr, &auth_req).await;
+    assert_eq!(status, 503);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn register_rejects_malformed_json_empty_uris_and_evicts_oldest_client() {
+    let (addr, handle) = spawn_test_app().await;
+
+    // 1. Malformed JSON returns 400 invalid_client_metadata
+    let malformed = "{not-valid-json";
+    let req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{malformed}",
+        malformed.len()
+    );
+    let (status, _, body) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 400);
+    let err: Value = serde_json::from_str(&body).expect("error json");
+    assert_eq!(err["error"], "invalid_client_metadata");
+
+    // 2. Empty redirect_uris returns 400 invalid_client_metadata
+    let empty_uris = r#"{"client_name":"No URIs","redirect_uris":[]}"#;
+    let req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_uris}",
+        empty_uris.len()
+    );
+    let (status, _, body) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 400);
+    let err: Value = serde_json::from_str(&body).expect("error json");
+    assert_eq!(err["error"], "invalid_client_metadata");
+
+    // 3. Registering > MAX_CLIENTS (1024) evicts oldest client instead of returning 503
+    let first_body = r#"{"client_name":"First","redirect_uris":["https://first.test/cb"]}"#;
+    let first_req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first_body}",
+        first_body.len()
+    );
+    let (status, _, body) = raw_http_request(addr, &first_req).await;
+    assert_eq!(status, 201);
+    let first_json: Value = serde_json::from_str(&body).expect("first client json");
+    let first_client_id = first_json["client_id"]
+        .as_str()
+        .expect("first client_id")
+        .to_string();
+
+    let other_body = r#"{"client_name":"Other","redirect_uris":["https://other.test/cb"]}"#;
+    let other_req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{other_body}",
+        other_body.len()
+    );
+    let mut last_client_id = String::new();
+    for _ in 0..1024 {
+        let (status, _, body) = raw_http_request(addr, &other_req).await;
+        assert_eq!(status, 201);
+        let parsed: Value = serde_json::from_str(&body).expect("client json");
+        last_client_id = parsed["client_id"].as_str().expect("client_id").to_string();
+    }
+
+    // Oldest client was evicted, so its old redirect_uri constraint no longer applies
+    let evicted_auth = format!(
+        "GET /oauth/authorize?client_id={first_client_id}&redirect_uri=https://different.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = raw_http_request(addr, &evicted_auth).await;
+    assert_eq!(status, 200);
+
+    // Most recently registered client is still present and enforces its redirect_uri
+    let active_mismatch = format!(
+        "GET /oauth/authorize?client_id={last_client_id}&redirect_uri=https://different.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = raw_http_request(addr, &active_mismatch).await;
+    assert_eq!(status, 400);
 
     handle.abort();
 }

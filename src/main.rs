@@ -19,7 +19,7 @@ struct Cli {
     stdio: bool,
 
     /// Bind address for Streamable HTTP mode
-    #[arg(long, env = "BAREMCP_BIND", default_value = "0.0.0.0:8010")]
+    #[arg(long, env = "BAREMCP_BIND", default_value = "127.0.0.1:8010")]
     bind: SocketAddr,
 
     /// Default working directory for local shell commands
@@ -27,11 +27,21 @@ struct Cli {
     cwd: Option<PathBuf>,
 
     /// Default command timeout in seconds
-    #[arg(long, env = "BAREMCP_TIMEOUT_SECS", default_value_t = 60)]
+    #[arg(
+        long,
+        env = "BAREMCP_TIMEOUT_SECS",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
     timeout_secs: u64,
 
     /// Maximum captured bytes per stdout/stderr stream
-    #[arg(long, env = "BAREMCP_MAX_OUTPUT_BYTES", default_value_t = 262_144)]
+    #[arg(
+        long,
+        env = "BAREMCP_MAX_OUTPUT_BYTES",
+        default_value_t = 262_144,
+        value_parser = parse_positive_usize
+    )]
     max_output_bytes: usize,
 
     /// Optional API key / Bearer token required for HTTP requests to /mcp
@@ -43,6 +53,16 @@ struct Cli {
     public_url: Option<String>,
 }
 
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let val: usize = s
+        .parse()
+        .map_err(|_| format!("invalid positive integer '{s}'"))?;
+    if val == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(val)
+}
+
 fn default_cwd() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
@@ -52,11 +72,45 @@ fn default_cwd() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+fn validate_http_cli(cli: &Cli) -> Result<(), String> {
+    if let Some(raw_token) = cli.token.as_deref()
+        && raw_token.trim().is_empty()
+    {
+        return Err("--token / BAREMCP_TOKEN cannot be empty or whitespace".to_string());
+    }
+
+    let has_token = cli
+        .token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
+
+    if !cli.bind.ip().is_loopback() && !has_token {
+        return Err(format!(
+            "refusing to bind to non-loopback address {} without --token / BAREMCP_TOKEN",
+            cli.bind
+        ));
+    }
+
+    if cli
+        .public_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+        && !has_token
+    {
+        return Err(
+            "--public-url / BAREMCP_PUBLIC_URL requires a non-empty --token / BAREMCP_TOKEN"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
     let cfg = ExecConfig {
-        default_cwd: cli.cwd.unwrap_or_else(default_cwd),
+        default_cwd: cli.cwd.clone().unwrap_or_else(default_cwd),
         default_timeout_secs: cli.timeout_secs,
         max_output_bytes: cli.max_output_bytes,
     };
@@ -66,6 +120,10 @@ async fn main() {
     let res = if cli.stdio {
         transport::run_stdio(server).await
     } else {
+        if let Err(e) = validate_http_cli(&cli) {
+            eprintln!("baremcp error: {e}");
+            std::process::exit(1);
+        }
         transport::run_http(
             server,
             cli.bind,
