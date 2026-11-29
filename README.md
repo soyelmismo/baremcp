@@ -7,7 +7,7 @@ Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`
 ## Features
 
 - **Direct shell execution (`exec`)**: runs commands via `bash -l -s` locally or `ssh <host> bash -l -s` remotely, piping the command over `stdin` so pipes (`|`), redirects (`>`), `&&`, subshells, and heredocs work natively without quoting issues.
-- **Multi-host over SSH**: pass `host: "local"` (default) or any `user@host` / `~/.ssh/config` alias.
+- **Hardened multi-host SSH**: built-in `ControlMaster=auto` (`ControlPersist=300` in private `0700` socket dir), TCP/SSH keepalives (`ServerAliveInterval=15`), `StrictHostKeyChecking=accept-new`, and strict host validation.
 - **Host discovery (`list_hosts`)**: lists `"local"` plus concrete `Host` aliases parsed from `~/.ssh/config`.
 - **Built-in OAuth 2.1 + API Key Auth**: when `--token` (`BAREMCP_TOKEN`) and `--public-url` (`BAREMCP_PUBLIC_URL`) are set, serves RFC 9728 / RFC 8414 discovery, RFC 7591 `/oauth/register`, PKCE (`S256`/`plain`) `/oauth/authorize`, and `/oauth/token` (`authorization_code` + `refresh_token`), plus `WWW-Authenticate` on `401`.
 - **Two transports**:
@@ -15,11 +15,21 @@ Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`
   - **Stdio** (`--stdio`) for local MCP clients.
 - **Built-in guardrails**: configurable timeout per command (`timeout_secs`) and output size cap (`--max-output-bytes`).
 
-## Build & Install
+## Install
+
+### From GitHub Releases (static Linux x86_64 binary)
+
+```bash
+curl -fsSL https://github.com/soyelmismo/baremcp/releases/latest/download/baremcp-linux-x86_64 \
+  -o ~/.local/bin/baremcp
+chmod +x ~/.local/bin/baremcp
+```
+
+### Build from source
 
 ```bash
 cargo build --release
-cp target/release/baremcp ~/.local/bin/baremcp
+install -m 755 target/release/baremcp ~/.local/bin/baremcp
 ```
 
 ## Usage

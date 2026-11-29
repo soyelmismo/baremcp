@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::shell::{build_stdin_script, is_local_host, is_valid_env_key, read_capped};
+use crate::shell::{
+    build_stdin_script, is_local_host, is_valid_env_key, read_capped, ssh_control_socket_path,
+    validate_ssh_host,
+};
 
 #[derive(Debug, Clone)]
 pub struct ExecConfig {
@@ -70,8 +73,26 @@ pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, 
         }
         c
     } else {
+        validate_ssh_host(&host_label)?;
+        let socket_path = ssh_control_socket_path(&host_label)?;
+        let control_path_opt = format!("ControlPath={}", socket_path.display());
+
         let mut c = Command::new("ssh");
         c.args([
+            "-o",
+            &control_path_opt,
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPersist=300",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "TCPKeepAlive=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
             "-o",
             "BatchMode=yes",
             "-o",
