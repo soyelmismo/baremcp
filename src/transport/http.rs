@@ -74,6 +74,12 @@ pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
     let mut app = Router::new()
         .route("/health", get(health_handler))
         .route(
+            "/",
+            post(mcp_post_handler)
+                .delete(mcp_delete_handler)
+                .get(mcp_get_handler),
+        )
+        .route(
             "/mcp",
             post(mcp_post_handler)
                 .delete(mcp_delete_handler)
