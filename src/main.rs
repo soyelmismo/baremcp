@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use baremcp::executor::ExecConfig;
@@ -11,7 +11,7 @@ use clap::Parser;
 #[command(
     name = "baremcp",
     version,
-    about = "Minimal Rust MCP server: direct local shell, SSH terminal bridge, and built-in OAuth 2.1"
+    about = "Minimal Rust MCP server: direct local shell, SSH terminal bridge, multi-host upstream MCP router, and built-in OAuth 2.1"
 )]
 struct Cli {
     /// Run over stdio instead of Streamable HTTP
@@ -51,6 +51,14 @@ struct Cli {
     /// Public base URL (e.g. https://mcp.listo.click) to enable built-in OAuth 2.1 discovery and endpoints
     #[arg(long, env = "BAREMCP_PUBLIC_URL")]
     public_url: Option<String>,
+
+    /// Path to persistent upstream MCP registry JSON file (default: ~/.config/baremcp/mcps.json)
+    #[arg(
+        long,
+        env = "BAREMCP_MCPS_FILE",
+        value_parser = parse_non_empty_file_path
+    )]
+    mcps_file: Option<PathBuf>,
 }
 
 fn parse_positive_usize(s: &str) -> Result<usize, String> {
@@ -61,6 +69,16 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
         return Err("value must be at least 1".to_string());
     }
     Ok(val)
+}
+
+fn parse_non_empty_file_path(s: &str) -> Result<PathBuf, String> {
+    if s.trim().is_empty() {
+        return Err("file path cannot be empty or whitespace".to_string());
+    }
+    if Path::new(s).is_dir() {
+        return Err(format!("path '{s}' is a directory, expected a file"));
+    }
+    Ok(PathBuf::from(s))
 }
 
 fn default_cwd() -> PathBuf {
@@ -115,7 +133,7 @@ async fn main() {
         max_output_bytes: cli.max_output_bytes,
     };
 
-    let server = Arc::new(McpServer::new(cfg));
+    let server = Arc::new(McpServer::with_mcps_file(cfg, cli.mcps_file.clone()));
 
     let res = if cli.stdio {
         transport::run_stdio(server).await

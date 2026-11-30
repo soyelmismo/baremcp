@@ -25,6 +25,7 @@ If a user hands you this file to deploy **baremcp** on their server or workstati
    - System-wide service (`/etc/systemd/system/baremcp.service`): use `systemd/baremcp-system.service` (`/usr/local/bin/baremcp`, `/etc/baremcp/env`, `User=root`, `WantedBy=multi-user.target`).
    - Bind to `127.0.0.1:8010` (keep port `8010` loopback-only behind Nginx, or bind to a private Tailscale/WireGuard IP only if Nginx runs on another host).
    - Set `BAREMCP_PUBLIC_URL=https://<user-domain>` so built-in OAuth 2.1 discovery and `WWW-Authenticate` work automatically.
+   - Optionally set `BAREMCP_MCPS_FILE` (default `~/.config/baremcp/mcps.json`) for the persistent upstream MCP registry.
    - Keep `EnvironmentFile=` **without** a leading `-` so the service fails closed if the secret file is missing.
 4. Enable and start the service, then verify `curl -fsS http://127.0.0.1:8010/health` returns `{"status":"ok","oauth":true,...}`.
 
@@ -53,14 +54,16 @@ After verification succeeds (or if an external network boundary blocks reachabil
    - Add a `Host <alias>` block (`HostName`, `User`, `IdentityFile`, optional `Port`) to `~/.ssh/config` on the machine running `baremcp`.
    - Copy the machine's SSH public key (`~/.ssh/id_ed25519.pub`) to `~/.ssh/authorized_keys` on each target machine.
    - `baremcp` will automatically discover every alias via `list_hosts` and multiplex connections via `ControlMaster`.
-3. **Ports & external access (if blocked outside the host):**
+3. **How to register upstream MCP servers:**
+   - Use the `mcp` tool (`action: "add"`) to attach any `stdio` (`command`) or Streamable HTTP (`url`) MCP on `"local"` or any SSH host. Entries are keyed by `(host, name)` so identical names can coexist across multiple hosts.
+4. **Ports & external access (if blocked outside the host):**
    - Tell the user exactly which upstream firewall rule to open: allow inbound **TCP 443** (HTTPS) on their cloud security group (OCI/AWS/GCP/Hetzner) or router port-forward to Nginx, and keep **TCP 8010** closed externally. If deploying privately over Tailscale/WireGuard, note the required Tailscale ACL / Serve rule instead.
 
 ---
 
 ## Part 2: Engineering & Code Quality Rules (For Contributors)
 
-- **Pure shell & minimal modules:** Only `exec` and `list_hosts`; no redundant filesystem tools. `src/lib.rs` exposes reusable modules (`shell`, `executor`, `hosts`, `mcp`, `tools`, `oauth/{mod,crypto,state,handlers}`, `transport/{mod,dispatch,session,stdio,http}`).
+- **Minimal 3-tool surface & clean modules:** Only `exec`, `list_hosts`, and `mcp` (multi-host upstream router); no redundant filesystem tools. `src/lib.rs` exposes reusable modules (`shell`, `executor`, `hosts`, `mcp`, `tools`, `upstream/{mod,registry,stdio_client,http_client}`, `oauth/{mod,crypto,state,handlers}`, `transport/{mod,dispatch,session,stdio,http}`).
 - **Compile-time guards (`build.rs`):** Fails compilation if `src/` contains `.unwrap()`, `.expect(`, `allow(dead_code)`, `allow(unused_imports)`, `allow(clippy::too_many_arguments)`, `unbounded_channel`, `static mut`, `#[cfg(test)]`, or any inline tests. All tests live in `tests/` and run 100% offline.
 - **Strict Rust Edition 2024:** `unsafe_code = "forbid"`, MSRV `1.96`, pinned `rust-toolchain.toml`, zero duplicate dependencies (`deny.toml`). Never hold locks across `.await`.
 - **Mandatory pre-commit gate:**

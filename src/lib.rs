@@ -5,3 +5,4 @@ pub mod oauth;
 pub mod shell;
 pub mod tools;
 pub mod transport;
+pub mod upstream;

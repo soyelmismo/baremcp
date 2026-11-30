@@ -1,6 +1,6 @@
 # baremcp
 
-Minimal Rust MCP server: direct local shell, SSH terminal bridge, and built-in OAuth 2.1 in a single static binary.
+Minimal Rust MCP server: direct local shell, SSH terminal bridge, multi-host upstream MCP router, and built-in OAuth 2.1 in a single static binary.
 
 Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`, `server-filesystem`) so only **Nginx** and **`baremcp`** need to run.
 
@@ -11,6 +11,9 @@ Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`
 - **Direct shell execution (`exec`)**: runs commands via `bash -l -s` locally or `ssh <host> bash -l -s` remotely, piping the command over `stdin` so pipes (`|`), redirects (`>`), `&&`, subshells, and heredocs work natively without quoting issues.
 - **Hardened multi-host SSH**: built-in `ControlMaster` multiplexing (`-O check` + `ControlPersist=300` in private `0700` socket dir), TCP/SSH keepalives (`ServerAliveInterval=15`), `StrictHostKeyChecking=accept-new`, and strict host validation.
 - **Host discovery (`list_hosts`)**: lists `"local"` plus concrete `Host` aliases parsed from `~/.ssh/config`.
+- **Multi-host upstream MCP router (`mcp`)**: register, inspect, and invoke any `stdio` or Streamable HTTP MCP server on `"local"` or any SSH host without bloating the top-level tool list.
+  - Keyed by composite `(host, name)` so the same MCP name (e.g. `blender` on `pc` and `blender` on `render`) can coexist on multiple hosts simultaneously.
+  - Persistent registry stored atomically (`0600`) at `--mcps-file` / `BAREMCP_MCPS_FILE` (default `~/.config/baremcp/mcps.json`), with secret `env`/`headers` values redacted in `list`/`add` responses.
 - **Built-in OAuth 2.1 + API Key Auth**: when `--token` (`BAREMCP_TOKEN`) and `--public-url` (`BAREMCP_PUBLIC_URL`) are set, serves RFC 9728 / RFC 8414 discovery, RFC 7591 `/oauth/register`, PKCE `S256` `/oauth/authorize` (with CSRF + owner token confirmation), and `/oauth/token` (`authorization_code` + rotating `refresh_token`), plus `WWW-Authenticate` on `401`.
 - **Two transports**:
   - **Streamable HTTP** (`POST /mcp`, `DELETE /mcp`, `GET /health`) with `Mcp-Session-Id`, Origin validation, and auth (`Authorization: Bearer`, `x-api-key`, `?token=`, `?api_key=`).
@@ -75,6 +78,7 @@ systemctl --user enable --now baremcp.service
 | --- | --- |
 | `exec` | Execute a shell command or script locally (`bash -l -s`) or on a remote SSH host (`ssh <host> bash -l -s`) with timeout and output capping. |
 | `list_hosts` | List `"local"` and non-wildcard `Host` aliases from `~/.ssh/config`. |
+| `mcp` | Manage and invoke upstream MCP servers per `(host, name)` via `action`: `"list"`, `"add"`, `"remove"`, `"tools"`, `"call"`. Supports `stdio` (`command`) and Streamable HTTP (`url`) upstreams on `"local"` or any SSH host. |
 
 ## License
 
