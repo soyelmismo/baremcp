@@ -20,7 +20,9 @@ If a user hands you this file to deploy **baremcp** on their server or workstati
    ```env
    BAREMCP_TOKEN=<generated-hex-token>
    ```
-3. Install `systemd/baremcp.service` (user unit under `~/.config/systemd/user/` or system unit under `/etc/systemd/system/`):
+3. Install the matching systemd unit:
+   - User service (`~/.config/systemd/user/baremcp.service`): use `systemd/baremcp.service` (`~/.local/bin/baremcp`, `~/.config/baremcp/env`, `WantedBy=default.target`).
+   - System-wide service (`/etc/systemd/system/baremcp.service`): use `systemd/baremcp-system.service` (`/usr/local/bin/baremcp`, `/etc/baremcp/env`, `User=root`, `WantedBy=multi-user.target`).
    - Bind to `127.0.0.1:8010` (keep port `8010` loopback-only behind Nginx, or bind to a private Tailscale/WireGuard IP only if Nginx runs on another host).
    - Set `BAREMCP_PUBLIC_URL=https://<user-domain>` so built-in OAuth 2.1 discovery and `WWW-Authenticate` work automatically.
    - Keep `EnvironmentFile=` **without** a leading `-` so the service fails closed if the secret file is missing.
@@ -32,15 +34,17 @@ If a user hands you this file to deploy **baremcp** on their server or workstati
    - Single `location /` passthrough to `http://127.0.0.1:8010` (no separate OAuth port, no hardcoded tokens or auth `if` blocks in Nginx — `baremcp` handles OAuth 2.1 and token verification).
    - Keep `proxy_buffering off`, `proxy_http_version 1.1`, `client_max_body_size 2m`, and `proxy_read_timeout 86400s`.
    - Reuse the host's existing TLS certificate (or issue one via Certbot/ACME if missing).
-3. Test the config (`nginx -t`) and reload Nginx cleanly.
+3. Test and reload Nginx cleanly:
+   - Host Nginx: `nginx -t && systemctl reload nginx`
+   - Containerized Nginx (Docker/Podman): `docker exec <nginx-container> nginx -t && docker exec <nginx-container> nginx -s reload`
 
 ### 4. Verify Ports, Firewall & External Reachability
 1. Check host firewall rules (`ufw`, `firewalld`, `nftables`/`iptables`) to ensure the public HTTPS port (`443` or the user's chosen external port) is allowed while `8010` is **not** exposed to the public internet.
-2. Test the live endpoint from outside (or via the public domain `https://<domain>`):
+2. Test the live endpoint from outside (or via the public domain `https://<domain>`; if hairpin NAT / upstream firewall blocks `https://<domain>` from inside the host, verify the local Nginx vhost with `curl --resolve <domain>:443:127.0.0.1`):
    - `GET https://<domain>/health` → `200 OK`
    - `GET https://<domain>/.well-known/oauth-protected-resource` → `200 OK`
    - `POST https://<domain>/mcp` (no token) → `401 Unauthorized` with `WWW-Authenticate`
-   - `POST https://<domain>/mcp` (`{"jsonrpc":"2.0","id":1,"method":"initialize"}` with `Authorization: Bearer <token>`) → `200 OK`
+   - `POST https://<domain>/mcp` with `-H "Accept: application/json, text/event-stream"` and `-H "Authorization: Bearer <token>"` (`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}`) → `200 OK`
 
 ### 5. Final Handoff to the User
 After verification succeeds (or if an external network boundary blocks reachability), report clearly to the user:
