@@ -17,7 +17,7 @@ const MAX_REFRESH_TOKENS: usize = 1024;
 const MAX_CLIENTS: usize = 1024;
 pub(crate) const MAX_REDIRECT_URIS_PER_CLIENT: usize = 16;
 pub(crate) const MAX_CLIENT_ID_LEN: usize = 256;
-pub(crate) const MAX_STATE_LEN: usize = 512;
+pub(crate) const MAX_STATE_LEN: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct OAuthConfig {
