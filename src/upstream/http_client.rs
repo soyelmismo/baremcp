@@ -115,9 +115,10 @@ async fn cleanup_session(
     session_id: Option<&str>,
     deadline: Instant,
 ) {
-    if let Some(sid) = session_id
-        && let Some(rem) = remaining_secs(deadline)
-    {
+    if let Some(sid) = session_id {
+        let timeout_secs = remaining_secs(deadline).map_or(DELETE_TIMEOUT_CAP_SECS, |rem| {
+            rem.min(DELETE_TIMEOUT_CAP_SECS)
+        });
         let _ = curl_fire_and_forget(
             exec_cfg,
             entry,
@@ -125,7 +126,7 @@ async fn cleanup_session(
             "DELETE",
             None,
             Some(sid),
-            rem.min(DELETE_TIMEOUT_CAP_SECS),
+            timeout_secs,
         )
         .await;
     }
@@ -255,7 +256,7 @@ fn build_curl_script(
     };
 
     let mut script = format!(
-        "umask 077\ncfg_file=\"$(mktemp)\"\ntrap 'rm -f \"$cfg_file\"' EXIT\ncat > \"$cfg_file\" <<'{cfg_delim}'\n{cfg}{cfg_delim}\ncurl -sS{inc_flag} -g --proto =http,https --connect-timeout {conn_timeout} --max-time {timeout_secs} -X {http_method} --config \"$cfg_file\""
+        "umask 077\ncfg_file=\"$(mktemp)\" || exit 1\ntrap 'rm -f \"$cfg_file\"' EXIT\ncat <<'{cfg_delim}' >\"$cfg_file\"\n{cfg}{cfg_delim}\nexec 3<\"$cfg_file\"\nrm -f \"$cfg_file\"\ncurl -sS{inc_flag} -g --proto =http,https --connect-timeout {conn_timeout} --max-time {timeout_secs} -X {http_method} --config /dev/fd/3"
     );
 
     if let Some(body_str) = body {

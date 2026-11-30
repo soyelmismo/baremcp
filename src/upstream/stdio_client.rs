@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::executor::{ExecConfig, ensure_ssh_control_master};
 use crate::mcp::PROTOCOL_VERSION;
@@ -66,6 +67,9 @@ pub async fn stdio_request(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
     let local = is_local_host(Some(&entry.host));
+    let mut remote_env_pairs: Vec<(&str, &str)> = Vec::new();
+    let mut remote_env_sentinel: Option<String> = None;
+
     let mut cmd = if local {
         let mut c = Command::new("bash");
         if let Some(cwd_str) = entry.cwd.as_deref().filter(|s| !s.is_empty()) {
@@ -106,6 +110,7 @@ pub async fn stdio_request(
             c.arg("-l").arg("-c").arg(command_str);
             c.current_dir(&exec_cfg.default_cwd);
         }
+        c.env_remove("BAREMCP_TOKEN");
         for (k, v) in &entry.env {
             if is_valid_env_key(k) {
                 c.env(k, v);
@@ -114,6 +119,28 @@ pub async fn stdio_request(
         c
     } else {
         validate_ssh_host(&entry.host)?;
+        for (k, v) in &entry.env {
+            if is_valid_env_key(k) {
+                if v.contains('\0') {
+                    return Err(format!(
+                        "invalid env value for key '{k}' in MCP '{}': contains NUL byte",
+                        entry.name
+                    ));
+                }
+                remote_env_pairs.push((k.as_str(), v.as_str()));
+            }
+        }
+        if !remote_env_pairs.is_empty() {
+            let mut sentinel = format!("__BAREMCP_ENV_END_{}__", Uuid::new_v4().simple());
+            while remote_env_pairs
+                .iter()
+                .any(|(k, v)| k.contains(&sentinel) || v.contains(&sentinel))
+            {
+                sentinel = format!("__BAREMCP_ENV_END_{}__", Uuid::new_v4().simple());
+            }
+            remote_env_sentinel = Some(sentinel);
+        }
+
         let socket_path = ssh_control_socket_path(&entry.host)?;
         let control_path_opt = format!("ControlPath={}", socket_path.display());
         ensure_ssh_control_master(&entry.host, &control_path_opt, deadline).await;
@@ -121,7 +148,11 @@ pub async fn stdio_request(
             return Err("upstream MCP timed out establishing SSH connection".to_string());
         }
 
-        let remote_cmd = build_remote_exec_command(command_str, entry.cwd.as_deref(), &entry.env);
+        let remote_cmd = build_remote_exec_command(
+            command_str,
+            entry.cwd.as_deref(),
+            remote_env_sentinel.as_deref(),
+        );
         let mut c = Command::new("ssh");
         c.args([
             "-o",
@@ -173,7 +204,13 @@ pub async fn stdio_request(
         .ok_or_else(|| "missing upstream MCP stdout".to_string())?;
     let mut reader = BufReader::new(stdout);
 
-    let result = run_mcp_session(&mut stdin, &mut reader, method, params, deadline).await;
+    let result = async {
+        if let Some(ref sentinel) = remote_env_sentinel {
+            send_remote_env_preamble(&mut stdin, &remote_env_pairs, sentinel, deadline).await?;
+        }
+        run_mcp_session(&mut stdin, &mut reader, method, params, deadline).await
+    }
+    .await;
 
     drop(stdin);
     terminate_child(&mut guard).await;
@@ -183,17 +220,15 @@ pub async fn stdio_request(
 fn build_remote_exec_command(
     command: &str,
     cwd: Option<&str>,
-    env: &std::collections::BTreeMap<String, String>,
+    env_sentinel: Option<&str>,
 ) -> String {
     let mut prefix = String::new();
-    for (k, v) in env {
-        if is_valid_env_key(k) {
-            prefix.push_str("export ");
-            prefix.push_str(k);
-            prefix.push('=');
-            prefix.push_str(&shell_quote(v));
-            prefix.push_str("; ");
-        }
+    if let Some(sentinel) = env_sentinel {
+        prefix.push_str("while IFS= read -r -d '' __bm_k; do [ \"$__bm_k\" = ");
+        prefix.push_str(&shell_quote(sentinel));
+        prefix.push_str(
+            " ] && break; IFS= read -r -d '' __bm_v || exit 1; export \"$__bm_k=$__bm_v\"; done; unset __bm_k __bm_v; ",
+        );
     }
     if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
         prefix.push_str("cd -- ");
@@ -202,6 +237,34 @@ fn build_remote_exec_command(
     }
     let full = format!("{prefix}{command}");
     format!("bash -l -c {}", shell_quote(&full))
+}
+
+async fn send_remote_env_preamble<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    env_pairs: &[(&str, &str)],
+    sentinel: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("upstream MCP timed out".to_string());
+    }
+    let mut payload = Vec::new();
+    for (k, v) in env_pairs {
+        payload.extend_from_slice(k.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(v.as_bytes());
+        payload.push(0);
+    }
+    payload.extend_from_slice(sentinel.as_bytes());
+    payload.push(0);
+    tokio::time::timeout(remaining, async {
+        writer.write_all(&payload).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| "upstream MCP env preamble write timed out".to_string())?
+    .map_err(|e| format!("upstream MCP env preamble write error: {e}"))
 }
 
 async fn run_mcp_session<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
