@@ -86,29 +86,31 @@ pub fn validate_upstream_name(name: &str) -> Result<(), String> {
 }
 
 pub fn validate_upstream_url(raw: &str) -> Result<(), String> {
-    if raw.is_empty()
-        || raw.len() > MAX_URL_LEN
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-        || raw.contains('#')
-    {
-        return Err(format!("invalid MCP url '{raw}'"));
+    if raw.is_empty() {
+        return Err("invalid MCP url: must not be empty".to_string());
+    }
+    if raw.len() > MAX_URL_LEN {
+        return Err(format!(
+            "invalid MCP url: exceeds maximum length of {MAX_URL_LEN} bytes"
+        ));
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) || raw.contains('#') {
+        return Err(
+            "invalid MCP url: contains whitespace, control characters, or fragment".to_string(),
+        );
     }
     let uri: Uri = raw
         .parse()
-        .map_err(|e| format!("invalid MCP url '{raw}': {e}"))?;
+        .map_err(|e| format!("invalid MCP url: failed to parse URI ({e})"))?;
     let scheme = uri.scheme_str().unwrap_or("");
     if !matches!(scheme, "http" | "https") {
-        return Err(format!(
-            "invalid MCP url '{raw}': scheme must be http or https"
-        ));
+        return Err("invalid MCP url: scheme must be http or https".to_string());
     }
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-        return Err(format!(
-            "invalid MCP url '{raw}': embedded credentials are not allowed"
-        ));
+        return Err("invalid MCP url: embedded credentials are not allowed".to_string());
     }
     if uri.host().unwrap_or("").is_empty() {
-        return Err(format!("invalid MCP url '{raw}': missing host"));
+        return Err("invalid MCP url: missing host".to_string());
     }
     Ok(())
 }
