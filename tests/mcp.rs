@@ -42,7 +42,7 @@ async fn initialize_and_tools_list_work() {
         .as_array()
         .expect("tools array")
         .clone();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     for tool in &tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],

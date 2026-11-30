@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -5,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::executor::ExecConfig;
 use crate::tools;
+use crate::upstream::UpstreamManager;
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -73,11 +75,18 @@ impl JsonRpcResponse {
 
 pub struct McpServer {
     pub cfg: Arc<ExecConfig>,
+    pub upstream: Arc<UpstreamManager>,
 }
 
 impl McpServer {
     pub fn new(cfg: ExecConfig) -> Self {
-        Self { cfg: Arc::new(cfg) }
+        Self::with_mcps_file(cfg, None)
+    }
+
+    pub fn with_mcps_file(cfg: ExecConfig, mcps_file: Option<PathBuf>) -> Self {
+        let cfg = Arc::new(cfg);
+        let upstream = Arc::new(UpstreamManager::new(Arc::clone(&cfg), mcps_file));
+        Self { cfg, upstream }
     }
 
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
@@ -153,7 +162,7 @@ impl McpServer {
                         ));
                     }
                 };
-                match tools::call_tool(&self.cfg, name, args).await {
+                match tools::call_tool(&self.cfg, &self.upstream, name, args).await {
                     Ok(result) => JsonRpcResponse::ok(id, result),
                     Err(msg) => JsonRpcResponse::err(id, -32602, msg),
                 }

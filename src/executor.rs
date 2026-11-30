@@ -60,7 +60,11 @@ fn exit_status_code(status: ExitStatus) -> i32 {
     }
 }
 
-async fn ensure_ssh_control_master(host_label: &str, control_path_opt: &str, deadline: Instant) {
+pub(crate) async fn ensure_ssh_control_master(
+    host_label: &str,
+    control_path_opt: &str,
+    deadline: Instant,
+) {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return;
