@@ -271,3 +271,25 @@ not-json\n\
     assert_eq!(lines[4].as_array().expect("batch").len(), 1);
     assert_eq!(lines[4][0]["id"], 1);
 }
+
+#[tokio::test]
+async fn root_route_serves_mcp_initialize() {
+    let (addr, handle) = spawn_http(HttpConfig {
+        token: Some("secret-token".to_string()),
+        public_url: None,
+    })
+    .await;
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+
+    let (status, _head, resp_body) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_str(&resp_body).expect("json");
+    assert_eq!(parsed["result"]["serverInfo"]["name"], "baremcp");
+    handle.abort();
+}
