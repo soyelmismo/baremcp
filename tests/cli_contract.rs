@@ -336,3 +336,138 @@ BAREMCP_TOKEN='cli-secret-tok'
     srv.abort();
     let _ = std::fs::remove_dir_all(&xdg_dir);
 }
+
+#[test]
+fn poll_backoff_and_invalid_token_detection() {
+    use baremcp::client::{is_invalid_member_token_error, next_backoff_secs};
+
+    let mut b = 0;
+    let mut seq = Vec::new();
+    for _ in 0..7 {
+        b = next_backoff_secs(b);
+        seq.push(b);
+    }
+    assert_eq!(seq, vec![1, 2, 4, 8, 15, 15, 15]);
+
+    assert!(is_invalid_member_token_error(
+        "invalid or expired member_token; register again"
+    ));
+    assert!(is_invalid_member_token_error("Invalid member_token"));
+    assert!(!is_invalid_member_token_error(
+        "HTTP request failed: connection refused"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_auto_reregisters_once_on_expired_member_token() {
+    use baremcp::executor::ExecConfig;
+    use baremcp::mcp::McpServer;
+    use baremcp::transport::{HttpConfig, build_router};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 32768,
+    }));
+    let app = build_router(
+        server,
+        HttpConfig {
+            token: Some("rereg-tok".into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let xdg_dir = std::env::temp_dir().join(format!(
+        "baremcp-rereg-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = xdg_dir.join("baremcp");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::write(
+        cfg_dir.join("client.env"),
+        format!(
+            "BAREMCP_URL='http://{addr}/mcp'
+BAREMCP_TOKEN='rereg-tok'
+"
+        ),
+    )
+    .expect("write client.env");
+
+    // Simulate a stale exchange-session.json left over after a daemon restart
+    // (nick is not registered on the fresh server, and member_token is invalid).
+    let sess_file = cfg_dir.join("exchange-session.json");
+    std::fs::write(
+        &sess_file,
+        serde_json::json!({
+            "url": format!("http://{addr}/mcp"),
+            "nick": "auto-bot",
+            "member_token": "stale-expired-token",
+            "rooms": ["general"],
+            "assigned_role": "watcher"
+        })
+        .to_string(),
+    )
+    .expect("write stale session");
+
+    let run_cli = |args: &[&str]| -> std::process::Output {
+        Command::new(bin())
+            .args(args)
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .env_remove("BAREMCP_URL")
+            .env_remove("BAREMCP_TOKEN")
+            .env_remove("BAREMCP_CLIENT_ENV")
+            .output()
+            .expect("run cli")
+    };
+
+    // 1. poll should transparently re-register once and persist a fresh 0600 token.
+    let poll_out = run_cli(&["chat", "poll", "--timeout", "0", "--json"]);
+    assert!(
+        poll_out.status.success(),
+        "poll after stale token failed: {}",
+        String::from_utf8_lossy(&poll_out.stderr)
+    );
+    let poll_json: Value = serde_json::from_slice(&poll_out.stdout).expect("poll json");
+    assert!(poll_json["next_action"].as_str().is_some());
+
+    let updated_raw = std::fs::read_to_string(&sess_file).expect("read updated session");
+    let updated: Value = serde_json::from_str(&updated_raw).expect("parse session");
+    let new_token = updated["member_token"].as_str().expect("new token");
+    assert_ne!(new_token, "stale-expired-token");
+    assert_eq!(updated["nick"], "auto-bot");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sess_file)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. Subsequent send with the persisted refreshed token succeeds.
+    let send_out = run_cli(&[
+        "chat",
+        "send",
+        "recovered-after-restart",
+        "--room",
+        "general",
+    ]);
+    assert!(
+        send_out.status.success(),
+        "send failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&send_out.stdout).contains("recovered-after-restart"));
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&xdg_dir);
+}

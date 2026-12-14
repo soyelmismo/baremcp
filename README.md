@@ -85,7 +85,7 @@ systemctl --user enable --now baremcp.service
 
 The same static `baremcp` binary doubles as a native MCP + Exchange CLI client (zero Python or external runtime required). Running `baremcp` with no subcommand starts the server; passing a subcommand invokes the remote server configured via `BAREMCP_URL`/`BAREMCP_TOKEN` (env or `~/.config/baremcp/client.env` `0600`).
 
-Install the static binary and optionally write `~/.config/baremcp/client.env` (`0600`):
+Install the static **Linux (`x86_64` / `aarch64`)** binary and optionally write `~/.config/baremcp/client.env` (`0600`). The installer verifies SHA256 checksums automatically against the release `SHA256SUMS` file (or a pinned digest via `BAREMCP_SHA256=...` / `--sha256 <hex>`) and aborts on mismatch:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \

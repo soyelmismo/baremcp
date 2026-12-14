@@ -1,19 +1,18 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::mcp::PROTOCOL_VERSION;
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 120;
+const MAX_POLL_BACKOFF_SECS: u64 = 15;
 const USER_AGENT: &str = concat!("baremcp/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Subcommand)]
@@ -210,6 +209,24 @@ struct ExchangeSession {
     member_token: String,
     #[serde(default)]
     rooms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned_role: Option<String>,
+}
+
+pub fn next_backoff_secs(current_secs: u64) -> u64 {
+    if current_secs == 0 {
+        1
+    } else {
+        current_secs.saturating_mul(2).min(MAX_POLL_BACKOFF_SECS)
+    }
+}
+
+pub fn is_invalid_member_token_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid or expired member_token")
+        || lower.contains("invalid member_token")
+        || lower.contains("expired member_token")
+        || lower.contains("unknown member_token")
 }
 
 pub fn config_dir() -> PathBuf {
@@ -397,19 +414,26 @@ struct HttpReply {
 
 struct McpHttpClient {
     cfg: ClientConfig,
+    http: reqwest::Client,
     session_id: Option<String>,
     protocol: String,
     next_id: u64,
 }
 
 impl McpHttpClient {
-    fn new(cfg: ClientConfig) -> Self {
-        Self {
+    fn new(cfg: ClientConfig) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
+        Ok(Self {
             cfg,
+            http,
             session_id: None,
             protocol: PROTOCOL_VERSION.to_string(),
             next_id: 1,
-        }
+        })
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -418,86 +442,51 @@ impl McpHttpClient {
         id
     }
 
-    async fn curl_request(
+    async fn http_request(
         &self,
-        method: &str,
+        method: Method,
         url: &str,
-        body: Option<&[u8]>,
+        body: Option<Vec<u8>>,
         extra_headers: &[(&str, &str)],
         timeout_secs: u64,
     ) -> Result<HttpReply, String> {
-        let mut headers: Vec<String> = vec![
-            format!("User-Agent: {USER_AGENT}"),
-            "Accept: application/json, text/event-stream".to_string(),
-        ];
-        if body.is_some() {
-            headers.push("Content-Type: application/json".to_string());
-        }
+        let mut req = self
+            .http
+            .request(method, url)
+            .header("Accept", "application/json, text/event-stream")
+            .timeout(Duration::from_secs(timeout_secs.max(1)));
+
         if let Some(tok) = self.cfg.token.as_deref() {
-            headers.push(format!("Authorization: Bearer {tok}"));
+            req = req.bearer_auth(tok);
+        }
+        if let Some(bytes) = body {
+            req = req.header("Content-Type", "application/json").body(bytes);
         }
         for (k, v) in extra_headers {
-            headers.push(format!("{k}: {v}"));
+            req = req.header(*k, *v);
         }
 
-        // Write headers into a 0600 temp curl config file so bearer tokens never appear in argv.
-        let cfg_path =
-            std::env::temp_dir().join(format!("baremcp-curl-{}.cfg", Uuid::new_v4().simple()));
-        let mut cfg_buf = String::new();
-        for h in &headers {
-            let escaped = h.replace('\\', "\\\\").replace('"', "\\\"");
-            cfg_buf.push_str(&format!("header = \"{escaped}\"\n"));
-        }
-        write_file_0600(&cfg_path, cfg_buf.as_bytes())?;
-
-        let mut cmd = Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-i")
-            .arg("-X")
-            .arg(method)
-            .arg("--connect-timeout")
-            .arg("10")
-            .arg("--max-time")
-            .arg(timeout_secs.max(1).to_string())
-            .arg("--config")
-            .arg(&cfg_path)
-            .arg(url)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if body.is_some() {
-            cmd.arg("--data-binary").arg("@-").stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(&cfg_path);
-                return Err(format!("failed to invoke curl: {e}"));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request to {url} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let mut headers = BTreeMap::new();
+        for (k, v) in resp.headers() {
+            if let Ok(s) = v.to_str() {
+                headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
             }
-        };
-
-        if let Some(bytes) = body
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            let _ = stdin.write_all(bytes).await;
-            let _ = stdin.shutdown().await;
         }
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed to read HTTP response from {url}: {e}"))?;
 
-        let output = child.wait_with_output().await;
-        let _ = std::fs::remove_file(&cfg_path);
-        let output = output.map_err(|e| format!("curl failed: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!(
-                "HTTP request to {url} failed (curl exit {}): {stderr}",
-                output.status.code().unwrap_or(-1)
-            ));
-        }
-
-        parse_http_reply(&output.stdout)
+        Ok(HttpReply {
+            status,
+            headers,
+            body: body_text,
+        })
     }
 
     async fn initialize(&mut self, timeout_secs: u64) -> Result<(), String> {
@@ -517,7 +506,13 @@ impl McpHttpClient {
         });
         let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         let reply = self
-            .curl_request("POST", &self.cfg.mcp_url, Some(&bytes), &[], timeout_secs)
+            .http_request(
+                Method::POST,
+                &self.cfg.mcp_url,
+                Some(bytes),
+                &[],
+                timeout_secs,
+            )
             .await?;
         if !(200..300).contains(&reply.status) {
             return Err(format!(
@@ -551,10 +546,10 @@ impl McpHttpClient {
                 ("MCP-Protocol-Version", self.protocol.as_str()),
             ];
             let _ = self
-                .curl_request(
-                    "POST",
+                .http_request(
+                    Method::POST,
                     &self.cfg.mcp_url,
-                    Some(&notif_bytes),
+                    Some(notif_bytes),
                     &extra,
                     timeout_secs.min(10),
                 )
@@ -587,10 +582,10 @@ impl McpHttpClient {
                 extra.push(("Mcp-Session-Id", sid));
             }
             let reply = self
-                .curl_request(
-                    "POST",
+                .http_request(
+                    Method::POST,
                     &self.cfg.mcp_url,
-                    Some(&bytes),
+                    Some(bytes),
                     &extra,
                     timeout_secs,
                 )
@@ -635,7 +630,7 @@ impl McpHttpClient {
 
     async fn health(&self) -> Result<(u16, String), String> {
         let url = format!("{}/health", self.cfg.base_url);
-        let reply = self.curl_request("GET", &url, None, &[], 30).await?;
+        let reply = self.http_request(Method::GET, &url, None, &[], 30).await?;
         Ok((reply.status, reply.body))
     }
 
@@ -698,58 +693,104 @@ impl McpHttpClient {
         serde_json::from_str(&text)
             .map_err(|e| format!("invalid exchange JSON payload: {e}: {text}"))
     }
+
+    async fn re_register_session(
+        &mut self,
+        old: &ExchangeSession,
+    ) -> Result<ExchangeSession, String> {
+        let mut reg_params = Map::new();
+        reg_params.insert("action".to_string(), json!("register"));
+        reg_params.insert("nick".to_string(), json!(old.nick));
+        reg_params.insert("role".to_string(), json!("agent"));
+        reg_params.insert("recent_limit".to_string(), json!(0));
+        if !old.rooms.is_empty() {
+            reg_params.insert("rooms".to_string(), json!(old.rooms));
+        }
+        if let Some(role) = old.assigned_role.as_deref()
+            && !role.trim().is_empty()
+        {
+            reg_params.insert("assigned_role".to_string(), json!(role));
+        }
+        let data = self.call_exchange(Value::Object(reg_params), 30).await?;
+        let member_token = data
+            .get("member_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "auto-re-register response missing member_token".to_string())?
+            .to_string();
+        let nick = data
+            .get("nick")
+            .and_then(Value::as_str)
+            .unwrap_or(&old.nick)
+            .to_string();
+        let rooms: Vec<String> = data
+            .get("rooms")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| old.rooms.clone());
+        let assigned_role = data
+            .get("assigned_role")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| old.assigned_role.clone());
+
+        let refreshed = ExchangeSession {
+            url: old.url.clone(),
+            nick,
+            member_token,
+            rooms,
+            assigned_role,
+        };
+        save_exchange_session(&refreshed)?;
+        Ok(refreshed)
+    }
+
+    async fn call_exchange_with_session(
+        &mut self,
+        sess: &mut ExchangeSession,
+        params: &mut Map<String, Value>,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
+        params.insert("member_token".to_string(), json!(sess.member_token));
+        match self
+            .call_exchange(Value::Object(params.clone()), timeout_secs)
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err(err) if is_invalid_member_token_error(&err) => {
+                let refreshed = self.re_register_session(sess).await?;
+                *sess = refreshed;
+                params.insert("member_token".to_string(), json!(sess.member_token));
+                self.call_exchange(Value::Object(params.clone()), timeout_secs)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn call_exchange_optional_session(
+        &mut self,
+        url: &str,
+        params: &mut Map<String, Value>,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
+        if let Some(mut sess) = read_exchange_session(url) {
+            self.call_exchange_with_session(&mut sess, params, timeout_secs)
+                .await
+        } else {
+            self.call_exchange(Value::Object(params.clone()), timeout_secs)
+                .await
+        }
+    }
 }
 
 fn is_session_expired(reply: &HttpReply) -> bool {
     reply.status == 404
         || (reply.status == 400 && reply.body.to_ascii_lowercase().contains("session"))
-}
-
-fn parse_http_reply(raw: &[u8]) -> Result<HttpReply, String> {
-    let text = String::from_utf8_lossy(raw);
-    // Handle multiple header blocks (e.g. 100 Continue or proxy responses).
-    let mut rest = text.as_ref();
-    let header_block = loop {
-        let split = rest
-            .find("\r\n\r\n")
-            .map(|idx| (idx, 4))
-            .or_else(|| rest.find("\n\n").map(|idx| (idx, 2)));
-        let Some((idx, sep_len)) = split else {
-            return Err("malformed HTTP response from curl".to_string());
-        };
-        let candidate = &rest[..idx];
-        rest = &rest[idx + sep_len..];
-        let status_line = candidate.lines().next().unwrap_or_default();
-        if status_line.starts_with("HTTP/")
-            && status_line
-                .split_whitespace()
-                .nth(1)
-                .is_some_and(|code| code == "100")
-        {
-            continue;
-        }
-        break candidate;
-    };
-
-    let status_line = header_block.lines().next().unwrap_or_default();
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("cannot parse HTTP status from '{status_line}'"))?;
-
-    let mut headers = BTreeMap::new();
-    for line in header_block.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    Ok(HttpReply {
-        status,
-        headers,
-        body: rest.to_string(),
-    })
 }
 
 fn extract_rpc_object(reply: &HttpReply, expected_id: u64) -> Result<Value, String> {
@@ -836,7 +877,7 @@ pub async fn run_client(
     token_override: Option<String>,
 ) -> Result<i32, String> {
     let cfg = load_client_config(url_override, token_override)?;
-    let mut client = McpHttpClient::new(cfg);
+    let mut client = McpHttpClient::new(cfg)?;
 
     match cmd {
         ClientCommand::Health => {
@@ -1024,17 +1065,30 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             params.insert("nick".to_string(), json!(nick));
             params.insert("role".to_string(), json!("agent"));
             params.insert("recent_limit".to_string(), json!(recent));
-            if let Some(r) = role {
+            if let Some(r) = role.as_ref() {
                 params.insert("assigned_role".to_string(), json!(r));
             }
             let norm_req = nick.trim().trim_start_matches('@').to_ascii_lowercase();
-            if let Some(existing) = read_exchange_session(&url)
+            let used_existing_token = if let Some(existing) = read_exchange_session(&url)
                 && existing.nick.eq_ignore_ascii_case(&norm_req)
             {
                 params.insert("member_token".to_string(), json!(existing.member_token));
-            }
+                true
+            } else {
+                false
+            };
 
-            let data = client.call_exchange(Value::Object(params), 30).await?;
+            let data = match client
+                .call_exchange(Value::Object(params.clone()), 30)
+                .await
+            {
+                Ok(d) => d,
+                Err(err) if used_existing_token && is_invalid_member_token_error(&err) => {
+                    params.remove("member_token");
+                    client.call_exchange(Value::Object(params), 30).await?
+                }
+                Err(err) => return Err(err),
+            };
             let member_token = data
                 .get("member_token")
                 .and_then(Value::as_str)
@@ -1055,12 +1109,18 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                         .collect()
                 })
                 .unwrap_or_default();
+            let assigned_role = data
+                .get("assigned_role")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(role);
 
             save_exchange_session(&ExchangeSession {
                 url,
                 nick: registered_nick.clone(),
                 member_token,
                 rooms: rooms.clone(),
+                assigned_role,
             })?;
 
             if as_json {
@@ -1100,10 +1160,9 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             loop_mode,
             json: as_json,
         } => {
-            let sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(&url)?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("poll"));
-            params.insert("member_token".to_string(), json!(sess.member_token));
             params.insert("timeout_secs".to_string(), json!(timeout));
             if mentions {
                 params.insert("mentions_only".to_string(), json!(true));
@@ -1123,8 +1182,10 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
 
             if loop_mode {
                 let mut stdout = io::stdout();
+                let mut backoff_secs: u64 = 0;
                 loop {
-                    let poll_fut = client.call_exchange(Value::Object(params.clone()), req_timeout);
+                    let poll_fut =
+                        client.call_exchange_with_session(&mut sess, &mut params, req_timeout);
                     let res = tokio::select! {
                         r = poll_fut => r,
                         _ = tokio::signal::ctrl_c() => {
@@ -1133,6 +1194,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                     };
                     match res {
                         Ok(data) => {
+                            backoff_secs = 0;
                             if let Some(msgs) = data.get("messages").and_then(Value::as_array) {
                                 for msg in msgs {
                                     if as_json {
@@ -1145,16 +1207,13 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                             }
                         }
                         Err(e) => {
-                            let lower = e.to_ascii_lowercase();
-                            if lower.contains("unauthorized")
-                                || lower.contains("expired")
-                                || lower.contains("invalid member_token")
-                            {
+                            if is_invalid_member_token_error(&e) {
                                 return Err(e);
                             }
-                            eprintln!("baremcp chat poll: {e}; retrying in 2s");
+                            backoff_secs = next_backoff_secs(backoff_secs);
+                            eprintln!("baremcp chat poll: {e}; retrying in {backoff_secs}s");
                             tokio::select! {
-                                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                                 _ = tokio::signal::ctrl_c() => { return Ok(0); }
                             }
                         }
@@ -1162,7 +1221,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 }
             } else {
                 let data = client
-                    .call_exchange(Value::Object(params), req_timeout)
+                    .call_exchange_with_session(&mut sess, &mut params, req_timeout)
                     .await?;
                 if as_json {
                     println!(
@@ -1196,7 +1255,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             room,
             json: as_json,
         } => {
-            let sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(&url)?;
             let body_text = if text == "-" {
                 let mut buf = String::new();
                 io::stdin()
@@ -1206,16 +1265,12 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             } else {
                 text
             };
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("send"));
+            params.insert("room".to_string(), json!(room));
+            params.insert("text".to_string(), json!(body_text));
             let data = client
-                .call_exchange(
-                    json!({
-                        "action": "send",
-                        "member_token": sess.member_token,
-                        "room": room,
-                        "text": body_text
-                    }),
-                    30,
-                )
+                .call_exchange_with_session(&mut sess, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1230,10 +1285,9 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
         ChatSubcommand::Rooms { json: as_json } => {
             let mut params = Map::new();
             params.insert("action".to_string(), json!("rooms"));
-            if let Some(sess) = read_exchange_session(&url) {
-                params.insert("member_token".to_string(), json!(sess.member_token));
-            }
-            let data = client.call_exchange(Value::Object(params), 30).await?;
+            let data = client
+                .call_exchange_optional_session(&url, &mut params, 30)
+                .await?;
             if as_json {
                 println!(
                     "{}",
@@ -1287,10 +1341,9 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             if let Some(r) = room {
                 params.insert("room".to_string(), json!(r));
             }
-            if let Some(sess) = read_exchange_session(&url) {
-                params.insert("member_token".to_string(), json!(sess.member_token));
-            }
-            let data = client.call_exchange(Value::Object(params), 30).await?;
+            let data = client
+                .call_exchange_optional_session(&url, &mut params, 30)
+                .await?;
             if as_json {
                 println!(
                     "{}",
@@ -1340,10 +1393,9 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             if let Some(r) = room {
                 params.insert("room".to_string(), json!(r));
             }
-            if let Some(sess) = read_exchange_session(&url) {
-                params.insert("member_token".to_string(), json!(sess.member_token));
-            }
-            let data = client.call_exchange(Value::Object(params), 30).await?;
+            let data = client
+                .call_exchange_optional_session(&url, &mut params, 30)
+                .await?;
             if as_json {
                 println!(
                     "{}",
@@ -1380,10 +1432,9 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             if let Some(f) = from {
                 params.insert("from".to_string(), json!(f));
             }
-            if let Some(sess) = read_exchange_session(&url) {
-                params.insert("member_token".to_string(), json!(sess.member_token));
-            }
-            let data = client.call_exchange(Value::Object(params), 30).await?;
+            let data = client
+                .call_exchange_optional_session(&url, &mut params, 30)
+                .await?;
             if as_json {
                 println!(
                     "{}",
@@ -1409,17 +1460,20 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             assigned_role,
             json: as_json,
         } => {
-            let sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(&url)?;
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("set_role"));
+            params.insert("assigned_role".to_string(), json!(assigned_role));
             let data = client
-                .call_exchange(
-                    json!({
-                        "action": "set_role",
-                        "member_token": sess.member_token,
-                        "assigned_role": assigned_role
-                    }),
-                    30,
-                )
+                .call_exchange_with_session(&mut sess, &mut params, 30)
                 .await?;
+            let new_role = data
+                .get("assigned_role")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            sess.assigned_role = new_role.clone();
+            let _ = save_exchange_session(&sess);
             if as_json {
                 println!(
                     "{}",
@@ -1431,11 +1485,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 .get("nick")
                 .and_then(Value::as_str)
                 .unwrap_or(&sess.nick);
-            let role_str = data
-                .get("assigned_role")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("(cleared)");
+            let role_str = new_role.as_deref().unwrap_or("(cleared)");
             println!("role for @{nick}: {role_str}");
             Ok(0)
         }
@@ -1444,17 +1494,13 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             nick,
             json: as_json,
         } => {
-            let sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(&url)?;
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("invite"));
+            params.insert("room".to_string(), json!(room));
+            params.insert("target_nick".to_string(), json!(nick));
             let data = client
-                .call_exchange(
-                    json!({
-                        "action": "invite",
-                        "member_token": sess.member_token,
-                        "room": room,
-                        "target_nick": nick
-                    }),
-                    30,
-                )
+                .call_exchange_with_session(&mut sess, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
