@@ -22,6 +22,7 @@ import argparse
 import base64
 import hashlib
 import json
+import mimetypes
 import os
 import sys
 import time
@@ -374,7 +375,7 @@ def print_call_result(result: Any, tool: str, max_bytes: int, raw: bool = False)
         sys.stderr.write("TOOL ERROR:\n" + body + "\n")
         raise SystemExit(3)
     printed = False
-    for block in result.get("content", []) or []:
+    for index, block in enumerate(result.get("content", []) or []):
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
@@ -383,7 +384,13 @@ def print_call_result(result: Any, tool: str, max_bytes: int, raw: bool = False)
         elif block.get("type") in ("image", "audio"):
             data = block.get("data")
             if data:
-                sys.stderr.write("[binary content omitted; use --raw to save it]\n")
+                asset_dir = Path(os.environ.get("BAREMCP_ASSET_DIR", "mcp-one-assets"))
+                asset_dir.mkdir(parents=True, exist_ok=True)
+                extension = mimetypes.guess_extension(str(block.get("mimeType", ""))) or ".bin"
+                safe_tool = "".join(char if char.isalnum() or char in "._-" else "_" for char in tool)
+                asset_path = asset_dir / f"{safe_tool}_{index}{extension}"
+                asset_path.write_bytes(base64.b64decode(data))
+                print(f"[saved {block['type']}: {asset_path}]")
                 printed = True
     if not printed and result.get("structuredContent") is not None:
         write_capped(json.dumps(result["structuredContent"], indent=2, ensure_ascii=False),
@@ -653,6 +660,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     except McpError as exc:
         print(f"mcp-one: {exc}", file=sys.stderr)
         return 2
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
+        return 0
     except urllib.error.URLError as exc:
         print(f"mcp-one: network error: {exc}", file=sys.stderr)
         return 2
