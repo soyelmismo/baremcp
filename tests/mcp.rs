@@ -181,7 +181,7 @@ async fn tools_call_exec_works() {
 }
 
 #[tokio::test]
-async fn tools_call_exec_nonzero_exit_sets_is_error() {
+async fn tools_call_exec_nonzero_exit_is_normal_output() {
     let server = test_server();
     let res = server
         .handle_request(JsonRpcRequest {
@@ -199,7 +199,7 @@ async fn tools_call_exec_nonzero_exit_sets_is_error() {
         .expect("tools/call must respond");
     assert!(res.error.is_none());
     let result = res.result.expect("result");
-    assert_eq!(result["isError"], json!(true));
+    assert_eq!(result["isError"], json!(false));
     let text = result["content"][0]["text"].as_str().expect("text");
     assert!(text.contains("\"exit_code\": 7"));
 }
@@ -266,4 +266,29 @@ async fn tools_call_list_hosts_omitted_args_succeeds() {
     assert!(res.error.is_none());
     let result = res.result.expect("result");
     assert_eq!(result["isError"], json!(false));
+}
+
+#[tokio::test]
+async fn tools_call_exec_timeout_sets_is_error() {
+    let server = test_server();
+    let res = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: RequestIdField::Present(json!(8)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "exec",
+                "arguments": {
+                    "command": "sleep 5",
+                    "timeout_secs": 1
+                }
+            })),
+        })
+        .await
+        .expect("tools/call must respond");
+    assert!(res.error.is_none());
+    let result = res.result.expect("result");
+    assert_eq!(result["isError"], json!(true));
+    let text = result["content"][0]["text"].as_str().expect("text");
+    assert!(text.contains("\"timed_out\": true"));
 }

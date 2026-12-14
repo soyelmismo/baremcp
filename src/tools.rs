@@ -164,10 +164,12 @@ pub async fn call_tool(
                 Ok(out) => {
                     let text = serde_json::to_string_pretty(&out)
                         .unwrap_or_else(|_| format!("exit_code={}", out.exit_code));
-                    if out.exit_code == 0 && !out.timed_out {
-                        Ok(ok_text(text))
-                    } else {
+                    // A nonzero exit code is normal command output, not a tool
+                    // failure. Only a timeout means the tool could not complete.
+                    if out.timed_out {
                         Ok(err_text(text))
+                    } else {
+                        Ok(ok_text(text))
                     }
                 }
                 Err(e) => Ok(err_text(e)),
