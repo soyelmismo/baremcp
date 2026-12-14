@@ -35,4 +35,8 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
-skip = []
+skip = [
+    { crate = "base64@0.22", reason = "reqwest 0.12 depends on base64 0.22 while hyper-util uses 0.23" },
+    { crate = "getrandom@0.2", reason = "ring 0.17 depends on getrandom 0.2 while uuid uses 0.4" },
+    { crate = "windows-sys@0.52", reason = "ring 0.17 depends on windows-sys 0.52 while tokio/clap use 0.61" },
+]
