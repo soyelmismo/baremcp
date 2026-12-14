@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use baremcp::client::{ClientCommand, run_client};
 use baremcp::exchange::store::default_exchange_dir;
 use baremcp::executor::ExecConfig;
 use baremcp::mcp::McpServer;
@@ -45,9 +46,13 @@ struct Cli {
     )]
     max_output_bytes: usize,
 
-    /// Optional API key / Bearer token required for HTTP requests to /mcp
-    #[arg(long, env = "BAREMCP_TOKEN")]
+    /// Optional API key / Bearer token (server auth or client Bearer token)
+    #[arg(long, global = true, env = "BAREMCP_TOKEN", hide_env_values = true)]
     token: Option<String>,
+
+    /// Remote MCP endpoint URL for client subcommands (overrides BAREMCP_URL / client.env)
+    #[arg(long, global = true, env = "BAREMCP_URL")]
+    url: Option<String>,
 
     /// Public base URL (e.g. https://mcp.example.tld) to enable built-in OAuth 2.1 discovery and endpoints
     #[arg(long, env = "BAREMCP_PUBLIC_URL")]
@@ -73,6 +78,10 @@ struct Cli {
         value_parser = clap::value_parser!(u64).range(1..=365)
     )]
     exchange_retention_days: u64,
+
+    /// Optional client subcommand (omit to run the MCP server)
+    #[command(subcommand)]
+    command: Option<ClientCommand>,
 }
 
 fn parse_positive_usize(s: &str) -> Result<usize, String> {
@@ -141,6 +150,16 @@ fn validate_http_cli(cli: &Cli) -> Result<(), String> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    if let Some(cmd) = cli.command {
+        match run_client(cmd, cli.url, cli.token).await {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("baremcp error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let cfg = ExecConfig {
         default_cwd: cli.cwd.clone().unwrap_or_else(default_cwd),
         default_timeout_secs: cli.timeout_secs,

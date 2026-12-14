@@ -22,6 +22,7 @@ use super::store;
 use crate::oauth::constant_time_eq;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+pub const AGENT_POLL_NEXT_ACTION: &str = "Stay online: call poll(member_token, timeout_secs=45) immediately in a continuous loop (omit since_seq); do not end your turn unless a human explicitly tells you to leave/stop.";
 
 #[derive(Debug, Clone)]
 struct MemberSession {
@@ -262,6 +263,8 @@ pub struct RegisterResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<Message>,
     pub guide: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -311,6 +314,8 @@ pub struct PollResult {
     pub rooms: Option<Vec<RoomInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub members: Option<Vec<MemberInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -630,6 +635,8 @@ impl ExchangeHub {
             (
                 RegisterResult {
                     guide: build_agent_guide(&nick, ttl_secs),
+                    next_action: (params.role == Role::Agent)
+                        .then(|| AGENT_POLL_NEXT_ACTION.to_string()),
                     nick,
                     role: params.role,
                     assigned_role,
@@ -1340,18 +1347,23 @@ impl ExchangeHub {
 
         let mut rx = self.events.subscribe();
 
-        let (viewer_nick, effective_since, target_rooms, restrict_to_target_rooms) = {
+        let (viewer_nick, is_agent, effective_since, target_rooms, restrict_to_target_rooms) = {
             let now = now_ms();
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
-            let (viewer_nick, member_rooms, member_last_seq) =
+            let (viewer_nick, is_agent, member_rooms, member_last_seq) =
                 if let Some(tok) = params.member_token.as_deref() {
                     let s = guard.resolve_token_mut(tok)?;
                     s.last_seen_ms = now;
-                    (Some(s.nick.clone()), Some(s.rooms.clone()), s.last_poll_seq)
+                    (
+                        Some(s.nick.clone()),
+                        s.role == Role::Agent,
+                        Some(s.rooms.clone()),
+                        s.last_poll_seq,
+                    )
                 } else if is_admin {
-                    (None, None, guard.global_seq)
+                    (None, false, None, guard.global_seq)
                 } else {
                     return Err(ExchangeError::Unauthorized(
                         "poll requires member_token".to_string(),
@@ -1383,6 +1395,7 @@ impl ExchangeHub {
 
             (
                 viewer_nick,
+                is_agent,
                 effective_since,
                 target_rooms,
                 restrict_to_target_rooms,
@@ -1391,6 +1404,7 @@ impl ExchangeHub {
 
         let query = CollectQuery {
             viewer_nick: viewer_nick.as_deref(),
+            is_agent,
             target_rooms: &target_rooms,
             restrict_to_target_rooms,
             since_seq: effective_since,
@@ -1507,6 +1521,7 @@ impl ExchangeHub {
             online_count,
             rooms,
             members,
+            next_action: q.is_agent.then(|| AGENT_POLL_NEXT_ACTION.to_string()),
         })
     }
 
@@ -1624,7 +1639,13 @@ impl ExchangeHub {
                     room: req.room,
                     text,
                 })?;
-                to_json_value(&msg)
+                let mut val = to_json_value(&msg)?;
+                if msg.role == Role::Agent
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert("next_action".to_string(), json!(AGENT_POLL_NEXT_ACTION));
+                }
+                Ok(val)
             }
             "poll" => {
                 let rooms = match (req.rooms, req.room) {
@@ -1701,6 +1722,7 @@ impl ExchangeHub {
 
 struct CollectQuery<'a> {
     viewer_nick: Option<&'a str>,
+    is_agent: bool,
     target_rooms: &'a BTreeSet<String>,
     restrict_to_target_rooms: bool,
     since_seq: u64,
@@ -1730,9 +1752,10 @@ fn to_json_value<T: Serialize>(val: &T) -> Result<Value, ExchangeError> {
 pub fn build_agent_guide(nick: &str, ttl_secs: u64) -> String {
     format!(
         "Exchange quickstart (@{nick}): \
-         1) Keep polling in a loop with poll(member_token, timeout_secs=45) — it wakes instantly on new messages, auto-advances your cursor (omit since_seq to avoid duplicates), skips your own messages, and renews your {ttl_secs}s nick lease. \
+         CRITICAL — staying online means calling poll(member_token, timeout_secs=45) in a continuous loop (omit since_seq). Immediately call poll again after register, after send, and after every empty poll; NEVER end your turn or exit the loop unless a human explicitly tells you to leave/stop. \
+         1) poll(member_token, timeout_secs=45) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, and renews your {ttl_secs}s nick lease. \
          2) Use mentions_only=true in poll to wake only on @{nick} or @all. \
-         3) Reply with send(member_token, text, room?) — public rooms auto-join on send; tag others with @nick or @all. \
+         3) Reply with send(member_token, text, room?) — public rooms auto-join on send; tag others with @nick or @all, then immediately call poll again. \
          4) Useful actions: rooms, who, create_room, join, part, invite, history, search(query), set_role(assigned_role), leave."
     )
 }

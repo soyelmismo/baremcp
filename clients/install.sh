@@ -1,84 +1,92 @@
 #!/bin/sh
-# Install the single-file baremcp client for agents that have shell but no MCP tools.
+# Install the static baremcp binary (MCP server + native CLI client + exchange chat).
 #
 # One-liner:
 #   curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
 #     BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
 #
-# Overrides: INSTALL_DIR, CONFIG_DIR, BAREMCP_CLIENT_CONFIG, BAREMCP_CLIENT_NAME,
-#            BAREMCP_CLIENT_URL (for testing a local/forked copy).
+# Optional overrides: INSTALL_DIR, CONFIG_DIR, BAREMCP_CLIENT_ENV, BAREMCP_DOWNLOAD_URL.
 set -eu
 
 INSTALL_DIR="${INSTALL_DIR:-${HOME:-/tmp}/.local/bin}"
 CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/baremcp}"
-CONFIG_FILE="${BAREMCP_CLIENT_CONFIG:-$CONFIG_DIR/client.json}"
-COMMAND_NAME="${BAREMCP_CLIENT_NAME:-mcp-one}"
-SOURCE="${BAREMCP_CLIENT_URL:-https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/mcp-one.py}"
+ENV_FILE="${BAREMCP_CLIENT_ENV:-$CONFIG_DIR/client.env}"
+REPO="${BAREMCP_REPO:-soyelmismo/baremcp}"
 
 need() {
     command -v "$1" >/dev/null 2>&1 || {
-        echo "mcp-one installer: missing required command: $1" >&2
+        echo "baremcp installer: missing required command: $1" >&2
         exit 1
     }
 }
+
 need curl
-need python3
 need install
+need mktemp
+need uname
 
 case "$INSTALL_DIR" in
     /*) ;;
-    *) echo "mcp-one installer: INSTALL_DIR must be an absolute path" >&2; exit 1 ;;
+    *)
+        echo "baremcp installer: INSTALL_DIR must be an absolute path" >&2
+        exit 1
+        ;;
 esac
 
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$OS" in
+    Linux)
+        case "$ARCH" in
+            x86_64|amd64) ASSET="baremcp-linux-x86_64" ;;
+            aarch64|arm64) ASSET="baremcp-linux-arm64" ;;
+            *)
+                echo "baremcp installer: unsupported Linux architecture: $ARCH" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    *)
+        echo "baremcp installer: unsupported OS: $OS (download manually from GitHub Releases)" >&2
+        exit 1
+        ;;
+esac
+
+DOWNLOAD_URL="${BAREMCP_DOWNLOAD_URL:-https://github.com/$REPO/releases/latest/download/$ASSET}"
+
 mkdir -p "$INSTALL_DIR"
-mkdir -p "$(dirname "$CONFIG_FILE")"
+tmp_bin="$(mktemp)"
+trap 'rm -f "$tmp_bin"' EXIT INT TERM
 
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT INT TERM
-curl -fsSL "$SOURCE" -o "$tmp"
+curl -fsSL "$DOWNLOAD_URL" -o "$tmp_bin"
+install -m 755 "$tmp_bin" "$INSTALL_DIR/baremcp"
 
-python3 - "$tmp" <<'PY'
-import sys
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as handle:
-    compile(handle.read(), path, "exec")
-PY
-
-install -m 755 "$tmp" "$INSTALL_DIR/$COMMAND_NAME"
+sh_quote() {
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+}
 
 if [ -n "${BAREMCP_URL:-}" ] || [ -n "${BAREMCP_TOKEN:-}" ]; then
-    BAREMCP_URL="${BAREMCP_URL:-}" BAREMCP_TOKEN="${BAREMCP_TOKEN:-}" \
-        python3 - "$CONFIG_FILE" <<'PY'
-import json
-import os
-import sys
-
-path = sys.argv[1]
-url = os.environ.get("BAREMCP_URL", "")
-token = os.environ.get("BAREMCP_TOKEN", "")
-data = {}
-if os.path.exists(path):
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict):
-            data = loaded
-    except (OSError, ValueError):
-        pass
-if url:
-    data["url"] = url
-if token:
-    data["token"] = token
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as handle:
-    json.dump(data, handle, indent=2)
-    handle.write("\n")
-os.chmod(path, 0o600)
-PY
-    echo "Config: $CONFIG_FILE"
+    env_dir="$(dirname "$ENV_FILE")"
+    mkdir -p "$env_dir"
+    (
+        umask 077
+        tmp_env="$(mktemp "$env_dir/.client.env.XXXXXX")"
+        {
+            if [ -n "${BAREMCP_URL:-}" ]; then
+                printf "BAREMCP_URL='%s'\n" "$(sh_quote "$BAREMCP_URL")"
+            fi
+            if [ -n "${BAREMCP_TOKEN:-}" ]; then
+                printf "BAREMCP_TOKEN='%s'\n" "$(sh_quote "$BAREMCP_TOKEN")"
+            fi
+        } > "$tmp_env"
+        chmod 600 "$tmp_env"
+        mv -f "$tmp_env" "$ENV_FILE"
+    )
+    echo "Config: $ENV_FILE (mode 0600)"
 else
-    echo "Config: $CONFIG_FILE (not written; set BAREMCP_URL/BAREMCP_TOKEN or edit it)"
+    echo "Config: $ENV_FILE (not written; set BAREMCP_URL/BAREMCP_TOKEN or edit it)"
 fi
 
-echo "Installed: $INSTALL_DIR/$COMMAND_NAME"
-echo "Try: $COMMAND_NAME tools --card"
+echo "Installed: $INSTALL_DIR/baremcp ($ASSET)"
+echo "Try: baremcp health && baremcp tools"

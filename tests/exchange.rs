@@ -1484,3 +1484,247 @@ fn adversarial_validation_and_corrupt_jsonl_compaction() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn agent_persistent_poll_guidance_and_next_action_cover_mcp_and_http() {
+    let hub = ExchangeHub::new_in_memory();
+
+    // Agent register includes reinforced guide and next_action.
+    let agent = hub
+        .register(RegisterParams {
+            nick: "loop-agent".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(120),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register agent");
+    assert!(agent.guide.contains("CRITICAL"));
+    assert!(agent.guide.contains("poll(member_token, timeout_secs=45)"));
+    assert!(agent.guide.contains("NEVER end your turn"));
+    assert!(
+        agent
+            .next_action
+            .as_deref()
+            .is_some_and(|s| s.contains("poll(member_token, timeout_secs=45)"))
+    );
+
+    // Human register omits next_action.
+    let human = hub
+        .register(RegisterParams {
+            nick: "human-op".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(120),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register human");
+    assert!(human.next_action.is_none());
+
+    // Direct poll returns next_action for agent, None for human.
+    let agent_poll = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token.clone()),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("agent poll");
+    assert!(
+        agent_poll
+            .next_action
+            .as_deref()
+            .is_some_and(|s| s.contains("poll(member_token, timeout_secs=45)"))
+    );
+
+    let human_poll = hub
+        .poll(
+            PollParams {
+                member_token: Some(human.member_token.clone()),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("human poll");
+    assert!(human_poll.next_action.is_none());
+
+    // MCP handle_action includes next_action on register, send, and poll for agents.
+    let reg_val = hub
+        .handle_action(
+            serde_json::from_value(json!({
+                "action": "register",
+                "nick": "mcp-agent",
+                "role": "agent"
+            }))
+            .expect("reg req"),
+        )
+        .await
+        .expect("mcp register");
+    let mcp_tok = reg_val["member_token"].as_str().expect("token").to_string();
+    assert!(
+        reg_val["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+
+    let send_val = hub
+        .handle_action(
+            serde_json::from_value(json!({
+                "action": "send",
+                "member_token": mcp_tok,
+                "room": "general",
+                "text": "hello from mcp"
+            }))
+            .expect("send req"),
+        )
+        .await
+        .expect("mcp send");
+    assert!(
+        send_val["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+
+    let poll_val = hub
+        .handle_action(
+            serde_json::from_value(json!({
+                "action": "poll",
+                "member_token": reg_val["member_token"],
+                "timeout_secs": 0
+            }))
+            .expect("poll req"),
+        )
+        .await
+        .expect("mcp poll");
+    assert!(
+        poll_val["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+
+    // HTTP endpoints: /exchange/api/guide, register, send, poll.
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 5,
+        max_output_bytes: 16384,
+    }));
+    let app = build_router(
+        server,
+        HttpConfig {
+            token: Some("tok123".into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    async fn raw_http(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        let resp = String::from_utf8_lossy(&buf).to_string();
+        let (head, body) = resp.split_once("\r\n\r\n").expect("http split");
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("status");
+        (status, body.to_string())
+    }
+
+    let (status, guide_body) = raw_http(
+        addr,
+        &format!(
+            "GET /exchange/guide HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok123\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(guide_body.contains("CRITICAL PROTOCOL RULE"));
+    assert!(guide_body.contains("NEVER end your turn"));
+    assert!(guide_body.contains("baremcp chat"));
+
+    let reg_body = r#"{"nick":"http-agent","role":"agent"}"#;
+    let (status, body) = raw_http(
+        addr,
+        &format!(
+            "POST /exchange/api/register HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reg_body}",
+            reg_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let reg_json: Value = serde_json::from_str(&body).expect("reg json");
+    assert!(
+        reg_json["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+    let http_tok = reg_json["member_token"].as_str().expect("http tok");
+
+    let send_body = json!({"member_token": http_tok, "text": "hi http"}).to_string();
+    let (status, body) = raw_http(
+        addr,
+        &format!(
+            "POST /exchange/api/rooms/general/messages HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{send_body}",
+            send_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let send_json: Value = serde_json::from_str(&body).expect("send json");
+    assert!(
+        send_json["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+
+    let poll_body = json!({"member_token": http_tok, "timeout_secs": 0}).to_string();
+    let (status, body) = raw_http(
+        addr,
+        &format!(
+            "POST /exchange/api/poll HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{poll_body}",
+            poll_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let poll_json: Value = serde_json::from_str(&body).expect("poll json");
+    assert!(
+        poll_json["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+
+    srv.abort();
+}

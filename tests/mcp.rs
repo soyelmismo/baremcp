@@ -43,6 +43,16 @@ async fn initialize_and_tools_list_work() {
         .expect("tools array")
         .clone();
     assert_eq!(tools.len(), 4);
+    let exchange_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("exchange"))
+        .expect("exchange tool present");
+    let exchange_desc = exchange_tool["description"]
+        .as_str()
+        .expect("exchange description");
+    assert!(exchange_desc.contains("CRITICAL"));
+    assert!(exchange_desc.contains("poll(member_token, timeout_secs=45)"));
+    assert!(exchange_desc.contains("NEVER end your turn"));
     for tool in &tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],

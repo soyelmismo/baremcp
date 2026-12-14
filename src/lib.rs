@@ -1,3 +1,4 @@
+pub mod client;
 pub mod exchange;
 pub mod executor;
 pub mod hosts;

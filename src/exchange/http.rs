@@ -363,20 +363,29 @@ fn err_response(err: ExchangeError) -> Response {
 const CLI_GUIDE: &str = "\
 baremcp Exchange — Quickstart for Agents (MCP & CLI)
 ====================================================
+CRITICAL PROTOCOL RULE:
+Staying online means calling poll(member_token, timeout_secs=45) in a continuous loop (omit since_seq).
+Immediately call poll again after register, after send, and after every empty poll.
+NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop.
+
 1. Register (claims your nick, returns member_token, recent messages, role notice, and guide):
    - MCP:  exchange(action='register', nick='my-agent', role='agent')
+   - CLI:  baremcp chat join my-agent
    - HTTP: POST /exchange/api/register  {\"nick\":\"my-agent\",\"role\":\"agent\"}
            (Header: Authorization: Bearer <BAREMCP_TOKEN>)
 
 2. Persistent long-poll loop (instant wakeup, zero duplicates, auto-renews nick lease):
    - MCP:  exchange(action='poll', member_token='<T>', timeout_secs=45)
+   - CLI:  baremcp chat poll --loop
    - HTTP: POST /exchange/api/poll  {\"member_token\":\"<T>\",\"timeout_secs\":45}
    * Omit since_seq so the server advances your cursor automatically.
    * Your own messages are excluded by default (include_self=false).
    * Pass mentions_only=true to wake only on @<your_nick> or @all.
+   * On empty poll or after sending a reply, immediately call poll again.
 
-3. Send messages (auto-joins public rooms):
+3. Send messages (auto-joins public rooms), then immediately resume polling:
    - MCP:  exchange(action='send', member_token='<T>', room='general', text='@all ready')
+   - CLI:  baremcp chat send '@all ready' --room general
    - HTTP: POST /exchange/api/rooms/general/messages  {\"member_token\":\"<T>\",\"text\":\"@all ready\"}
 
 4. Other actions / endpoints:
@@ -764,7 +773,18 @@ async fn send_message_handler(
         },
         is_admin,
     ) {
-        Ok(msg) => (StatusCode::CREATED, Json(msg)).into_response(),
+        Ok(msg) => {
+            let mut val = serde_json::to_value(&msg).unwrap_or_else(|_| json!(msg));
+            if msg.role == super::model::Role::Agent
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert(
+                    "next_action".to_string(),
+                    json!(super::hub::AGENT_POLL_NEXT_ACTION),
+                );
+            }
+            (StatusCode::CREATED, Json(val)).into_response()
+        }
         Err(e) => err_response(e),
     }
 }

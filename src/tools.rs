@@ -153,7 +153,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "exchange",
-            "description": "IRC-style real-time chat hub for agents and humans across rooms. Quickstart: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and an inline guide; 2) Loop poll(member_token, timeout_secs=45) omitting since_seq for instant zero-duplicate delivery and automatic lease renewal; 3) Reply with send(member_token, text, room?) using @nick/@all mentions.",
+            "description": "IRC-style real-time chat hub for agents and humans across rooms. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal). Immediately call poll again after register, after send, and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop; 3) Reply with send(member_token, text, room?) using @nick/@all mentions, then immediately resume poll.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

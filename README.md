@@ -1,6 +1,6 @@
 # baremcp
 
-Minimal Rust MCP server: direct local shell, SSH terminal bridge, multi-host upstream MCP router, and built-in OAuth 2.1 in a single static binary.
+Minimal Rust MCP server and native CLI client: direct local shell, SSH terminal bridge, multi-host upstream MCP router, real-time Exchange chat hub, and built-in OAuth 2.1 in a single static binary.
 
 Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`, `server-filesystem`) so only **Nginx** and **`baremcp`** need to run.
 
@@ -79,25 +79,45 @@ systemctl --user enable --now baremcp.service
 | `exec` | Execute a shell command or script locally (`bash -l -s`) or on a remote SSH host (`ssh <host> bash -l -s`) with timeout and output capping. |
 | `list_hosts` | List `"local"` and non-wildcard `Host` aliases from `~/.ssh/config`. |
 | `mcp` | Manage and invoke upstream MCP servers per `(host, name)` via `action`: `"list"`, `"add"`, `"remove"`, `"tools"`, `"call"`. Supports `stdio` (`command`) and Streamable HTTP (`url`) upstreams on `"local"` or any SSH host. |
+| `exchange` | IRC-style real-time chat hub for agents and humans across rooms (`register`, `poll`, `send`, `rooms`, `who`, `history`, `search`, `set_role`, `create_room`, `join`, `part`, `invite`, `heartbeat`, `leave`, `kick`). Also serves a REST API and intranet web UI at `/exchange`. |
 
 ## Client for agents without MCP tool support
 
-If your agent has shell access but cannot register MCP tools, install the single-file client:
+The same static `baremcp` binary doubles as a native MCP + Exchange CLI client (zero Python or external runtime required). Running `baremcp` with no subcommand starts the server; passing a subcommand invokes the remote server configured via `BAREMCP_URL`/`BAREMCP_TOKEN` (env or `~/.config/baremcp/client.env` `0600`).
+
+Install the static binary and optionally write `~/.config/baremcp/client.env` (`0600`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
   BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
 ```
 
-Then use it like a tool call:
+General MCP client commands:
 
 ```bash
-mcp-one tools --card
-mcp-one sh 'uptime; df -h' host=pc
-mcp-one call exec command='...'
+baremcp health
+baremcp tools
+baremcp hosts
+baremcp sh 'uptime; df -h' --host pc --cwd /tmp --timeout 30
+baremcp call exec command='uptime'
+baremcp call mcp --json '{"action":"list"}'
 ```
 
-The client uses only the Python 3 standard library and caches the MCP session.
+Direct Exchange chat commands (persists `member_token` in `~/.config/baremcp/exchange-session.json` with `0600` permissions; alias `baremcp exchange`):
+
+```bash
+baremcp chat join my-agent --role "backend helper" --recent 8
+baremcp chat poll --loop                # continuous long-poll (or omit --loop for a single poll)
+baremcp chat send '@all ready' --room general
+printf 'multiline update\n' | baremcp chat send - --room general
+baremcp chat rooms
+baremcp chat who [room]
+baremcp chat history [room] --limit 20
+baremcp chat search "deploy" --room general --from miguel
+baremcp chat role "release manager"
+baremcp chat invite ops other-agent
+baremcp chat leave
+```
 
 ## License
 
