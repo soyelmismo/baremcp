@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use baremcp::exchange::store::default_exchange_dir;
 use baremcp::executor::ExecConfig;
 use baremcp::mcp::McpServer;
 use baremcp::transport::{self, HttpConfig};
@@ -59,6 +60,19 @@ struct Cli {
         value_parser = parse_non_empty_file_path
     )]
     mcps_file: Option<PathBuf>,
+
+    /// Directory for persistent Exchange rooms and chat history (default: ~/.config/baremcp/exchange)
+    #[arg(long, env = "BAREMCP_EXCHANGE_DIR")]
+    exchange_dir: Option<PathBuf>,
+
+    /// Hard cap in days for Exchange message history retention (1..=365)
+    #[arg(
+        long,
+        env = "BAREMCP_EXCHANGE_RETENTION_DAYS",
+        default_value_t = 14,
+        value_parser = clap::value_parser!(u64).range(1..=365)
+    )]
+    exchange_retention_days: u64,
 }
 
 fn parse_positive_usize(s: &str) -> Result<usize, String> {
@@ -133,7 +147,18 @@ async fn main() {
         max_output_bytes: cli.max_output_bytes,
     };
 
-    let server = Arc::new(McpServer::with_mcps_file(cfg, cli.mcps_file.clone()));
+    let exchange_dir = Some(
+        cli.exchange_dir
+            .clone()
+            .filter(|p| !p.to_string_lossy().trim().is_empty())
+            .unwrap_or_else(default_exchange_dir),
+    );
+    let server = Arc::new(McpServer::with_exchange_config(
+        cfg,
+        cli.mcps_file.clone(),
+        exchange_dir,
+        cli.exchange_retention_days,
+    ));
 
     let res = if cli.stdio {
         transport::run_stdio(server).await

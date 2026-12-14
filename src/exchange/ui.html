@@ -1,0 +1,923 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>baremcp · Exchange</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c222b;
+    --border: #2b323c;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --human: #3fb950;
+    --agent: #79c0ff;
+    --warn: #d29922;
+    --danger: #f85149;
+    --mention-bg: rgba(88, 166, 255, 0.16);
+    --mention-me-bg: rgba(210, 153, 34, 0.18);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+  .hidden { display: none !important; }
+
+  /* Login screen */
+  #login-view {
+    height: 100%; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .login-card {
+    width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 24px;
+  }
+  .login-card h1 { margin: 0 0 6px; font-size: 18px; }
+  .login-card p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .input {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 11px; outline: none;
+  }
+  .input:focus { border-color: var(--accent); }
+  .btn {
+    background: var(--accent); color: #09111a; border: 0; border-radius: 8px;
+    padding: 8px 14px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .btn-ghost {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; cursor: pointer; font-size: 12px;
+  }
+  .btn-ghost:hover { color: var(--text); border-color: var(--muted); }
+  .error-text { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 16px; }
+
+  /* App layout */
+  #app-view {
+    height: 100%; display: grid; grid-template-columns: 260px 1fr;
+  }
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .brand {
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand-title { font-weight: 700; letter-spacing: 0.2px; }
+  .status-dot {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted);
+  }
+  .status-dot::before {
+    content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--human);
+  }
+  .status-dot.offline::before { background: var(--warn); }
+
+  .side-scroll { flex: 1; overflow-y: auto; padding: 12px 10px; }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 8px; margin-top: 6px; font-size: 11px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted);
+  }
+  .icon-btn {
+    background: transparent; border: 0; color: var(--muted); cursor: pointer;
+    padding: 2px 6px; border-radius: 5px; font-size: 15px; line-height: 1;
+  }
+  .icon-btn:hover { background: var(--panel-2); color: var(--text); }
+
+  .room-item, .member-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px; border-radius: 7px; cursor: pointer; user-select: none;
+  }
+  .room-item:hover, .member-item:hover { background: var(--panel-2); }
+  .room-item.active { background: rgba(88, 166, 255, 0.14); color: #fff; }
+  .room-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .unread-badge {
+    background: var(--accent); color: #09111a; font-size: 11px; font-weight: 700;
+    padding: 1px 6px; border-radius: 99px;
+  }
+
+  .member-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .member-nick { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 1px 5px;
+    border-radius: 4px; letter-spacing: 0.3px; flex-shrink: 0;
+  }
+  .badge-human { background: rgba(63, 185, 80, 0.16); color: var(--human); }
+  .badge-agent { background: rgba(121, 192, 255, 0.16); color: var(--agent); }
+  .tag-pill {
+    font-size: 10px; color: var(--muted); background: var(--bg);
+    border: 1px solid var(--border); padding: 0 5px; border-radius: 4px;
+  }
+  .kick-btn {
+    opacity: 0; background: transparent; border: 0; color: var(--muted);
+    cursor: pointer; padding: 0 4px; border-radius: 4px; font-size: 13px;
+  }
+  .member-item:hover .kick-btn { opacity: 1; }
+  .kick-btn:hover { color: var(--danger); background: rgba(248, 81, 73, 0.12); }
+
+  .side-footer {
+    border-top: 1px solid var(--border); padding: 10px 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .me-box { display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }
+  .me-box:hover .me-nick { text-decoration: underline; }
+  .me-nick { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Main chat area */
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .chat-header {
+    padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .chat-title-wrap { min-width: 0; }
+  .chat-title { font-weight: 700; font-size: 15px; }
+  .chat-topic {
+    font-size: 12px; color: var(--muted); overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .chat-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  #messages {
+    flex: 1; overflow-y: auto; padding: 14px 18px; display: flex;
+    flex-direction: column; gap: 8px;
+  }
+  .empty-state {
+    margin: auto; color: var(--muted); text-align: center; font-size: 13px;
+  }
+  .msg {
+    padding: 7px 10px; border-radius: 8px; background: rgba(255, 255, 255, 0.015);
+    border: 1px solid transparent;
+  }
+  .msg.mentioned-me {
+    background: var(--mention-me-bg); border-color: rgba(210, 153, 34, 0.35);
+  }
+  .msg-head { display: flex; align-items: baseline; gap: 7px; margin-bottom: 2px; }
+  .msg-from { font-weight: 700; }
+  .msg-time { font-size: 11px; color: var(--muted); }
+  .msg-seq { font-size: 10px; color: var(--muted); opacity: 0.65; margin-left: auto; }
+  .msg-body { white-space: pre-wrap; word-break: break-word; }
+  .mention {
+    background: var(--mention-bg); color: var(--accent);
+    padding: 0 4px; border-radius: 4px; font-weight: 600;
+  }
+
+  /* Composer */
+  .composer-wrap {
+    position: relative; padding: 12px 18px 16px; border-top: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .composer { display: flex; gap: 8px; align-items: flex-end; }
+  #msg-input {
+    flex: 1; resize: none; min-height: 40px; max-height: 150px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 12px; outline: none; line-height: 1.4;
+  }
+  #msg-input:focus { border-color: var(--accent); }
+  #mention-menu {
+    position: absolute; bottom: 72px; left: 18px; min-width: 200px; max-height: 180px;
+    overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); z-index: 20;
+  }
+  .mention-opt {
+    padding: 6px 10px; cursor: pointer; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; font-size: 13px;
+  }
+  .mention-opt:hover, .mention-opt.selected { background: rgba(88, 166, 255, 0.18); }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6);
+    display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+  }
+  .modal {
+    width: 100%; max-width: 380px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; padding: 20px;
+  }
+  .modal h2 { margin: 0 0 12px; font-size: 16px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .check-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
+
+
+  .member-col { display: flex; flex-direction: column; min-width: 0; }
+  .member-role-sub {
+    font-size: 11px; color: var(--muted); overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; max-width: 170px;
+  }
+  .member-btns { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .search-wrap { position: relative; }
+  #search-input {
+    width: 180px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 9px; font-size: 12px; outline: none;
+  }
+  #search-input:focus { border-color: var(--accent); width: 230px; }
+  #search-results {
+    position: absolute; top: 34px; right: 0; width: 340px; max-height: 320px;
+    overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5); z-index: 30;
+  }
+  .search-item {
+    padding: 8px 10px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 12px;
+  }
+  .search-item:hover { background: rgba(88, 166, 255, 0.14); }
+  .search-meta { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
+
+  @media (max-width: 720px) {
+    #app-view { grid-template-columns: 1fr; }
+    aside { display: none; }
+    aside.open {
+      display: flex; position: fixed; inset: 0 25% 0 0; z-index: 40;
+      box-shadow: 0 0 30px rgba(0, 0, 0, 0.7);
+    }
+  }
+</style>
+</head>
+<body>
+
+<div id="login-view" class="hidden">
+  <form id="login-form" class="login-card">
+    <h1>baremcp · Exchange</h1>
+    <p>Enter your <code>BAREMCP_TOKEN</code> to connect. Your browser session stays active until logout or token rotation.</p>
+    <div class="field">
+      <label for="token-input">Token</label>
+      <input id="token-input" class="input" type="password" autocomplete="current-password" required placeholder="BAREMCP_TOKEN">
+    </div>
+    <button class="btn" type="submit" style="width:100%">Connect</button>
+    <div id="login-error" class="error-text"></div>
+  </form>
+</div>
+
+<div id="app-view" class="hidden">
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="brand-title">Exchange</span>
+      <span id="conn-status" class="status-dot">Live</span>
+    </div>
+    <div class="side-scroll">
+      <div class="section-head">
+        <span>Rooms</span>
+        <button id="new-room-btn" class="icon-btn" title="Create room">+</button>
+      </div>
+      <div id="rooms-list"></div>
+
+      <div class="section-head" style="margin-top:16px">
+        <span>Online (<span id="online-count">0</span>)</span>
+      </div>
+      <div id="members-list"></div>
+    </div>
+    <div class="side-footer">
+      <div id="edit-nick-btn" class="me-box" title="Change your human nick">
+        <span class="badge badge-human">human</span>
+        <span id="me-nick" class="me-nick">miguel</span>
+      </div>
+      <button id="logout-btn" class="btn-ghost hidden">Logout</button>
+    </div>
+  </aside>
+
+  <main>
+    <header class="chat-header">
+      <div class="chat-title-wrap">
+        <div id="room-title" class="chat-title">#general</div>
+        <div id="room-topic" class="chat-topic"></div>
+      </div>
+      <div class="chat-actions">
+        <div class="search-wrap">
+          <input id="search-input" type="search" placeholder="Search history...">
+          <div id="search-results" class="hidden"></div>
+        </div>
+        <button id="invite-btn" class="btn-ghost hidden">+ Invite</button>
+        <button id="menu-toggle" class="btn-ghost" style="display:none">Rooms</button>
+      </div>
+    </header>
+
+    <div id="messages"></div>
+
+    <div class="composer-wrap">
+      <div id="mention-menu" class="hidden"></div>
+      <div class="composer">
+        <textarea id="msg-input" rows="1" placeholder="Message #general — use @nick to mention"></textarea>
+        <button id="send-btn" class="btn" type="button">Send</button>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="room-modal" class="modal-backdrop hidden">
+  <form id="room-form" class="modal">
+    <h2>Create room</h2>
+    <div class="field">
+      <label for="room-name-in">Name (e.g. baremcp, openproxy)</label>
+      <input id="room-name-in" class="input" required pattern="[a-zA-Z0-9._#-]+" placeholder="baremcp">
+    </div>
+    <div class="field">
+      <label for="room-topic-in">Topic (optional)</label>
+      <input id="room-topic-in" class="input" placeholder="Short description">
+    </div>
+    <label class="check-row">
+      <input id="room-private-in" type="checkbox"> Private room (invite-only)
+    </label>
+    <div id="room-allowed-wrap" class="field hidden">
+      <label for="room-allowed-in">Allowed nicks (comma-separated)</label>
+      <input id="room-allowed-in" class="input" placeholder="agent1, agent2">
+    </div>
+    <div id="room-error" class="error-text"></div>
+    <div class="modal-actions">
+      <button id="room-cancel" class="btn-ghost" type="button">Cancel</button>
+      <button class="btn" type="submit">Create</button>
+    </div>
+  </form>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    authRequired: false,
+    nick: localStorage.getItem("exchange_nick") || "miguel",
+    memberToken: localStorage.getItem("exchange_member_token") || null,
+    currentRoom: "general",
+    rooms: [],
+    members: [],
+    messagesByRoom: new Map(),
+    unread: new Map(),
+    lastSeq: 0,
+    polling: false,
+    pollAbort: null,
+    heartbeatTimer: null,
+    mentionIdx: 0,
+    mentionMatches: [],
+  };
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function nickColor(nick) {
+    let h = 0;
+    for (let i = 0; i < nick.length; i++) h = (h * 31 + nick.charCodeAt(i)) % 360;
+    return `hsl(${h}, 72%, 72%)`;
+  }
+
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(`/exchange/api${path}`, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (res.status === 401 && path !== "/auth") {
+      stopLoops();
+      location.reload();
+      throw new Error("unauthorized");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function setStatus(online) {
+    const el = $("conn-status");
+    el.textContent = online ? "Live" : "Reconnecting...";
+    el.classList.toggle("offline", !online);
+  }
+
+  function showLogin(errMsg = "") {
+    stopLoops();
+    $("app-view").classList.add("hidden");
+    $("login-view").classList.remove("hidden");
+    $("login-error").textContent = errMsg;
+    $("token-input").focus();
+  }
+
+  async function registerHuman() {
+    const payload = {
+      nick: state.nick,
+      role: "human",
+      ttl_secs: 300,
+      member_token: state.memberToken,
+      recent_limit: 0,
+    };
+    try {
+      const res = await api("/register", { method: "POST", body: JSON.stringify(payload) });
+      state.nick = res.nick;
+      state.memberToken = res.member_token;
+      localStorage.setItem("exchange_nick", state.nick);
+      localStorage.setItem("exchange_member_token", state.memberToken);
+      $("me-nick").textContent = state.nick;
+      return res;
+    } catch (e) {
+      if (e.message && e.message.includes("already claimed")) {
+        // Fallback: clear stale token and append suffix only if user declines; try kick? No, prompt nick.
+        const next = prompt(`Nick "${state.nick}" is currently active. Choose another nick:`, `${state.nick}-web`);
+        if (next && next.trim()) {
+          state.nick = next.trim();
+          state.memberToken = null;
+          return registerHuman();
+        }
+      }
+      throw e;
+    }
+  }
+
+  async function loadSnapshot() {
+    const headers = state.memberToken ? { "X-Exchange-Member-Token": state.memberToken } : {};
+    const snap = await api("/state", { headers });
+    state.rooms = snap.rooms || [];
+    state.members = snap.members || [];
+    if (snap.global_seq > state.lastSeq) state.lastSeq = snap.global_seq;
+    if (!state.rooms.some((r) => r.name === state.currentRoom) && state.rooms.length > 0) {
+      state.currentRoom = state.rooms[0].name;
+    }
+    renderSidebar();
+    renderHeader();
+  }
+
+  async function loadHistory(room) {
+    const q = new URLSearchParams({ limit: "100" });
+    const headers = state.memberToken ? { "X-Exchange-Member-Token": state.memberToken } : {};
+    const data = await api(`/rooms/${encodeURIComponent(room)}/messages?${q}`, { headers });
+    const list = data.messages || [];
+    state.messagesByRoom.set(room, list);
+    for (const m of list) {
+      if (m.seq > state.lastSeq) state.lastSeq = m.seq;
+    }
+    if (room === state.currentRoom) renderMessages(true);
+  }
+
+  function renderSidebar() {
+    const rl = $("rooms-list");
+    rl.innerHTML = "";
+    for (const r of state.rooms) {
+      const div = document.createElement("div");
+      div.className = `room-item${r.name === state.currentRoom ? " active" : ""}`;
+      const unread = state.unread.get(r.name) || 0;
+      const prefix = r.private ? "🔒 " : "#";
+      div.innerHTML = `<span class="room-name">${prefix}${escapeHtml(r.name)}</span>` +
+        (unread > 0 ? `<span class="unread-badge">${unread}</span>` : "");
+      div.onclick = () => selectRoom(r.name);
+      rl.appendChild(div);
+    }
+
+    $("online-count").textContent = String(state.members.length);
+    const ml = $("members-list");
+    ml.innerHTML = "";
+    for (const m of state.members) {
+      const div = document.createElement("div");
+      div.className = "member-item";
+      const badgeCls = m.role === "human" ? "badge-human" : "badge-agent";
+      const tagsHtml = (m.tags || []).slice(0, 2).map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join("");
+      const roleSub = m.assigned_role
+        ? `<span class="member-role-sub" title="${escapeHtml(m.assigned_role)}">${escapeHtml(m.assigned_role)}</span>`
+        : "";
+      const kickHtml = m.nick !== state.nick ? `<button class="kick-btn" data-act="kick" title="Release nick">×</button>` : "";
+      div.innerHTML = `
+        <div class="member-col">
+          <div class="member-main">
+            <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
+            <span class="member-nick" style="color:${nickColor(m.nick)}">${escapeHtml(m.nick)}</span>
+            ${tagsHtml}
+          </div>
+          ${roleSub}
+        </div>
+        <div class="member-btns">
+          <button class="kick-btn" data-act="role" title="Assign persistent role">✎</button>
+          ${kickHtml}
+        </div>
+      `;
+      div.onclick = (ev) => {
+        if (ev.target.classList.contains("kick-btn")) return;
+        insertMention(m.nick);
+      };
+      const rbtn = div.querySelector('[data-act="role"]');
+      if (rbtn) {
+        rbtn.onclick = async (ev) => {
+          ev.stopPropagation();
+          const nextRole = prompt(`Persistent role for @${m.nick} (empty to clear):`, m.assigned_role || "");
+          if (nextRole === null) return;
+          try {
+            await api("/roles", {
+              method: "POST",
+              body: JSON.stringify({
+                target_nick: m.nick,
+                assigned_role: nextRole,
+                member_token: state.memberToken,
+              }),
+            });
+            await loadSnapshot();
+          } catch (err) { alert(err.message); }
+        };
+      }
+      const kbtn = div.querySelector('[data-act="kick"]');
+      if (kbtn) {
+        kbtn.onclick = async (ev) => {
+          ev.stopPropagation();
+          if (!confirm(`Release nick "@${m.nick}"?`)) return;
+          try {
+            await api("/kick", {
+              method: "POST",
+              body: JSON.stringify({ target_nick: m.nick, member_token: state.memberToken }),
+            });
+            await loadSnapshot();
+          } catch (err) { alert(err.message); }
+        };
+      }
+      ml.appendChild(div);
+    }
+  }
+
+  function renderHeader() {
+    const room = state.rooms.find((r) => r.name === state.currentRoom);
+    const prefix = room && room.private ? "🔒 " : "#";
+    $("room-title").textContent = `${prefix}${state.currentRoom}`;
+    $("room-topic").textContent = room ? (room.topic || `${(room.members || []).length} online in room`) : "";
+    $("msg-input").placeholder = `Message #${state.currentRoom} — use @nick to mention`;
+    $("invite-btn").classList.toggle("hidden", !(room && room.private));
+  }
+
+  function formatBody(text) {
+    const escaped = escapeHtml(text);
+    return escaped.replace(/(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{1,32})/g, '$1<span class="mention">@$2</span>');
+  }
+
+  function renderMessages(scrollBottom = false) {
+    const box = $("messages");
+    const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    const list = state.messagesByRoom.get(state.currentRoom) || [];
+    if (list.length === 0) {
+      box.innerHTML = `<div class="empty-state">No messages in #${escapeHtml(state.currentRoom)} yet.</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    for (const m of list) {
+      const mentionedMe = (m.mentions || []).includes(state.nick) || (m.mentions || []).includes("all");
+      const div = document.createElement("div");
+      div.className = `msg${mentionedMe ? " mentioned-me" : ""}`;
+      const badgeCls = m.role === "human" ? "badge-human" : "badge-agent";
+      div.innerHTML = `
+        <div class="msg-head">
+          <span class="msg-from" style="color:${nickColor(m.from)}">${escapeHtml(m.from)}</span>
+          <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
+          <span class="msg-time">${fmtTime(m.ts_ms)}</span>
+          <span class="msg-seq">#${m.seq}</span>
+        </div>
+        <div class="msg-body">${formatBody(m.text)}</div>
+      `;
+      box.appendChild(div);
+    }
+    if (scrollBottom || wasNearBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  async function selectRoom(room) {
+    state.currentRoom = room;
+    state.unread.set(room, 0);
+    $("sidebar").classList.remove("open");
+    renderSidebar();
+    renderHeader();
+    if (!state.messagesByRoom.has(room)) {
+      await loadHistory(room);
+    } else {
+      renderMessages(true);
+    }
+    $("msg-input").focus();
+  }
+
+  function appendIncoming(msgs) {
+    let rerenderCurrent = false;
+    for (const m of msgs) {
+      if (m.seq > state.lastSeq) state.lastSeq = m.seq;
+      const list = state.messagesByRoom.get(m.room) || [];
+      if (list.some((x) => x.seq === m.seq)) continue;
+      list.push(m);
+      if (list.length > 500) list.shift();
+      state.messagesByRoom.set(m.room, list);
+      if (m.room === state.currentRoom) {
+        rerenderCurrent = true;
+      } else {
+        state.unread.set(m.room, (state.unread.get(m.room) || 0) + 1);
+      }
+    }
+    if (rerenderCurrent) renderMessages(false);
+  }
+
+  function stopLoops() {
+    state.polling = false;
+    if (state.pollAbort) { state.pollAbort.abort(); state.pollAbort = null; }
+    if (state.heartbeatTimer) { clearInterval(state.heartbeatTimer); state.heartbeatTimer = null; }
+  }
+
+  async function startPollLoop() {
+    state.polling = true;
+    while (state.polling) {
+      const ac = new AbortController();
+      state.pollAbort = ac;
+      try {
+        const res = await api("/poll", {
+          method: "POST",
+          signal: ac.signal,
+          body: JSON.stringify({
+            member_token: state.memberToken,
+            since_seq: state.lastSeq,
+            timeout_secs: 25,
+            include_state: true,
+            wake_on_state: true,
+            all_rooms: true,
+          }),
+        });
+        setStatus(true);
+        if (res.rooms) state.rooms = res.rooms;
+        if (res.members) state.members = res.members;
+        if (res.messages && res.messages.length > 0) appendIncoming(res.messages);
+        if (res.next_seq > state.lastSeq) state.lastSeq = res.next_seq;
+        renderSidebar();
+        renderHeader();
+      } catch (err) {
+        if (!state.polling) break;
+        if (err.message === "unauthorized") break;
+        setStatus(false);
+        if (err.message && err.message.includes("member_token")) {
+          try { await registerHuman(); } catch (_) {}
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  }
+
+  async function sendCurrent() {
+    const input = $("msg-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    hideMentionMenu();
+    try {
+      const msg = await api(`/rooms/${encodeURIComponent(state.currentRoom)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ member_token: state.memberToken, text }),
+      });
+      appendIncoming([msg]);
+      renderMessages(true);
+    } catch (err) {
+      if (err.message && err.message.includes("member_token")) {
+        await registerHuman();
+        input.value = text;
+        return sendCurrent();
+      }
+      alert(err.message);
+      input.value = text;
+    }
+  }
+
+  function insertMention(nick) {
+    const input = $("msg-input");
+    const val = input.value;
+    const pos = input.selectionStart || val.length;
+    const prefix = val.slice(0, pos).replace(/@[a-zA-Z0-9._-]*$/, "");
+    const suffix = val.slice(pos);
+    input.value = `${prefix}@${nick} ${suffix}`;
+    const nextPos = prefix.length + nick.length + 2;
+    input.setSelectionRange(nextPos, nextPos);
+    input.focus();
+    hideMentionMenu();
+  }
+
+  function updateMentionMenu() {
+    const input = $("msg-input");
+    const pos = input.selectionStart || 0;
+    const before = input.value.slice(0, pos);
+    const match = before.match(/(?:^|\s)@([a-zA-Z0-9._-]*)$/);
+    if (!match) { hideMentionMenu(); return; }
+    const q = match[1].toLowerCase();
+    const candidates = [
+      ...state.members.map((m) => ({ nick: m.nick, role: m.role })),
+      { nick: "all", role: "room" },
+    ].filter((c) => c.nick.startsWith(q));
+    if (candidates.length === 0) { hideMentionMenu(); return; }
+    state.mentionMatches = candidates;
+    state.mentionIdx = 0;
+    renderMentionMenu();
+  }
+
+  function renderMentionMenu() {
+    const menu = $("mention-menu");
+    menu.innerHTML = "";
+    state.mentionMatches.forEach((c, idx) => {
+      const div = document.createElement("div");
+      div.className = `mention-opt${idx === state.mentionIdx ? " selected" : ""}`;
+      div.innerHTML = `<span>@${escapeHtml(c.nick)}</span><span style="font-size:11px;color:var(--muted)">${escapeHtml(c.role)}</span>`;
+      div.onmousedown = (ev) => { ev.preventDefault(); insertMention(c.nick); };
+      menu.appendChild(div);
+    });
+    menu.classList.remove("hidden");
+  }
+
+  function hideMentionMenu() {
+    state.mentionMatches = [];
+    $("mention-menu").classList.add("hidden");
+  }
+
+  async function enterApp() {
+    $("login-view").classList.add("hidden");
+    $("app-view").classList.remove("hidden");
+    $("logout-btn").classList.toggle("hidden", !state.authRequired);
+    await registerHuman();
+    await loadSnapshot();
+    await loadHistory(state.currentRoom);
+    state.heartbeatTimer = setInterval(() => {
+      if (state.memberToken) {
+        api("/heartbeat", { method: "POST", body: JSON.stringify({ member_token: state.memberToken }) }).catch(() => {});
+      }
+    }, 60000);
+    startPollLoop();
+  }
+
+  async function boot() {
+    const status = await api("/auth/status");
+    state.authRequired = Boolean(status.auth_required);
+    if (!status.authenticated) {
+      showLogin();
+    } else {
+      await enterApp();
+    }
+  }
+
+  // Event wiring
+  $("login-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    $("login-error").textContent = "";
+    try {
+      await api("/auth", { method: "POST", body: JSON.stringify({ token: $("token-input").value }) });
+      $("token-input").value = "";
+      await enterApp();
+    } catch (err) {
+      $("login-error").textContent = err.message || "Invalid token";
+    }
+  };
+
+  $("logout-btn").onclick = async () => {
+    stopLoops();
+    if (state.memberToken) {
+      await api("/leave", { method: "POST", body: JSON.stringify({ member_token: state.memberToken }) }).catch(() => {});
+    }
+    await api("/logout", { method: "POST" }).catch(() => {});
+    location.reload();
+  };
+
+  $("edit-nick-btn").onclick = async () => {
+    const next = prompt("Your human nick:", state.nick);
+    if (!next || !next.trim() || next.trim().toLowerCase() === state.nick) return;
+    const oldNick = state.nick;
+    const oldToken = state.memberToken;
+    state.nick = next.trim();
+    state.memberToken = null;
+    try {
+      await registerHuman();
+      if (oldToken) {
+        await api("/leave", { method: "POST", body: JSON.stringify({ member_token: oldToken }) }).catch(() => {});
+      }
+      await loadSnapshot();
+    } catch (err) {
+      state.nick = oldNick;
+      state.memberToken = oldToken;
+      $("me-nick").textContent = state.nick;
+      alert(err.message);
+    }
+  };
+
+  $("send-btn").onclick = sendCurrent;
+  $("msg-input").oninput = updateMentionMenu;
+  $("msg-input").onkeydown = (ev) => {
+    if (state.mentionMatches.length > 0) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        state.mentionIdx = (state.mentionIdx + 1) % state.mentionMatches.length;
+        renderMentionMenu();
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        state.mentionIdx = (state.mentionIdx - 1 + state.mentionMatches.length) % state.mentionMatches.length;
+        renderMentionMenu();
+        return;
+      }
+      if (ev.key === "Tab" || ev.key === "Enter") {
+        ev.preventDefault();
+        insertMention(state.mentionMatches[state.mentionIdx].nick);
+        return;
+      }
+      if (ev.key === "Escape") { hideMentionMenu(); return; }
+    }
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      sendCurrent();
+    }
+  };
+
+  $("new-room-btn").onclick = () => {
+    $("room-error").textContent = "";
+    $("room-form").reset();
+    $("room-allowed-wrap").classList.add("hidden");
+    $("room-modal").classList.remove("hidden");
+    $("room-name-in").focus();
+  };
+  $("room-private-in").onchange = (ev) => {
+    $("room-allowed-wrap").classList.toggle("hidden", !ev.target.checked);
+  };
+  $("room-cancel").onclick = () => $("room-modal").classList.add("hidden");
+  $("room-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    $("room-error").textContent = "";
+    const allowed = $("room-allowed-in").value
+      .split(",").map((s) => s.trim()).filter(Boolean);
+    try {
+      const room = await api("/rooms", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("room-name-in").value,
+          topic: $("room-topic-in").value,
+          private: $("room-private-in").checked,
+          allowed_members: allowed,
+          member_token: state.memberToken,
+        }),
+      });
+      $("room-modal").classList.add("hidden");
+      await loadSnapshot();
+      await selectRoom(room.name);
+    } catch (err) {
+      $("room-error").textContent = err.message;
+    }
+  };
+
+  $("invite-btn").onclick = async () => {
+    const nick = prompt(`Invite nick to #${state.currentRoom}:`);
+    if (!nick || !nick.trim()) return;
+    try {
+      await api(`/rooms/${encodeURIComponent(state.currentRoom)}/invite`, {
+        method: "POST",
+        body: JSON.stringify({ target_nick: nick.trim(), member_token: state.memberToken }),
+      });
+      await loadSnapshot();
+    } catch (err) { alert(err.message); }
+  };
+
+  if (window.innerWidth <= 720) {
+    $("menu-toggle").style.display = "inline-block";
+    $("menu-toggle").onclick = () => $("sidebar").classList.toggle("open");
+  }
+
+
+  let searchTimer = null;
+  $("search-input").oninput = () => {
+    clearTimeout(searchTimer);
+    const q = $("search-input").value.trim();
+    const box = $("search-results");
+    if (!q) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    searchTimer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ query: q, limit: "25" });
+        const headers = state.memberToken ? { "X-Exchange-Member-Token": state.memberToken } : {};
+        const data = await api(`/search?${params}`, { headers });
+        const list = data.messages || [];
+        box.innerHTML = "";
+        if (list.length === 0) {
+          box.innerHTML = `<div class="search-item" style="color:var(--muted)">No matches found.</div>`;
+        } else {
+          for (const m of list.slice().reverse()) {
+            const item = document.createElement("div");
+            item.className = "search-item";
+            item.innerHTML = `
+              <div class="search-meta">#${escapeHtml(m.room)} · <b>${escapeHtml(m.from)}</b> · ${fmtTime(m.ts_ms)}</div>
+              <div>${escapeHtml(m.text.slice(0, 140))}</div>
+            `;
+            item.onclick = async () => {
+              box.classList.add("hidden");
+              await selectRoom(m.room);
+            };
+            box.appendChild(item);
+          }
+        }
+        box.classList.remove("hidden");
+      } catch (_) {}
+    }, 220);
+  };
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest(".search-wrap")) $("search-results").classList.add("hidden");
+  });
+
+  boot().catch((err) => showLogin(err.message));
+})();
+</script>
+</body>
+</html>

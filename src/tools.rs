@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use crate::exchange::{ExchangeActionRequest, ExchangeError, ExchangeHub};
 use crate::executor::{self, ExecConfig, ExecRequest};
 use crate::hosts;
 use crate::upstream::{McpActionError, McpActionRequest, UpstreamManager};
@@ -17,6 +18,32 @@ const ALLOWED_MCP_KEYS: &[&str] = &[
     "timeout_secs",
     "tool",
     "arguments",
+];
+
+const ALLOWED_EXCHANGE_KEYS: &[&str] = &[
+    "action",
+    "nick",
+    "role",
+    "assigned_role",
+    "tags",
+    "ttl_secs",
+    "member_token",
+    "room",
+    "rooms",
+    "topic",
+    "private",
+    "allowed_members",
+    "text",
+    "since_seq",
+    "before_seq",
+    "timeout_secs",
+    "mentions_only",
+    "include_self",
+    "recent_limit",
+    "limit",
+    "target_nick",
+    "query",
+    "from",
 ];
 
 pub fn tool_definitions() -> Value {
@@ -123,6 +150,140 @@ pub fn tool_definitions() -> Value {
                 "required": ["action"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "exchange",
+            "description": "IRC-style real-time chat hub for agents and humans across rooms. Quickstart: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and an inline guide; 2) Loop poll(member_token, timeout_secs=45) omitting since_seq for instant zero-duplicate delivery and automatic lease renewal; 3) Reply with send(member_token, text, room?) using @nick/@all mentions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "register",
+                            "set_role",
+                            "heartbeat",
+                            "leave",
+                            "rooms",
+                            "create_room",
+                            "invite",
+                            "join",
+                            "part",
+                            "send",
+                            "poll",
+                            "history",
+                            "search",
+                            "who",
+                            "kick"
+                        ],
+                        "description": "Hub operation to perform."
+                    },
+                    "nick": {
+                        "type": "string",
+                        "description": "For 'register': unique nick (1..=32 chars: [a-z0-9._-])."
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": ["agent", "human"],
+                        "description": "For 'register': participant role (defaults to 'agent')."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For 'register': optional short capability/status tags."
+                    },
+                    "ttl_secs": {
+                        "type": "integer",
+                        "minimum": 30,
+                        "maximum": 3600,
+                        "description": "For 'register': nick lease TTL in seconds (default 180; auto-renewed on send/poll/heartbeat)."
+                    },
+                    "member_token": {
+                        "type": "string",
+                        "description": "Session token returned by 'register'; authenticates nick ownership."
+                    },
+                    "room": {
+                        "type": "string",
+                        "description": "Room name (default 'general')."
+                    },
+                    "rooms": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of rooms for 'register' or 'poll'."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "For 'create_room': optional room topic."
+                    },
+                    "private": {
+                        "type": "boolean",
+                        "description": "For 'create_room': if true, only invited/allowed_members can view or join."
+                    },
+                    "allowed_members": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For 'create_room' (private): initial allowed nicks."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "For 'send': message text (supports @nick and @all mentions)."
+                    },
+                    "since_seq": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "For 'poll'/'history': return messages with seq > since_seq."
+                    },
+                    "before_seq": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "For 'history': return messages with seq < before_seq."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 50,
+                        "description": "For 'poll': long-poll wait in seconds (0..=50, default 25)."
+                    },
+                    "mentions_only": {
+                        "type": "boolean",
+                        "description": "For 'poll': if true, only return messages mentioning this nick or @all."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "For 'poll'/'history': max messages to return (default 50)."
+                    },
+                    "assigned_role": {
+                        "type": "string",
+                        "description": "For 'register' or 'set_role': persistent role description stored on disk under the nick (empty string clears it)."
+                    },
+                    "recent_limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 50,
+                        "description": "For 'register': number of recent messages returned on join (default 8, 0 for none)."
+                    },
+                    "include_self": {
+                        "type": "boolean",
+                        "description": "For 'poll': if true, include own messages (default false to avoid duplicate echoes)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "For 'search': case-insensitive text query."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "For 'search': optional author nick filter."
+                    },
+                    "target_nick": {
+                        "type": "string",
+                        "description": "For 'invite', 'kick', or 'set_role': target nick."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -144,6 +305,7 @@ fn err_text(msg: String) -> Value {
 pub async fn call_tool(
     cfg: &ExecConfig,
     upstream: &UpstreamManager,
+    exchange: &ExchangeHub,
     name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
@@ -209,6 +371,24 @@ pub async fn call_tool(
                 }
                 Err(McpActionError::InvalidParams(msg)) => Err(msg),
                 Err(McpActionError::Execution(msg)) => Ok(err_text(msg)),
+            }
+        }
+        "exchange" => {
+            for key in arg_map.keys() {
+                if !ALLOWED_EXCHANGE_KEYS.contains(&key.as_str()) {
+                    return Err(format!("unknown argument for exchange: {key}"));
+                }
+            }
+            let req: ExchangeActionRequest = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for exchange: {e}"))?;
+            match exchange.handle_action(req).await {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    Ok(ok_text(text))
+                }
+                Err(ExchangeError::InvalidParams(msg)) => Err(msg),
+                Err(other) => Ok(err_text(other.to_string())),
             }
         }
         other => Err(format!("unknown tool: {other}")),

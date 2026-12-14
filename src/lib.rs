@@ -1,3 +1,4 @@
+pub mod exchange;
 pub mod executor;
 pub mod hosts;
 pub mod mcp;

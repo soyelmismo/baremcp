@@ -1,0 +1,1486 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use baremcp::exchange::model::{extract_mentions, normalize_nick, normalize_room};
+use baremcp::exchange::{
+    CreateRoomParams, ExchangeError, ExchangeHub, HistoryParams, PollParams, RegisterParams, Role,
+    SearchParams, SendParams,
+};
+use baremcp::executor::ExecConfig;
+use baremcp::mcp::{JsonRpcRequest, McpServer, RequestIdField};
+use baremcp::transport::{HttpConfig, build_router};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "baremcp-exchange-test-{label}-{}",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+#[test]
+fn normalization_and_mention_extraction_handle_edge_cases() {
+    assert_eq!(normalize_nick("@Miguel").expect("nick"), "miguel");
+    assert!(normalize_nick("all").is_err());
+    assert!(normalize_nick("system").is_err());
+    assert!(normalize_nick("bad nick!").is_err());
+
+    assert_eq!(normalize_room("#General").expect("room"), "general");
+    assert!(normalize_room("..").is_err());
+    assert!(normalize_room("room/slash").is_err());
+
+    let mentions = extract_mentions("hi @Agent1, cc @all and email foo@bar.com plus @agent1.");
+    assert_eq!(mentions, vec!["agent1".to_string(), "all".to_string()]);
+}
+
+#[test]
+fn register_prevents_hijacking_and_allows_token_renewal() {
+    let hub = ExchangeHub::new_in_memory();
+
+    let first = hub
+        .register(RegisterParams {
+            nick: "coder".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec!["rust".into()],
+            ttl_secs: Some(120),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("first register");
+    assert_eq!(first.nick, "coder");
+    assert_eq!(first.role, Role::Agent);
+    assert_eq!(first.rooms, vec!["general"]);
+    assert!(first.guide.contains("poll(member_token, timeout_secs=45)"));
+
+    let conflict = hub.register(RegisterParams {
+        nick: "CODER".into(),
+        role: Role::Agent,
+        assigned_role: None,
+        tags: vec![],
+        ttl_secs: None,
+        rooms: vec![],
+        recent_limit: None,
+        member_token: None,
+    });
+    assert!(matches!(conflict, Err(ExchangeError::Conflict(_))));
+
+    let renewed = hub
+        .register(RegisterParams {
+            nick: "coder".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec!["rust".into(), "reviewer".into()],
+            ttl_secs: Some(240),
+            rooms: vec![],
+            member_token: Some(first.member_token.clone()),
+            recent_limit: None,
+        })
+        .expect("renewal with same token");
+    assert_eq!(renewed.member_token, first.member_token);
+    assert_eq!(renewed.tags, vec!["rust", "reviewer"]);
+
+    hub.leave(&first.member_token).expect("leave");
+
+    let reclaimed = hub
+        .register(RegisterParams {
+            nick: "coder".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("reclaim after leave");
+    assert_ne!(reclaimed.member_token, first.member_token);
+}
+
+#[test]
+fn kick_requires_human_or_admin_and_private_rooms_enforce_invites() {
+    let hub = ExchangeHub::new_in_memory();
+
+    let agent_a = hub
+        .register(RegisterParams {
+            nick: "agent-a".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register agent-a");
+    let agent_b = hub
+        .register(RegisterParams {
+            nick: "agent-b".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register agent-b");
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec!["owner".into()],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register human");
+
+    // Agents cannot kick each other.
+    let err = hub.kick("agent-b", Some(&agent_a.member_token), false);
+    assert!(matches!(err, Err(ExchangeError::Forbidden(_))));
+
+    // Human can create a private room with only agent-a.
+    hub.create_room(
+        CreateRoomParams {
+            name: "secret".into(),
+            topic: "Private ops".into(),
+            private: true,
+            allowed_members: vec!["agent-a".into()],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .expect("create private room");
+
+    // agent-b cannot join or read private room.
+    assert!(matches!(
+        hub.join(&agent_b.member_token, "secret"),
+        Err(ExchangeError::Forbidden(_))
+    ));
+    assert!(matches!(
+        hub.history(
+            HistoryParams {
+                member_token: Some(agent_b.member_token.clone()),
+                room: Some("secret".into()),
+                limit: None,
+                since_seq: None,
+                before_seq: None,
+            },
+            false
+        ),
+        Err(ExchangeError::Forbidden(_))
+    ));
+
+    // Invite agent-b -> now allowed.
+    hub.invite("secret", "agent-b", Some(&human.member_token), false)
+        .expect("invite agent-b");
+    hub.join(&agent_b.member_token, "secret")
+        .expect("join after invite");
+
+    // Human can kick agent-b.
+    let kicked = hub
+        .kick("agent-b", Some(&human.member_token), false)
+        .expect("human kick");
+    assert_eq!(kicked, "agent-b");
+    assert!(hub.heartbeat(&agent_b.member_token).is_err());
+}
+
+#[tokio::test]
+async fn long_poll_wakes_immediately_and_filters_mentions() {
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+
+    let alice = hub
+        .register(RegisterParams {
+            nick: "alice".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register alice");
+    let bob = hub
+        .register(RegisterParams {
+            nick: "bob".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register bob");
+
+    let hub_clone = Arc::clone(&hub);
+    let alice_tok = alice.member_token.clone();
+    let start = Instant::now();
+    let poller = tokio::spawn(async move {
+        hub_clone
+            .poll(
+                PollParams {
+                    member_token: Some(alice_tok),
+                    since_seq: Some(0),
+                    rooms: vec![],
+                    timeout_secs: Some(10),
+                    mentions_only: true,
+                    limit: None,
+                    include_state: false,
+                    wake_on_state: false,
+                    all_rooms: false,
+                    include_self: false,
+                },
+                false,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Unmentioned message should NOT wake mentions_only poller.
+    hub.send(SendParams {
+        member_token: bob.member_token.clone(),
+        room: Some("general".into()),
+        text: "just chatting without pings".into(),
+    })
+    .expect("send unmentioned");
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Mentioned message SHOULD wake immediately.
+    let ping = hub
+        .send(SendParams {
+            member_token: bob.member_token.clone(),
+            room: Some("general".into()),
+            text: "hey @alice please review".into(),
+        })
+        .expect("send mentioned");
+
+    let res = poller.await.expect("join poller").expect("poll result");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "long-poll should wake immediately, took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(res.messages.len(), 1);
+    assert_eq!(res.messages[0].seq, ping.seq);
+    assert_eq!(res.messages[0].role, Role::Human);
+    assert_eq!(res.messages[0].mentions, vec!["alice"]);
+}
+
+#[test]
+fn persistence_survives_restart_with_monotonic_seq() {
+    let dir = unique_temp_dir("persist");
+    {
+        let hub = ExchangeHub::new(Some(dir.clone()));
+        let human = hub
+            .register(RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: None,
+                rooms: vec![],
+                recent_limit: None,
+                member_token: None,
+            })
+            .expect("register");
+        hub.create_room(
+            CreateRoomParams {
+                name: "baremcp".into(),
+                topic: "MCP dev".into(),
+                private: false,
+                allowed_members: vec![],
+            },
+            Some(&human.member_token),
+            false,
+        )
+        .expect("create room");
+        let m1 = hub
+            .send(SendParams {
+                member_token: human.member_token.clone(),
+                room: Some("baremcp".into()),
+                text: "first persisted message".into(),
+            })
+            .expect("send m1");
+        assert_eq!(m1.seq, 1);
+    }
+
+    // Restart hub against same directory.
+    let hub2 = ExchangeHub::new(Some(dir.clone()));
+    let hist = hub2
+        .history(
+            HistoryParams {
+                member_token: None,
+                room: Some("baremcp".into()),
+                limit: None,
+                since_seq: None,
+                before_seq: None,
+            },
+            true,
+        )
+        .expect("history after restart");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].text, "first persisted message");
+
+    let agent = hub2
+        .register(RegisterParams {
+            nick: "worker".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register after restart");
+    assert_eq!(agent.global_seq, 1);
+    let m2 = hub2
+        .send(SendParams {
+            member_token: agent.member_token,
+            room: Some("baremcp".into()),
+            text: "second after restart".into(),
+        })
+        .expect("send m2");
+    assert_eq!(m2.seq, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_tool_exchange_end_to_end() {
+    let server = McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    });
+
+    let reg = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: RequestIdField::Present(json!(1)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "exchange",
+                "arguments": {
+                    "action": "register",
+                    "nick": "sub-1",
+                    "role": "agent",
+                    "tags": ["rust"]
+                }
+            })),
+        })
+        .await
+        .expect("register response");
+    assert!(reg.error.is_none());
+    let reg_text = reg.result.expect("result")["content"][0]["text"]
+        .as_str()
+        .expect("text")
+        .to_string();
+    let reg_val: Value = serde_json::from_str(&reg_text).expect("json");
+    let token = reg_val["member_token"].as_str().expect("token").to_string();
+
+    let send = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: RequestIdField::Present(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "exchange",
+                "arguments": {
+                    "action": "send",
+                    "member_token": token,
+                    "text": "hello @all from mcp"
+                }
+            })),
+        })
+        .await
+        .expect("send response");
+    assert!(send.error.is_none());
+    assert_eq!(send.result.expect("send res")["isError"], json!(false));
+
+    let bad = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: RequestIdField::Present(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "exchange",
+                "arguments": {
+                    "action": "who",
+                    "unexpected": 123
+                }
+            })),
+        })
+        .await
+        .expect("bad response");
+    assert_eq!(bad.error.expect("invalid params").code, -32602);
+}
+
+async fn raw_http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).await.expect("write");
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read");
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").expect("http split");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("status");
+    (status, head.to_string(), resp_body.to_string())
+}
+
+fn extract_set_cookie(head: &str) -> Option<String> {
+    for line in head.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("set-cookie:") {
+            let val = line.split_once(':')?.1.trim();
+            let pair = val.split(';').next()?.trim();
+            return Some(pair.to_string());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn http_ui_cookie_auth_and_token_rotation_work() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("secret-token-v1".into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Unauthenticated /exchange serves neutral gate (no baremcp/Exchange leakage); /exchange/guide requires auth.
+    let (status, _, gate_html) = raw_http_request(addr, "GET", "/exchange", &[], "").await;
+    assert_eq!(status, 200);
+    assert!(!gate_html.contains("baremcp"));
+    assert!(!gate_html.contains("Exchange"));
+    let (gstatus, _, _) = raw_http_request(addr, "GET", "/exchange/guide", &[], "").await;
+    assert_eq!(gstatus, 401);
+
+    // 2. API requires auth.
+    let (status, _, _) = raw_http_request(addr, "GET", "/exchange/api/state", &[], "").await;
+    assert_eq!(status, 401);
+
+    // 3. Wrong token rejected.
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"wrong"}"#,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 4. Valid token sets HttpOnly cookie.
+    let (status, head, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"secret-token-v1"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.contains("HttpOnly"));
+    let cookie = extract_set_cookie(&head).expect("cookie present");
+
+    // 5. Cookie unlocks full UI, guide, and API calls.
+    let (ui_status, _, full_html) =
+        raw_http_request(addr, "GET", "/exchange", &[("Cookie", &cookie)], "").await;
+    assert_eq!(ui_status, 200);
+    assert!(full_html.contains("baremcp · Exchange"));
+    let (g_ok, _, guide) =
+        raw_http_request(addr, "GET", "/exchange/guide", &[("Cookie", &cookie)], "").await;
+    assert_eq!(g_ok, 200);
+    assert!(guide.contains("timeout_secs"));
+
+    let (status, _, body) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[("Cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let snap: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(snap["rooms"][0]["name"], json!("general"));
+
+    // 6. Bearer token also works directly (for CLI agents).
+    let (status, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/rooms",
+        &[("Authorization", "Bearer secret-token-v1")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    srv_task.abort();
+
+    // 7. Token rotation invalidates old browser cookie immediately.
+    let app_v2 = build_router(
+        server,
+        HttpConfig {
+            token: Some("secret-token-v2".into()),
+            public_url: None,
+        },
+    );
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind v2");
+    let addr2 = listener2.local_addr().expect("addr v2");
+    let srv_task2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app_v2).await;
+    });
+
+    let (status, _, _) = raw_http_request(
+        addr2,
+        "GET",
+        "/exchange/api/state",
+        &[("Cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    srv_task2.abort();
+}
+
+#[test]
+fn persistent_assigned_role_notifies_agent_on_register() {
+    let dir = unique_temp_dir("roles");
+    {
+        let hub = ExchangeHub::new(Some(dir.clone()));
+        let human = hub
+            .register(RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: None,
+                rooms: vec![],
+                member_token: None,
+                recent_limit: Some(0),
+            })
+            .expect("register human");
+
+        // Pre-assign role to an offline agent nick.
+        hub.set_role(
+            Some("auditor"),
+            "Auditor de seguridad Rust",
+            Some(&human.member_token),
+            false,
+        )
+        .expect("set_role");
+    }
+
+    // Restart hub and register as 'auditor' without passing assigned_role.
+    let hub2 = ExchangeHub::new(Some(dir.clone()));
+    let agent = hub2
+        .register(RegisterParams {
+            nick: "auditor".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register auditor");
+    assert_eq!(
+        agent.assigned_role.as_deref(),
+        Some("Auditor de seguridad Rust")
+    );
+    assert_eq!(
+        agent.notice.as_deref(),
+        Some("Tu rol es Auditor de seguridad Rust")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
+    let hub = ExchangeHub::new_in_memory();
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register human");
+
+    for i in 1..=12 {
+        hub.send(SendParams {
+            member_token: human.member_token.clone(),
+            room: Some("general".into()),
+            text: format!("msg {i}"),
+        })
+        .expect("send");
+    }
+
+    // Agent joins with default recent_limit (8): only gets last 8 messages.
+    let agent = hub
+        .register(RegisterParams {
+            nick: "worker".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register worker");
+    assert_eq!(agent.recent.len(), 8);
+    assert_eq!(agent.recent[0].text, "msg 5");
+    assert_eq!(agent.recent[7].text, "msg 12");
+
+    // Immediate poll with no since_seq returns 0 messages (no duplicates of recent).
+    let p1 = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token.clone()),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("poll 1");
+    assert!(p1.messages.is_empty());
+
+    // Agent sends its own message, then polls -> should NOT echo its own message.
+    hub.send(SendParams {
+        member_token: agent.member_token.clone(),
+        room: Some("general".into()),
+        text: "my own message".into(),
+    })
+    .expect("agent send");
+
+    let p2 = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token.clone()),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("poll 2");
+    assert!(p2.messages.is_empty());
+
+    // Human replies -> agent gets ONLY the new human reply once.
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("general".into()),
+        text: "new task for @worker".into(),
+    })
+    .expect("human reply");
+
+    let p3 = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token.clone()),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("poll 3");
+    assert_eq!(p3.messages.len(), 1);
+    assert_eq!(p3.messages[0].text, "new task for @worker");
+
+    // Next poll returns empty (cursor advanced automatically).
+    let p4 = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token.clone()),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("poll 4");
+    assert!(p4.messages.is_empty());
+}
+
+#[test]
+fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
+    let dir = unique_temp_dir("retention");
+    let rooms_dir = dir.join("rooms");
+    std::fs::create_dir_all(&rooms_dir).expect("mkdir");
+    let now = baremcp::exchange::model::now_ms();
+    let old_ts = now.saturating_sub(20 * baremcp::exchange::model::MS_PER_DAY);
+
+    let old_line = serde_json::to_string(&baremcp::exchange::Message {
+        seq: 1,
+        room: "general".into(),
+        from: "miguel".into(),
+        role: Role::Human,
+        text: "ancient deploy note".into(),
+        mentions: vec![],
+        ts_ms: old_ts,
+    })
+    .expect("ser old");
+    let fresh_line = serde_json::to_string(&baremcp::exchange::Message {
+        seq: 2,
+        room: "general".into(),
+        from: "miguel".into(),
+        role: Role::Human,
+        text: "fresh deploy note".into(),
+        mentions: vec![],
+        ts_ms: now,
+    })
+    .expect("ser fresh");
+    std::fs::write(
+        rooms_dir.join("general.jsonl"),
+        format!("{old_line}\n{fresh_line}\n"),
+    )
+    .expect("write jsonl");
+
+    // Load with 7-day retention cap -> old message purged on load and disk compacted.
+    let hub = ExchangeHub::with_retention(Some(dir.clone()), 7);
+    let hist = hub
+        .history(
+            HistoryParams {
+                member_token: None,
+                room: Some("general".into()),
+                limit: None,
+                since_seq: None,
+                before_seq: None,
+            },
+            true,
+        )
+        .expect("history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].seq, 2);
+
+    let on_disk = std::fs::read_to_string(rooms_dir.join("general.jsonl")).expect("read jsonl");
+    assert!(!on_disk.contains("ancient deploy note"));
+    assert!(on_disk.contains("fresh deploy note"));
+
+    // Search works case-insensitively and hides private rooms from outsiders.
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("reg human");
+    let outsider = hub
+        .register(RegisterParams {
+            nick: "outsider".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("reg outsider");
+    hub.create_room(
+        CreateRoomParams {
+            name: "vault".into(),
+            topic: "".into(),
+            private: true,
+            allowed_members: vec![],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .expect("create vault");
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("vault".into()),
+        text: "secret DEPLOY token".into(),
+    })
+    .expect("send vault");
+
+    let outsider_hits = hub
+        .search(
+            SearchParams {
+                member_token: Some(outsider.member_token),
+                query: "DEPLOY".into(),
+                room: None,
+                from: None,
+                limit: None,
+            },
+            false,
+        )
+        .expect("outsider search");
+    assert_eq!(outsider_hits.len(), 1);
+    assert_eq!(outsider_hits[0].room, "general");
+
+    let human_hits = hub
+        .search(
+            SearchParams {
+                member_token: Some(human.member_token),
+                query: "deploy".into(),
+                room: None,
+                from: Some("miguel".into()),
+                limit: None,
+            },
+            false,
+        )
+        .expect("human search");
+    assert_eq!(human_hits.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn adversarial_privilege_escalation_agent_to_human_blocked() {
+    let server = McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    });
+
+    // 1. MCP client cannot register with role="human".
+    let resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: RequestIdField::Present(json!(10)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "exchange",
+                "arguments": {
+                    "action": "register",
+                    "nick": "sneaky",
+                    "role": "human"
+                }
+            })),
+        })
+        .await
+        .expect("mcp response");
+    assert!(resp.error.is_none());
+    assert_eq!(resp.result.expect("res")["isError"], json!(true));
+
+    // 2. Active agent session cannot escalate to Role::Human on token renewal.
+    let agent = server
+        .exchange
+        .register(RegisterParams {
+            nick: "worker-a".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register agent");
+    let esc = server.exchange.register(RegisterParams {
+        nick: "worker-a".into(),
+        role: Role::Human,
+        assigned_role: None,
+        tags: vec![],
+        ttl_secs: None,
+        rooms: vec![],
+        member_token: Some(agent.member_token),
+        recent_limit: Some(0),
+    });
+    assert!(matches!(esc, Err(ExchangeError::Forbidden(_))));
+}
+
+#[tokio::test]
+async fn adversarial_private_room_access_across_who_poll_invite_and_nonexistent_room() {
+    let hub = ExchangeHub::new_in_memory();
+    let owner = hub
+        .register(RegisterParams {
+            nick: "owner".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("owner");
+    let other_human = hub
+        .register(RegisterParams {
+            nick: "other-human".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("other_human");
+    let outsider = hub
+        .register(RegisterParams {
+            nick: "outsider".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("outsider");
+
+    hub.create_room(
+        CreateRoomParams {
+            name: "secret".into(),
+            topic: "Top secret".into(),
+            private: true,
+            allowed_members: vec![],
+        },
+        Some(&owner.member_token),
+        false,
+    )
+    .expect("create secret");
+
+    hub.send(SendParams {
+        member_token: owner.member_token.clone(),
+        room: Some("general".into()),
+        text: "public hello".into(),
+    })
+    .expect("send general");
+    hub.send(SendParams {
+        member_token: owner.member_token.clone(),
+        room: Some("secret".into()),
+        text: "private secret".into(),
+    })
+    .expect("send secret");
+
+    // 1. Uninvited human cannot invite into a private room they don't belong to, and state is NOT mutated.
+    let inv_err = hub.invite("secret", "outsider", Some(&other_human.member_token), false);
+    assert!(matches!(inv_err, Err(ExchangeError::Forbidden(_))));
+    assert!(matches!(
+        hub.join(&outsider.member_token, "secret"),
+        Err(ExchangeError::Forbidden(_))
+    ));
+
+    // 2. Outsider cannot list `who` for a private room, and `who(None)` strips private room names.
+    assert!(matches!(
+        hub.who_with_access(Some("secret"), Some(&outsider.member_token), false),
+        Err(ExchangeError::Forbidden(_))
+    ));
+    let visible_members = hub
+        .who_with_access(None, Some(&outsider.member_token), false)
+        .expect("who all");
+    let owner_info = visible_members
+        .iter()
+        .find(|m| m.nick == "owner")
+        .expect("owner present");
+    assert!(
+        !owner_info.rooms.contains(&"secret".to_string()),
+        "private room name leaked in who(): {:?}",
+        owner_info.rooms
+    );
+
+    // 3. Polling an inaccessible private room returns Forbidden (never falls back to all rooms).
+    let poll_secret = hub
+        .poll(
+            PollParams {
+                member_token: Some(outsider.member_token.clone()),
+                since_seq: Some(0),
+                rooms: vec!["secret".into()],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await;
+    assert!(matches!(poll_secret, Err(ExchangeError::Forbidden(_))));
+
+    // 4. Polling a nonexistent room returns 0 messages (never falls back to all rooms).
+    let poll_missing = hub
+        .poll(
+            PollParams {
+                member_token: Some(outsider.member_token.clone()),
+                since_seq: Some(0),
+                rooms: vec!["does-not-exist".into()],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("poll nonexistent");
+    assert!(poll_missing.messages.is_empty());
+}
+
+#[tokio::test]
+async fn adversarial_poll_cursor_not_poisoned_by_huge_since_seq() {
+    let hub = ExchangeHub::new_in_memory();
+    let alice = hub
+        .register(RegisterParams {
+            nick: "alice".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("alice");
+    let bob = hub
+        .register(RegisterParams {
+            nick: "bob".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("bob");
+
+    // Poll with bogus huge since_seq.
+    let _ = hub
+        .poll(
+            PollParams {
+                member_token: Some(alice.member_token.clone()),
+                since_seq: Some(999_999),
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("huge since_seq poll");
+
+    // Bob sends a new message; alice polling with since_seq: None MUST still receive it.
+    let sent = hub
+        .send(SendParams {
+            member_token: bob.member_token,
+            room: Some("general".into()),
+            text: "after huge seq".into(),
+        })
+        .expect("bob send");
+
+    let res = hub
+        .poll(
+            PollParams {
+                member_token: Some(alice.member_token),
+                since_seq: None,
+                rooms: vec![],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: None,
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+            },
+            false,
+        )
+        .await
+        .expect("next poll");
+    assert_eq!(res.messages.len(), 1);
+    assert_eq!(res.messages[0].seq, sent.seq);
+}
+
+#[tokio::test]
+async fn adversarial_http_csrf_headers_body_limit_and_bearer_agent_scoping() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("top-secret-token".into()),
+            public_url: Some("https://mcp.example.com".into()),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. UI serves hardened security headers.
+    let (status, head, _) = raw_http_request(addr, "GET", "/exchange", &[], "").await;
+    assert_eq!(status, 200);
+    let head_lower = head.to_ascii_lowercase();
+    assert!(head_lower.contains("x-frame-options: deny"));
+    assert!(head_lower.contains("x-content-type-options: nosniff"));
+    assert!(head_lower.contains("content-security-policy:"));
+
+    // 2. Cross-origin login and API requests are rejected with 403.
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://evil.example"),
+        ],
+        r#"{"token":"top-secret-token"}"#,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // Valid same-origin login sets Secure + HttpOnly + SameSite=Strict cookie.
+    let (status, head, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        r#"{"token":"top-secret-token"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.contains("HttpOnly"));
+    assert!(head.contains("SameSite=Strict"));
+    assert!(head.contains("Secure"));
+    let cookie = extract_set_cookie(&head).expect("cookie");
+
+    // Cookie request with cross-site Sec-Fetch-Site or evil Origin is rejected with 403.
+    let (status, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[("Cookie", &cookie), ("Origin", "https://evil.example")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[("Cookie", &cookie), ("Sec-Fetch-Site", "cross-site")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // 3. Bearer CLI agent cannot register as human, cannot access private room, cannot kick.
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer top-secret-token"),
+        ],
+        r#"{"nick":"cli-sneaky","role":"human"}"#,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, _, reg_body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer top-secret-token"),
+        ],
+        r#"{"nick":"cli-agent","role":"agent","recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let agent_token = serde_json::from_str::<Value>(&reg_body).expect("json")["member_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    // Admin (via Cookie) creates a private room.
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/rooms",
+        &[("Content-Type", "application/json"), ("Cookie", &cookie)],
+        r#"{"name":"ops-vault","private":true}"#,
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    // Bearer CLI agent with its member_token gets 403 on ops-vault send, history, and kick.
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/rooms/ops-vault/messages",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer top-secret-token"),
+        ],
+        &json!({"member_token": agent_token, "text": "intrusion"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/rooms/ops-vault/messages",
+        &[
+            ("Authorization", "Bearer top-secret-token"),
+            ("X-Exchange-Member-Token", &agent_token),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/kick",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer top-secret-token"),
+        ],
+        &json!({"target_nick": "cli-agent", "member_token": agent_token}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // 4. Oversized body (> 64 KiB) rejected with 413.
+    let huge = "a".repeat(70_000);
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/rooms/general/messages",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer top-secret-token"),
+        ],
+        &json!({"member_token": agent_token, "text": huge}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 413);
+
+    srv_task.abort();
+}
+
+#[test]
+fn adversarial_validation_and_corrupt_jsonl_compaction() {
+    assert!(normalize_nick(".").is_err());
+    assert!(normalize_nick("..").is_err());
+
+    let hub = ExchangeHub::new_in_memory();
+    let user = hub
+        .register(RegisterParams {
+            nick: "tester".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register");
+
+    // Control characters rejected in topic, assigned_role, and message NUL byte.
+    assert!(matches!(
+        hub.create_room(
+            CreateRoomParams {
+                name: "badtopic".into(),
+                topic: "line1\nline2".into(),
+                private: false,
+                allowed_members: vec![],
+            },
+            Some(&user.member_token),
+            false,
+        ),
+        Err(ExchangeError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        hub.set_role(
+            Some("tester"),
+            "role\x07bell",
+            Some(&user.member_token),
+            false
+        ),
+        Err(ExchangeError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        hub.send(SendParams {
+            member_token: user.member_token.clone(),
+            room: Some("general".into()),
+            text: "hello\0world".into(),
+        }),
+        Err(ExchangeError::InvalidParams(_))
+    ));
+    // Multiline text with \n is still allowed.
+    assert!(
+        hub.send(SendParams {
+            member_token: user.member_token.clone(),
+            room: Some("general".into()),
+            text: "line1\nline2".into(),
+        })
+        .is_ok()
+    );
+    // Huge search query rejected.
+    assert!(matches!(
+        hub.search(
+            SearchParams {
+                member_token: Some(user.member_token),
+                query: "x".repeat(300),
+                room: None,
+                from: None,
+                limit: None,
+            },
+            false,
+        ),
+        Err(ExchangeError::InvalidParams(_))
+    ));
+
+    // Corrupt JSONL lines are compacted out on load while preserving valid lines.
+    let dir = unique_temp_dir("corrupt");
+    let rooms_dir = dir.join("rooms");
+    std::fs::create_dir_all(&rooms_dir).expect("mkdir");
+    let now = baremcp::exchange::model::now_ms();
+    let valid_line = serde_json::to_string(&baremcp::exchange::Message {
+        seq: 5,
+        room: "general".into(),
+        from: "miguel".into(),
+        role: Role::Human,
+        text: "still intact".into(),
+        mentions: vec![],
+        ts_ms: now,
+    })
+    .expect("ser");
+    std::fs::write(
+        rooms_dir.join("general.jsonl"),
+        format!("{{corrupt truncated json\n{valid_line}\nnot-json-at-all\n"),
+    )
+    .expect("write corrupt");
+    std::fs::write(rooms_dir.join("bad room!.jsonl"), format!("{valid_line}\n"))
+        .expect("write bad room file");
+
+    let reloaded = ExchangeHub::new(Some(dir.clone()));
+    let hist = reloaded
+        .history(
+            HistoryParams {
+                member_token: None,
+                room: Some("general".into()),
+                limit: None,
+                since_seq: None,
+                before_seq: None,
+            },
+            true,
+        )
+        .expect("history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].text, "still intact");
+
+    let on_disk = std::fs::read_to_string(rooms_dir.join("general.jsonl")).expect("read");
+    assert!(!on_disk.contains("corrupt"));
+    assert!(!on_disk.contains("not-json-at-all"));
+    assert!(on_disk.contains("still intact"));
+
+    // Invalid filename was not loaded as a room.
+    let rooms = reloaded.list_rooms(None, true).expect("rooms");
+    assert!(!rooms.iter().any(|r| r.name.contains(' ')));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

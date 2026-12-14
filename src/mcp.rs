@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use crate::exchange::ExchangeHub;
 use crate::executor::ExecConfig;
 use crate::tools;
 use crate::upstream::UpstreamManager;
@@ -76,17 +77,48 @@ impl JsonRpcResponse {
 pub struct McpServer {
     pub cfg: Arc<ExecConfig>,
     pub upstream: Arc<UpstreamManager>,
+    pub exchange: Arc<ExchangeHub>,
 }
 
 impl McpServer {
     pub fn new(cfg: ExecConfig) -> Self {
-        Self::with_mcps_file(cfg, None)
+        Self::with_paths(cfg, None, None)
     }
 
     pub fn with_mcps_file(cfg: ExecConfig, mcps_file: Option<PathBuf>) -> Self {
+        Self::with_paths(cfg, mcps_file, None)
+    }
+
+    pub fn with_paths(
+        cfg: ExecConfig,
+        mcps_file: Option<PathBuf>,
+        exchange_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_exchange_config(
+            cfg,
+            mcps_file,
+            exchange_dir,
+            crate::exchange::model::DEFAULT_RETENTION_DAYS,
+        )
+    }
+
+    pub fn with_exchange_config(
+        cfg: ExecConfig,
+        mcps_file: Option<PathBuf>,
+        exchange_dir: Option<PathBuf>,
+        exchange_retention_days: u64,
+    ) -> Self {
         let cfg = Arc::new(cfg);
         let upstream = Arc::new(UpstreamManager::new(Arc::clone(&cfg), mcps_file));
-        Self { cfg, upstream }
+        let exchange = Arc::new(ExchangeHub::with_retention(
+            exchange_dir,
+            exchange_retention_days,
+        ));
+        Self {
+            cfg,
+            upstream,
+            exchange,
+        }
     }
 
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
@@ -162,7 +194,8 @@ impl McpServer {
                         ));
                     }
                 };
-                match tools::call_tool(&self.cfg, &self.upstream, name, args).await {
+                match tools::call_tool(&self.cfg, &self.upstream, &self.exchange, name, args).await
+                {
                     Ok(result) => JsonRpcResponse::ok(id, result),
                     Err(msg) => JsonRpcResponse::err(id, -32602, msg),
                 }

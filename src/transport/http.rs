@@ -12,6 +12,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use super::dispatch::{DispatchBody, dispatch_payload, is_pure_initialize, parse_jsonrpc_payload};
 use super::session::{SessionStore, is_allowed_origin};
+use crate::exchange::{ExchangeHttpConfig, exchange_routes};
 use crate::mcp::McpServer;
 use crate::oauth::{
     OAuthConfig, constant_time_eq, extract_request_token, oauth_routes, www_authenticate_header,
@@ -56,6 +57,14 @@ pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
         None
     };
 
+    let exchange_router = exchange_routes(
+        Arc::clone(&server.exchange),
+        ExchangeHttpConfig {
+            token: cfg.token.clone(),
+            public_url: cfg.public_url.clone(),
+        },
+    );
+
     let state = Arc::new(HttpState {
         server,
         sessions: SessionStore::new(),
@@ -91,7 +100,7 @@ pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
         app = app.merge(oauth);
     }
 
-    app.layer(cors)
+    app.merge(exchange_router).layer(cors)
 }
 
 pub async fn run_http(

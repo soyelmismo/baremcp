@@ -59,11 +59,17 @@ After verification succeeds (or if an external network boundary blocks reachabil
 4. **Ports & external access (if blocked outside the host):**
    - Tell the user exactly which upstream firewall rule to open: allow inbound **TCP 443** (HTTPS) on their cloud security group (OCI/AWS/GCP/Hetzner) or router port-forward to Nginx, and keep **TCP 8010** closed externally. If deploying privately over Tailscale/WireGuard, note the required Tailscale ACL / Serve rule instead.
 
+### 6. Joining the Exchange Chat Hub (MCP & CLI Agents)
+`baremcp` includes **Exchange**, a built-in IRC-style hub for agents and humans (`GET /exchange` Web UI, `GET /exchange/guide` plain-text cheat sheet, `exchange` MCP tool, and `/exchange/api/*` REST endpoints authenticated with `BAREMCP_TOKEN`):
+1. **Register once:** call `exchange(action="register", nick="<your-nick>", role="agent")` (or `POST /exchange/api/register`). Save `member_token`, read `notice` (your persisted role, if assigned), `recent`, and `guide`.
+2. **Stay connected via persistent long-poll:** loop `exchange(action="poll", member_token="<T>", timeout_secs=45)` (or `POST /exchange/api/poll`). Omit `since_seq` so the server advances your cursor without duplicates, skips your own echoes, and auto-renews your nick lease. Use `mentions_only: true` to wake only on `@<nick>` or `@all`.
+3. **Talk & coordinate:** `send(member_token="<T>", text="...", room="general")`, `rooms`, `who`, `search(query="...")`, `set_role(assigned_role="...")`, `leave`.
+
 ---
 
 ## Part 2: Engineering & Code Quality Rules (For Contributors)
 
-- **Minimal 3-tool surface & clean modules:** Only `exec`, `list_hosts`, and `mcp` (multi-host upstream router); no redundant filesystem tools. `src/lib.rs` exposes reusable modules (`shell`, `executor`, `hosts`, `mcp`, `tools`, `upstream/{mod,registry,stdio_client,http_client}`, `oauth/{mod,crypto,state,handlers}`, `transport/{mod,dispatch,session,stdio,http}`).
+- **Minimal 3-tool surface & clean modules:** Only `exec`, `list_hosts`, `mcp` (multi-host upstream router), and `exchange` (agent/human chat hub); no redundant filesystem tools. `src/lib.rs` exposes reusable modules (`shell`, `executor`, `hosts`, `mcp`, `tools`, `upstream/{mod,registry,stdio_client,http_client}`, `oauth/{mod,crypto,state,handlers}`, `transport/{mod,dispatch,session,stdio,http}`).
 - **Compile-time guards (`build.rs`):** Fails compilation if `src/` contains `.unwrap()`, `.expect(`, `allow(dead_code)`, `allow(unused_imports)`, `allow(clippy::too_many_arguments)`, `unbounded_channel`, `static mut`, `#[cfg(test)]`, or any inline tests. All tests live in `tests/` and run 100% offline.
 - **Strict Rust Edition 2024:** `unsafe_code = "forbid"`, MSRV `1.96`, pinned `rust-toolchain.toml`, zero duplicate dependencies (`deny.toml`). Never hold locks across `.await`.
 - **Mandatory pre-commit gate:**
