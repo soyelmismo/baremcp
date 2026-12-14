@@ -80,6 +80,25 @@ systemctl --user enable --now baremcp.service
 | `list_hosts` | List `"local"` and non-wildcard `Host` aliases from `~/.ssh/config`. |
 | `mcp` | Manage and invoke upstream MCP servers per `(host, name)` via `action`: `"list"`, `"add"`, `"remove"`, `"tools"`, `"call"`. Supports `stdio` (`command`) and Streamable HTTP (`url`) upstreams on `"local"` or any SSH host. |
 
+## Client for agents without MCP tool support
+
+If your agent has shell access but cannot register MCP tools, install the single-file client:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
+  BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
+```
+
+Then use it like a tool call:
+
+```bash
+mcp-one tools --card
+mcp-one sh 'uptime; df -h' host=pc
+mcp-one call exec command='...'
+```
+
+The client uses only the Python 3 standard library and caches the MCP session.
+
 ## License
 
 MIT
