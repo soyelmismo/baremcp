@@ -221,6 +221,20 @@ jobs:
             echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.cross_cc }}"
             echo "CC_${{ matrix.target }}=${{ matrix.cross_cc }}"
           } >> "$GITHUB_ENV"
+      - name: Sync crate version with release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare-version.outputs.tag }}"
+          VERSION="${VERSION#v}"
+          if [ -z "$VERSION" ]; then
+            echo "release tag is empty" >&2
+            exit 1
+          fi
+          sed -i.bak -E "s/^version = \"[^\"]+\"/version = \"$VERSION\"/" Cargo.toml
+          rm -f Cargo.toml.bak
+          cargo update -p baremcp --offline
+          cargo metadata --no-deps --format-version 1 >/dev/null
       - name: Build release binary
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
