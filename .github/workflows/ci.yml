@@ -233,7 +233,7 @@ jobs:
           fi
           sed -i.bak -E "s/^version = \"[^\"]+\"/version = \"$VERSION\"/" Cargo.toml
           rm -f Cargo.toml.bak
-          cargo update -p baremcp --offline
+          cargo update -p baremcp
           cargo metadata --no-deps --format-version 1 >/dev/null
       - name: Build release binary
         shell: bash
