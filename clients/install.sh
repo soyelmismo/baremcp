@@ -7,7 +7,7 @@
 #
 # Checksum verification:
 #   Pass --sha256 <hex> or BAREMCP_SHA256=<hex>, or let the installer verify against
-#   the release SHA256SUMS file when published (aborts on mismatch).
+#   the release SHA256SUMS.txt file when published (aborts on mismatch).
 #
 # Optional overrides: INSTALL_DIR, CONFIG_DIR, BAREMCP_CLIENT_ENV, BAREMCP_DOWNLOAD_URL,
 #                     BAREMCP_SHA256SUMS_URL, BAREMCP_SHA256, BAREMCP_REPO.
@@ -97,7 +97,7 @@ case "$OS" in
 esac
 
 DOWNLOAD_URL="${BAREMCP_DOWNLOAD_URL:-https://github.com/$REPO/releases/latest/download/$ASSET}"
-CHECKSUMS_URL="${BAREMCP_SHA256SUMS_URL:-https://github.com/$REPO/releases/latest/download/SHA256SUMS}"
+CHECKSUMS_URL="${BAREMCP_SHA256SUMS_URL:-https://github.com/$REPO/releases/latest/download/SHA256SUMS.txt}"
 
 mkdir -p "$INSTALL_DIR"
 tmp_bin="$(mktemp)"
