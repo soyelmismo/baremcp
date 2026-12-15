@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    MAX_ROOM_HISTORY_IN_MEM, MS_PER_DAY, Message, NickProfile, PersistedRoomMeta,
-    normalize_assigned_role, normalize_nick, normalize_room,
+    MAX_ROOM_HISTORY_IN_MEM, MAX_TTL_SECS, MIN_TTL_SECS, MS_PER_DAY, Message, NickProfile,
+    PersistedRoomMeta, PersistedSession, normalize_assigned_role, normalize_nick, normalize_room,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -20,9 +20,15 @@ struct ProfilesFile {
     profiles: Vec<NickProfile>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionsFile {
+    sessions: Vec<PersistedSession>,
+}
+
 pub struct LoadedState {
     pub rooms: Vec<PersistedRoomMeta>,
     pub profiles: BTreeMap<String, String>,
+    pub sessions: Vec<PersistedSession>,
     pub messages: BTreeMap<String, VecDeque<Message>>,
     pub max_seq: u64,
 }
@@ -45,6 +51,10 @@ pub fn default_exchange_dir() -> PathBuf {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_mode(path, data, false)
+}
+
+fn atomic_write_mode(path: &Path, data: &[u8], mode_0600: bool) -> Result<(), String> {
     let mut tmp_name = path
         .file_name()
         .map(|n| n.to_os_string())
@@ -53,12 +63,21 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     })();
 
@@ -77,6 +96,7 @@ pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> LoadedState {
     let mut loaded = LoadedState {
         rooms: Vec::new(),
         profiles: BTreeMap::new(),
+        sessions: Vec::new(),
         messages: BTreeMap::new(),
         max_seq: 0,
     };
@@ -97,6 +117,28 @@ pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> LoadedState {
                 && let Ok(Some(role)) = normalize_assigned_role(&p.assigned_role)
             {
                 loaded.profiles.insert(nick, role);
+            }
+        }
+    }
+
+    let sessions_path = dir.join("sessions.json");
+    if let Ok(content) = fs::read_to_string(&sessions_path)
+        && let Ok(parsed) = serde_json::from_str::<SessionsFile>(&content)
+    {
+        for mut s in parsed.sessions {
+            let Ok(norm_nick) = normalize_nick(&s.nick) else {
+                continue;
+            };
+            if s.token_hash.len() != 64 || !s.token_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            s.nick = norm_nick;
+            s.ttl_secs = s.ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS);
+            let expires_at = s
+                .last_seen_ms
+                .saturating_add(s.ttl_secs.saturating_mul(1000));
+            if now_ms < expires_at {
+                loaded.sessions.push(s);
             }
         }
     }
@@ -190,6 +232,18 @@ pub fn save_profiles(dir: &Path, profiles: &BTreeMap<String, String>) -> Result<
 
     let final_path = dir.join("profiles.json");
     atomic_write(&final_path, payload.as_bytes())
+}
+
+pub fn save_sessions(dir: &Path, sessions: &[PersistedSession]) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create exchange dir '{}': {e}", dir.display()))?;
+    let payload = serde_json::to_string_pretty(&SessionsFile {
+        sessions: sessions.to_vec(),
+    })
+    .map_err(|e| format!("failed to serialize sessions: {e}"))?;
+
+    let final_path = dir.join("sessions.json");
+    atomic_write_mode(&final_path, payload.as_bytes(), true)
 }
 
 pub fn append_message(dir: &Path, msg: &Message) -> Result<(), String> {

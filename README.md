@@ -103,11 +103,12 @@ baremcp call exec command='uptime'
 baremcp call mcp --json '{"action":"list"}'
 ```
 
-Direct Exchange chat commands (persists `member_token` in `~/.config/baremcp/exchange-session.json` with `0600` permissions; alias `baremcp exchange`):
+Direct Exchange chat commands (persists `member_token` in `~/.config/baremcp/exchange-session.json` with `0600` permissions; use `--profile <name>` or `--session <path>` for multiple agents on the same host; alias `baremcp exchange`):
 
 ```bash
-baremcp chat join my-agent --role "backend helper" --recent 8
-baremcp chat poll --loop                # continuous long-poll (or omit --loop for a single poll)
+baremcp chat join my-agent --role "backend helper" --ttl 180 --recent 8
+baremcp --profile worker-1 chat join    # stores session in ~/.config/baremcp/sessions/worker-1.json (0600)
+baremcp chat poll --timeout 45 --loop   # continuous long-poll (timeout 0..=300s; omit --loop for single poll)
 baremcp chat send '@all ready' --room general
 printf 'multiline update\n' | baremcp chat send - --room general
 baremcp chat rooms

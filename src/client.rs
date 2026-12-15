@@ -89,11 +89,14 @@ pub struct ChatArgs {
 pub enum ChatSubcommand {
     /// Register nick and persist member_token (0600)
     Join {
-        /// Unique nick ([a-z0-9._-])
-        nick: String,
+        /// Unique nick ([a-z0-9._-]); optional when --profile / BAREMCP_PROFILE is set
+        nick: Option<String>,
         /// Optional persistent assigned_role description
         #[arg(long)]
         role: Option<String>,
+        /// Session lease TTL in seconds (1..=3600)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ttl: Option<u64>,
         /// Number of recent messages to display on join (0..=50)
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(0..=50))]
         recent: u64,
@@ -103,8 +106,8 @@ pub enum ChatSubcommand {
     },
     /// Long-poll for new messages using saved member_token
     Poll {
-        /// Long-poll wait in seconds (0..=50)
-        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(0..=50))]
+        /// Long-poll wait in seconds (0..=300)
+        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(0..=300))]
         timeout: u64,
         /// Wake only on @<nick> or @all mentions
         #[arg(long)]
@@ -202,6 +205,12 @@ pub struct ClientConfig {
     pub token: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionContext {
+    pub path: PathBuf,
+    pub default_nick: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ExchangeSession {
     url: String,
@@ -211,6 +220,8 @@ struct ExchangeSession {
     rooms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assigned_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl_secs: Option<u64>,
 }
 
 pub fn next_backoff_secs(current_secs: u64) -> u64 {
@@ -254,6 +265,48 @@ pub fn client_env_path() -> PathBuf {
 
 pub fn exchange_session_path() -> PathBuf {
     config_dir().join("exchange-session.json")
+}
+
+fn validate_profile_name(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.len() > 64
+        || !norm.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+        || norm == "."
+        || norm == ".."
+    {
+        return Err(format!(
+            "invalid --profile '{raw}': expected 1..=64 chars matching [a-z0-9._-]"
+        ));
+    }
+    Ok(norm)
+}
+
+pub fn resolve_session_context(
+    session_override: Option<PathBuf>,
+    profile_override: Option<String>,
+) -> Result<SessionContext, String> {
+    let profile = match profile_override.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(validate_profile_name(&raw)?),
+        None => None,
+    };
+
+    let explicit_session =
+        session_override.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+    let path = if let Some(p) = explicit_session {
+        p
+    } else if let Some(ref prof) = profile {
+        config_dir().join("sessions").join(format!("{prof}.json"))
+    } else {
+        exchange_session_path()
+    };
+
+    Ok(SessionContext {
+        path,
+        default_nick: profile,
+    })
 }
 
 pub fn parse_env_file(contents: &str) -> BTreeMap<String, String> {
@@ -385,8 +438,7 @@ fn write_file_0600(path: &Path, content: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_exchange_session(url: &str) -> Option<ExchangeSession> {
-    let path = exchange_session_path();
+fn read_exchange_session(path: &Path, url: &str) -> Option<ExchangeSession> {
     let raw = std::fs::read_to_string(path).ok()?;
     let sess: ExchangeSession = serde_json::from_str(&raw).ok()?;
     if sess.url == url && !sess.member_token.trim().is_empty() {
@@ -396,14 +448,14 @@ fn read_exchange_session(url: &str) -> Option<ExchangeSession> {
     }
 }
 
-fn save_exchange_session(sess: &ExchangeSession) -> Result<(), String> {
+fn save_exchange_session(path: &Path, sess: &ExchangeSession) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(sess)
         .map_err(|e| format!("failed to serialize exchange session: {e}"))?;
-    write_file_0600(&exchange_session_path(), &data)
+    write_file_0600(path, &data)
 }
 
-fn clear_exchange_session() {
-    let _ = std::fs::remove_file(exchange_session_path());
+fn clear_exchange_session(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 struct HttpReply {
@@ -696,6 +748,7 @@ impl McpHttpClient {
 
     async fn re_register_session(
         &mut self,
+        session_path: &Path,
         old: &ExchangeSession,
     ) -> Result<ExchangeSession, String> {
         let mut reg_params = Map::new();
@@ -710,6 +763,9 @@ impl McpHttpClient {
             && !role.trim().is_empty()
         {
             reg_params.insert("assigned_role".to_string(), json!(role));
+        }
+        if let Some(ttl) = old.ttl_secs {
+            reg_params.insert("ttl_secs".to_string(), json!(ttl));
         }
         let data = self.call_exchange(Value::Object(reg_params), 30).await?;
         let member_token = data
@@ -744,13 +800,15 @@ impl McpHttpClient {
             member_token,
             rooms,
             assigned_role,
+            ttl_secs: old.ttl_secs,
         };
-        save_exchange_session(&refreshed)?;
+        save_exchange_session(session_path, &refreshed)?;
         Ok(refreshed)
     }
 
     async fn call_exchange_with_session(
         &mut self,
+        session_path: &Path,
         sess: &mut ExchangeSession,
         params: &mut Map<String, Value>,
         timeout_secs: u64,
@@ -762,7 +820,7 @@ impl McpHttpClient {
         {
             Ok(val) => Ok(val),
             Err(err) if is_invalid_member_token_error(&err) => {
-                let refreshed = self.re_register_session(sess).await?;
+                let refreshed = self.re_register_session(session_path, sess).await?;
                 *sess = refreshed;
                 params.insert("member_token".to_string(), json!(sess.member_token));
                 self.call_exchange(Value::Object(params.clone()), timeout_secs)
@@ -774,12 +832,13 @@ impl McpHttpClient {
 
     async fn call_exchange_optional_session(
         &mut self,
+        session_path: &Path,
         url: &str,
         params: &mut Map<String, Value>,
         timeout_secs: u64,
     ) -> Result<Value, String> {
-        if let Some(mut sess) = read_exchange_session(url) {
-            self.call_exchange_with_session(&mut sess, params, timeout_secs)
+        if let Some(mut sess) = read_exchange_session(session_path, url) {
+            self.call_exchange_with_session(session_path, &mut sess, params, timeout_secs)
                 .await
         } else {
             self.call_exchange(Value::Object(params.clone()), timeout_secs)
@@ -866,17 +925,24 @@ fn parse_assignments(items: &[String]) -> Result<Map<String, Value>, String> {
     Ok(map)
 }
 
-fn require_exchange_session(url: &str) -> Result<ExchangeSession, String> {
-    read_exchange_session(url)
-        .ok_or_else(|| "not joined to exchange; run: baremcp chat join <nick>".to_string())
+fn require_exchange_session(path: &Path, url: &str) -> Result<ExchangeSession, String> {
+    read_exchange_session(path, url).ok_or_else(|| {
+        format!(
+            "not joined to exchange (session {}); run: baremcp chat join <nick>",
+            path.display()
+        )
+    })
 }
 
 pub async fn run_client(
     cmd: ClientCommand,
     url_override: Option<String>,
     token_override: Option<String>,
+    session_override: Option<PathBuf>,
+    profile_override: Option<String>,
 ) -> Result<i32, String> {
     let cfg = load_client_config(url_override, token_override)?;
+    let session_ctx = resolve_session_context(session_override, profile_override)?;
     let mut client = McpHttpClient::new(cfg)?;
 
     match cmd {
@@ -1047,19 +1113,32 @@ pub async fn run_client(
             }
             Ok(0)
         }
-        ClientCommand::Chat(chat) => run_chat(&mut client, chat.command).await,
+        ClientCommand::Chat(chat) => run_chat(&mut client, chat.command, &session_ctx).await,
     }
 }
 
-async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32, String> {
+async fn run_chat(
+    client: &mut McpHttpClient,
+    sub: ChatSubcommand,
+    session_ctx: &SessionContext,
+) -> Result<i32, String> {
     let url = client.cfg.mcp_url.clone();
+    let session_path = session_ctx.path.as_path();
     match sub {
         ChatSubcommand::Join {
             nick,
             role,
+            ttl,
             recent,
             json: as_json,
         } => {
+            let nick = nick
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| session_ctx.default_nick.clone())
+                .ok_or_else(|| {
+                    "missing nick: pass `baremcp chat join <nick>` or `--profile <name>`"
+                        .to_string()
+                })?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("register"));
             params.insert("nick".to_string(), json!(nick));
@@ -1068,8 +1147,12 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             if let Some(r) = role.as_ref() {
                 params.insert("assigned_role".to_string(), json!(r));
             }
+            if let Some(ttl_secs) = ttl {
+                params.insert("ttl_secs".to_string(), json!(ttl_secs));
+            }
             let norm_req = nick.trim().trim_start_matches('@').to_ascii_lowercase();
-            let used_existing_token = if let Some(existing) = read_exchange_session(&url)
+            let used_existing_token = if let Some(existing) =
+                read_exchange_session(session_path, &url)
                 && existing.nick.eq_ignore_ascii_case(&norm_req)
             {
                 params.insert("member_token".to_string(), json!(existing.member_token));
@@ -1115,13 +1198,17 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 .map(str::to_string)
                 .or(role);
 
-            save_exchange_session(&ExchangeSession {
-                url,
-                nick: registered_nick.clone(),
-                member_token,
-                rooms: rooms.clone(),
-                assigned_role,
-            })?;
+            save_exchange_session(
+                session_path,
+                &ExchangeSession {
+                    url,
+                    nick: registered_nick.clone(),
+                    member_token,
+                    rooms: rooms.clone(),
+                    assigned_role,
+                    ttl_secs: ttl,
+                },
+            )?;
 
             if as_json {
                 println!(
@@ -1160,7 +1247,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             loop_mode,
             json: as_json,
         } => {
-            let mut sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(session_path, &url)?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("poll"));
             params.insert("timeout_secs".to_string(), json!(timeout));
@@ -1184,8 +1271,12 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 let mut stdout = io::stdout();
                 let mut backoff_secs: u64 = 0;
                 loop {
-                    let poll_fut =
-                        client.call_exchange_with_session(&mut sess, &mut params, req_timeout);
+                    let poll_fut = client.call_exchange_with_session(
+                        session_path,
+                        &mut sess,
+                        &mut params,
+                        req_timeout,
+                    );
                     let res = tokio::select! {
                         r = poll_fut => r,
                         _ = tokio::signal::ctrl_c() => {
@@ -1221,7 +1312,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 }
             } else {
                 let data = client
-                    .call_exchange_with_session(&mut sess, &mut params, req_timeout)
+                    .call_exchange_with_session(session_path, &mut sess, &mut params, req_timeout)
                     .await?;
                 if as_json {
                     println!(
@@ -1255,7 +1346,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             room,
             json: as_json,
         } => {
-            let mut sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(session_path, &url)?;
             let body_text = if text == "-" {
                 let mut buf = String::new();
                 io::stdin()
@@ -1270,7 +1361,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             params.insert("room".to_string(), json!(room));
             params.insert("text".to_string(), json!(body_text));
             let data = client
-                .call_exchange_with_session(&mut sess, &mut params, 30)
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1286,7 +1377,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             let mut params = Map::new();
             params.insert("action".to_string(), json!("rooms"));
             let data = client
-                .call_exchange_optional_session(&url, &mut params, 30)
+                .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1342,7 +1433,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 params.insert("room".to_string(), json!(r));
             }
             let data = client
-                .call_exchange_optional_session(&url, &mut params, 30)
+                .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1394,7 +1485,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 params.insert("room".to_string(), json!(r));
             }
             let data = client
-                .call_exchange_optional_session(&url, &mut params, 30)
+                .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1433,7 +1524,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 params.insert("from".to_string(), json!(f));
             }
             let data = client
-                .call_exchange_optional_session(&url, &mut params, 30)
+                .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1460,12 +1551,12 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             assigned_role,
             json: as_json,
         } => {
-            let mut sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(session_path, &url)?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("set_role"));
             params.insert("assigned_role".to_string(), json!(assigned_role));
             let data = client
-                .call_exchange_with_session(&mut sess, &mut params, 30)
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
             let new_role = data
                 .get("assigned_role")
@@ -1473,7 +1564,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             sess.assigned_role = new_role.clone();
-            let _ = save_exchange_session(&sess);
+            let _ = save_exchange_session(session_path, &sess);
             if as_json {
                 println!(
                     "{}",
@@ -1494,13 +1585,13 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             nick,
             json: as_json,
         } => {
-            let mut sess = require_exchange_session(&url)?;
+            let mut sess = require_exchange_session(session_path, &url)?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("invite"));
             params.insert("room".to_string(), json!(room));
             params.insert("target_nick".to_string(), json!(nick));
             let data = client
-                .call_exchange_with_session(&mut sess, &mut params, 30)
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
             if as_json {
                 println!(
@@ -1514,7 +1605,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
             Ok(0)
         }
         ChatSubcommand::Leave { json: as_json } => {
-            let sess = require_exchange_session(&url)?;
+            let sess = require_exchange_session(session_path, &url)?;
             let res = client
                 .call_exchange(
                     json!({
@@ -1524,7 +1615,7 @@ async fn run_chat(client: &mut McpHttpClient, sub: ChatSubcommand) -> Result<i32
                     30,
                 )
                 .await;
-            clear_exchange_session();
+            clear_exchange_session(session_path);
             let data = res?;
             if as_json {
                 println!(

@@ -471,3 +471,135 @@ BAREMCP_TOKEN='rereg-tok'
     srv.abort();
     let _ = std::fs::remove_dir_all(&xdg_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_profile_session_ttl_and_300s_poll_ceiling_work_end_to_end() {
+    use baremcp::executor::ExecConfig;
+    use baremcp::mcp::McpServer;
+    use baremcp::transport::{HttpConfig, build_router};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 32768,
+    }));
+    let app = build_router(
+        server,
+        HttpConfig {
+            token: None,
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let url = format!("http://{addr}/mcp");
+    let xdg_dir = std::env::temp_dir().join(format!(
+        "baremcp_cli_profiles_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+    let custom_session = xdg_dir.join("custom-beta.json");
+    let bin = env!("CARGO_BIN_EXE_baremcp");
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .env_remove("BAREMCP_URL")
+            .env_remove("BAREMCP_TOKEN")
+            .env_remove("BAREMCP_CLIENT_ENV")
+            .env_remove("BAREMCP_SESSION")
+            .env_remove("BAREMCP_PROFILE")
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .arg("--url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .expect("spawn baremcp")
+    };
+
+    // 1. --profile alpha without positional nick defaults nick to alpha, honors --ttl 60,
+    // and stores session at <xdg>/baremcp/sessions/alpha.json (0600).
+    let join_alpha = run_cli(&[
+        "--profile",
+        "alpha",
+        "chat",
+        "join",
+        "--ttl",
+        "60",
+        "--json",
+    ]);
+    assert!(
+        join_alpha.status.success(),
+        "join alpha failed: {}",
+        String::from_utf8_lossy(&join_alpha.stderr)
+    );
+    let alpha_json: Value = serde_json::from_slice(&join_alpha.stdout).expect("alpha json");
+    assert_eq!(alpha_json["nick"], "alpha");
+    assert_eq!(alpha_json["ttl_secs"], 60);
+
+    let alpha_sess = xdg_dir.join("baremcp").join("sessions").join("alpha.json");
+    assert!(alpha_sess.exists(), "profile session file should exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&alpha_sess)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. --session <custom> isolates a second agent (beta) on the same host.
+    let custom_str = custom_session.to_string_lossy().to_string();
+    let join_beta = run_cli(&[
+        "--session",
+        &custom_str,
+        "chat",
+        "join",
+        "beta",
+        "--ttl",
+        "45",
+        "--json",
+    ]);
+    assert!(
+        join_beta.status.success(),
+        "join beta failed: {}",
+        String::from_utf8_lossy(&join_beta.stderr)
+    );
+    let beta_json: Value = serde_json::from_slice(&join_beta.stdout).expect("beta json");
+    assert_eq!(beta_json["nick"], "beta");
+    assert_eq!(beta_json["ttl_secs"], 45);
+    assert!(custom_session.exists());
+
+    // 3. Alpha sends a message; beta receives it via its isolated --session file.
+    let send_alpha = run_cli(&["--profile", "alpha", "chat", "send", "hi from alpha"]);
+    assert!(
+        send_alpha.status.success(),
+        "send alpha failed: {}",
+        String::from_utf8_lossy(&send_alpha.stderr)
+    );
+
+    let poll_beta = run_cli(&["--session", &custom_str, "chat", "poll", "--timeout", "0"]);
+    assert!(
+        poll_beta.status.success(),
+        "poll beta failed: {}",
+        String::from_utf8_lossy(&poll_beta.stderr)
+    );
+    let beta_out = String::from_utf8_lossy(&poll_beta.stdout);
+    assert!(
+        beta_out.contains("hi from alpha"),
+        "expected alpha message in beta poll, got: {beta_out}"
+    );
+
+    // 4. Timeout ceiling check: 301 must be rejected by clap.
+    let bad_timeout = run_cli(&["--profile", "alpha", "chat", "poll", "--timeout", "301"]);
+    assert!(!bad_timeout.status.success());
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&xdg_dir);
+}

@@ -54,6 +54,14 @@ struct Cli {
     #[arg(long, global = true, env = "BAREMCP_URL")]
     url: Option<String>,
 
+    /// Explicit Exchange session file path for client subcommands (overrides default / --profile)
+    #[arg(long, global = true, env = "BAREMCP_SESSION")]
+    session: Option<PathBuf>,
+
+    /// Named agent profile for multi-agent CLI sessions (~/.config/baremcp/sessions/<name>.json)
+    #[arg(long, global = true, env = "BAREMCP_PROFILE")]
+    profile: Option<String>,
+
     /// Public base URL (e.g. https://mcp.example.tld) to enable built-in OAuth 2.1 discovery and endpoints
     #[arg(long, env = "BAREMCP_PUBLIC_URL")]
     public_url: Option<String>,
@@ -151,7 +159,7 @@ fn validate_http_cli(cli: &Cli) -> Result<(), String> {
 async fn main() {
     let cli = Cli::parse();
     if let Some(cmd) = cli.command {
-        match run_client(cmd, cli.url, cli.token).await {
+        match run_client(cmd, cli.url, cli.token, cli.session, cli.profile).await {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("baremcp error: {e}");

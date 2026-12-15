@@ -237,6 +237,7 @@ async fn long_poll_wakes_immediately_and_filters_mentions() {
                     wake_on_state: false,
                     all_rooms: false,
                     include_self: false,
+                    ..Default::default()
                 },
                 false,
             )
@@ -249,6 +250,7 @@ async fn long_poll_wakes_immediately_and_filters_mentions() {
         member_token: bob.member_token.clone(),
         room: Some("general".into()),
         text: "just chatting without pings".into(),
+        reply_to: None,
     })
     .expect("send unmentioned");
 
@@ -259,6 +261,7 @@ async fn long_poll_wakes_immediately_and_filters_mentions() {
             member_token: bob.member_token.clone(),
             room: Some("general".into()),
             text: "hey @alice please review".into(),
+            reply_to: None,
         })
         .expect("send mentioned");
 
@@ -307,6 +310,7 @@ fn persistence_survives_restart_with_monotonic_seq() {
                 member_token: human.member_token.clone(),
                 room: Some("baremcp".into()),
                 text: "first persisted message".into(),
+                reply_to: None,
             })
             .expect("send m1");
         assert_eq!(m1.seq, 1);
@@ -347,6 +351,7 @@ fn persistence_survives_restart_with_monotonic_seq() {
             member_token: agent.member_token,
             room: Some("baremcp".into()),
             text: "second after restart".into(),
+            reply_to: None,
         })
         .expect("send m2");
     assert_eq!(m2.seq, 2);
@@ -661,6 +666,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
             member_token: human.member_token.clone(),
             room: Some("general".into()),
             text: format!("msg {i}"),
+            reply_to: None,
         })
         .expect("send");
     }
@@ -696,6 +702,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -708,6 +715,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
         member_token: agent.member_token.clone(),
         room: Some("general".into()),
         text: "my own message".into(),
+        reply_to: None,
     })
     .expect("agent send");
 
@@ -724,6 +732,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -736,6 +745,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
         member_token: human.member_token.clone(),
         room: Some("general".into()),
         text: "new task for @worker".into(),
+        reply_to: None,
     })
     .expect("human reply");
 
@@ -752,6 +762,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -774,6 +785,7 @@ async fn recent_on_join_and_poll_cursor_prevent_duplicates_and_self_echo() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -798,6 +810,7 @@ fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
         text: "ancient deploy note".into(),
         mentions: vec![],
         ts_ms: old_ts,
+        reply_to: None,
     })
     .expect("ser old");
     let fresh_line = serde_json::to_string(&baremcp::exchange::Message {
@@ -808,6 +821,7 @@ fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
         text: "fresh deploy note".into(),
         mentions: vec![],
         ts_ms: now,
+        reply_to: None,
     })
     .expect("ser fresh");
     std::fs::write(
@@ -877,6 +891,7 @@ fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
         member_token: human.member_token.clone(),
         room: Some("vault".into()),
         text: "secret DEPLOY token".into(),
+        reply_to: None,
     })
     .expect("send vault");
 
@@ -1023,12 +1038,14 @@ async fn adversarial_private_room_access_across_who_poll_invite_and_nonexistent_
         member_token: owner.member_token.clone(),
         room: Some("general".into()),
         text: "public hello".into(),
+        reply_to: None,
     })
     .expect("send general");
     hub.send(SendParams {
         member_token: owner.member_token.clone(),
         room: Some("secret".into()),
         text: "private secret".into(),
+        reply_to: None,
     })
     .expect("send secret");
 
@@ -1072,6 +1089,7 @@ async fn adversarial_private_room_access_across_who_poll_invite_and_nonexistent_
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -1092,6 +1110,7 @@ async fn adversarial_private_room_access_across_who_poll_invite_and_nonexistent_
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -1142,6 +1161,7 @@ async fn adversarial_poll_cursor_not_poisoned_by_huge_since_seq() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -1154,6 +1174,7 @@ async fn adversarial_poll_cursor_not_poisoned_by_huge_since_seq() {
             member_token: bob.member_token,
             room: Some("general".into()),
             text: "after huge seq".into(),
+            reply_to: None,
         })
         .expect("bob send");
 
@@ -1170,6 +1191,7 @@ async fn adversarial_poll_cursor_not_poisoned_by_huge_since_seq() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -1407,6 +1429,7 @@ fn adversarial_validation_and_corrupt_jsonl_compaction() {
             member_token: user.member_token.clone(),
             room: Some("general".into()),
             text: "hello\0world".into(),
+            reply_to: None,
         }),
         Err(ExchangeError::InvalidParams(_))
     ));
@@ -1416,6 +1439,7 @@ fn adversarial_validation_and_corrupt_jsonl_compaction() {
             member_token: user.member_token.clone(),
             room: Some("general".into()),
             text: "line1\nline2".into(),
+            reply_to: None,
         })
         .is_ok()
     );
@@ -1447,6 +1471,7 @@ fn adversarial_validation_and_corrupt_jsonl_compaction() {
         text: "still intact".into(),
         mentions: vec![],
         ts_ms: now,
+        reply_to: None,
     })
     .expect("ser");
     std::fs::write(
@@ -1541,6 +1566,7 @@ async fn agent_persistent_poll_guidance_and_next_action_cover_mcp_and_http() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -1566,6 +1592,7 @@ async fn agent_persistent_poll_guidance_and_next_action_cover_mcp_and_http() {
                 wake_on_state: false,
                 all_rooms: false,
                 include_self: false,
+                ..Default::default()
             },
             false,
         )
@@ -1727,4 +1754,506 @@ async fn agent_persistent_poll_guidance_and_next_action_cover_mcp_and_http() {
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn long_poll_extends_lease_past_short_ttl() {
+    let hub = ExchangeHub::new(None);
+    let reg = hub
+        .register(RegisterParams {
+            nick: "lease-bot".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(1),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register");
+    let token = reg.member_token;
+
+    // Poll longer than ttl_secs=1; the lease must be extended while waiting and renewed on exit.
+    let res = hub
+        .poll(
+            PollParams {
+                member_token: Some(token.clone()),
+                timeout_secs: Some(2),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("long poll exceeding short ttl should succeed");
+    assert!(res.messages.is_empty());
+
+    // Immediately after poll returns, the token must still be valid.
+    let hb = hub
+        .heartbeat(&token)
+        .expect("member_token must remain valid after long poll");
+    assert_eq!(hb.nick, "lease-bot");
+    let msg = hub
+        .send(SendParams {
+            member_token: token,
+            room: Some("general".to_string()),
+            text: "still alive".to_string(),
+            reply_to: None,
+        })
+        .expect("send after long poll must succeed");
+    assert_eq!(msg.text, "still alive");
+}
+
+#[tokio::test]
+async fn poll_returns_unauthorized_when_member_leaves_or_kicked_mid_poll() {
+    // Case 1: member calls leave while poll is waiting.
+    let hub = Arc::new(ExchangeHub::new(None));
+    let reg = hub
+        .register(RegisterParams {
+            nick: "leaving-bot".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register");
+    let token = reg.member_token;
+
+    let hub_bg = Arc::clone(&hub);
+    let tok_bg = token.clone();
+    let leaver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        hub_bg.leave(&tok_bg).expect("leave");
+    });
+
+    let err = hub
+        .poll(
+            PollParams {
+                member_token: Some(token),
+                timeout_secs: Some(2),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect_err("poll must fail with Unauthorized after member leaves mid-poll");
+    leaver.await.expect("leaver task");
+    assert!(
+        matches!(err, ExchangeError::Unauthorized(_)),
+        "expected Unauthorized, got: {err:?}"
+    );
+
+    // Case 2: member is kicked mid-poll.
+    let reg2 = hub
+        .register(RegisterParams {
+            nick: "kicked-bot".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register2");
+    let token2 = reg2.member_token;
+
+    let hub_bg2 = Arc::clone(&hub);
+    let kicker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        hub_bg2.kick("kicked-bot", None, true).expect("kick");
+    });
+
+    let err2 = hub
+        .poll(
+            PollParams {
+                member_token: Some(token2),
+                timeout_secs: Some(2),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect_err("poll must fail with Unauthorized after member is kicked mid-poll");
+    kicker.await.expect("kicker task");
+    assert!(
+        matches!(err2, ExchangeError::Unauthorized(_)),
+        "expected Unauthorized, got: {err2:?}"
+    );
+}
+
+#[tokio::test]
+async fn send_and_poll_compact_coalesce_and_reply_to_work_across_mcp_and_http() {
+    let hub = Arc::new(ExchangeHub::new(None));
+    let alice = hub
+        .register(RegisterParams {
+            nick: "alice".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register alice");
+    let bob = hub
+        .register(RegisterParams {
+            nick: "bob".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register bob");
+
+    // 1. Coalescing: bob polls with coalesce_ms=250 while alice sends 2 messages 40ms apart.
+    let hub_sender = Arc::clone(&hub);
+    let alice_tok = alice.member_token.clone();
+    let burst = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let m1 = hub_sender
+            .send(SendParams {
+                member_token: alice_tok.clone(),
+                room: Some("general".to_string()),
+                text: "burst-1".to_string(),
+                reply_to: None,
+            })
+            .expect("burst-1");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        hub_sender
+            .send(SendParams {
+                member_token: alice_tok,
+                room: Some("general".to_string()),
+                text: "burst-2".to_string(),
+                reply_to: Some(m1.seq),
+            })
+            .expect("burst-2");
+        m1.seq
+    });
+
+    let compact_poll = hub
+        .handle_action(
+            serde_json::from_value(json!({
+                "action": "poll",
+                "member_token": bob.member_token,
+                "timeout_secs": 3,
+                "compact": true,
+                "coalesce_ms": 250
+            }))
+            .expect("poll req"),
+        )
+        .await
+        .expect("compact poll");
+    let first_seq = burst.await.expect("burst task");
+
+    let msgs = compact_poll["messages"].as_array().expect("messages array");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "coalesce_ms should batch both burst messages"
+    );
+    assert_eq!(msgs[0]["text"], "burst-1");
+    assert_eq!(msgs[1]["text"], "burst-2");
+    assert_eq!(msgs[1]["reply_to"], first_seq);
+    assert!(
+        compact_poll.get("next_action").is_none(),
+        "compact=true omits next_action"
+    );
+    assert!(compact_poll["online"].as_u64().unwrap_or(0) >= 2);
+    assert!(compact_poll["next_seq"].as_u64().unwrap_or(0) > first_seq);
+
+    // 2. MCP send_and_poll (compact=true and compact=false) with reply_to.
+    let sp_compact = hub
+        .handle_action(
+            serde_json::from_value(json!({
+                "action": "send_and_poll",
+                "member_token": bob.member_token,
+                "room": "general",
+                "text": "ack burst",
+                "reply_to": first_seq,
+                "timeout_secs": 0,
+                "compact": true
+            }))
+            .expect("send_and_poll req"),
+        )
+        .await
+        .expect("send_and_poll compact");
+    assert_eq!(sp_compact["sent"]["text"], "ack burst");
+    assert_eq!(sp_compact["sent"]["reply_to"], first_seq);
+    assert!(sp_compact.get("next_action").is_none());
+    assert!(sp_compact["online"].as_u64().unwrap_or(0) >= 2);
+
+    let sp_full = hub
+        .handle_action(
+            serde_json::from_value(json!({
+                "action": "send_and_poll",
+                "member_token": alice.member_token,
+                "room": "general",
+                "text": "full reply",
+                "timeout_secs": 0,
+                "compact": false
+            }))
+            .expect("send_and_poll full req"),
+        )
+        .await
+        .expect("send_and_poll full");
+    assert_eq!(sp_full["sent"]["text"], "full reply");
+    assert!(
+        sp_full["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("poll(member_token"))
+    );
+    let full_msgs = sp_full["messages"].as_array().expect("messages");
+    assert!(full_msgs.iter().any(|m| m["text"] == "ack burst"));
+
+    // 3. HTTP POST /exchange/api/send_and_poll with compact=true.
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 5,
+        max_output_bytes: 16384,
+    }));
+    let http_reg_a = server
+        .exchange
+        .register(RegisterParams {
+            nick: "http-alice".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("http reg a");
+    let http_reg_b = server
+        .exchange
+        .register(RegisterParams {
+            nick: "http-bob".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("http reg b");
+    server
+        .exchange
+        .send(SendParams {
+            member_token: http_reg_a.member_token,
+            room: Some("general".to_string()),
+            text: "full reply".to_string(),
+            reply_to: None,
+        })
+        .expect("http seed msg");
+
+    let app = build_router(
+        server,
+        HttpConfig {
+            token: Some("tok123".to_string()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let body_str = json!({
+        "member_token": http_reg_b.member_token,
+        "room": "general",
+        "text": "http send_and_poll",
+        "timeout_secs": 0,
+        "compact": true
+    })
+    .to_string();
+    let (status, _hdrs, resp_body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/send_and_poll",
+        &[
+            ("Authorization", "Bearer tok123"),
+            ("Content-Type", "application/json"),
+        ],
+        &body_str,
+    )
+    .await;
+    assert_eq!(status, 200, "http send_and_poll body: {resp_body}");
+    let resp_json: Value = serde_json::from_str(&resp_body).expect("send_and_poll json");
+    assert_eq!(resp_json["sent"]["text"], "http send_and_poll");
+    assert!(resp_json.get("next_action").is_none());
+    assert!(
+        resp_json["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["text"] == "full reply"))
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn persisted_sessions_survive_restart_with_sha256_hash_and_drop_expired() {
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp_sess_persist_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let (long_tok, short_tok, sent_seq) = {
+        let hub = ExchangeHub::with_retention(Some(dir.clone()), 14);
+        let long_reg = hub
+            .register(RegisterParams {
+                nick: "persist-bot".to_string(),
+                role: Role::Agent,
+                assigned_role: Some("ops".to_string()),
+                tags: vec![],
+                ttl_secs: Some(180),
+                rooms: vec!["general".to_string()],
+                member_token: None,
+                recent_limit: Some(0),
+            })
+            .expect("register long");
+        let short_reg = hub
+            .register(RegisterParams {
+                nick: "short-bot".to_string(),
+                role: Role::Agent,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(1),
+                rooms: vec!["general".to_string()],
+                member_token: None,
+                recent_limit: Some(0),
+            })
+            .expect("register short");
+
+        let msg = hub
+            .send(SendParams {
+                member_token: short_reg.member_token.clone(),
+                room: Some("general".to_string()),
+                text: "before restart".to_string(),
+                reply_to: None,
+            })
+            .expect("send");
+        // Advance persist-bot's cursor past msg.seq
+        let polled = hub
+            .poll(
+                PollParams {
+                    member_token: Some(long_reg.member_token.clone()),
+                    timeout_secs: Some(0),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect("poll");
+        assert_eq!(polled.messages.len(), 1);
+        assert_eq!(polled.next_seq, msg.seq);
+
+        (long_reg.member_token, short_reg.member_token, msg.seq)
+    };
+
+    // Verify sessions.json exists, has 0600 permissions, and NEVER stores plaintext tokens.
+    let sessions_path = dir.join("sessions.json");
+    assert!(sessions_path.exists(), "sessions.json should be persisted");
+    let raw_sessions = std::fs::read_to_string(&sessions_path).expect("read sessions.json");
+    assert!(
+        !raw_sessions.contains(&long_tok),
+        "sessions.json must not contain plaintext member_token"
+    );
+    assert!(
+        !raw_sessions.contains(&short_tok),
+        "sessions.json must not contain plaintext member_token"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sessions_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "sessions.json must be 0600");
+    }
+
+    // Wait for short-bot (ttl=1s) to expire before restart.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let restarted = ExchangeHub::with_retention(Some(dir.clone()), 14);
+    // Expired short-bot must be discarded on load.
+    let expired_err = restarted
+        .heartbeat(&short_tok)
+        .expect_err("expired session must be discarded on reload");
+    assert!(matches!(expired_err, ExchangeError::Unauthorized(_)));
+
+    // Long-lived persist-bot must still authenticate with the same token AND preserve cursor.
+    let hb = restarted
+        .heartbeat(&long_tok)
+        .expect("persisted session should survive restart");
+    assert_eq!(hb.nick, "persist-bot");
+    assert_eq!(hb.assigned_role.as_deref(), Some("ops"));
+
+    let after_restart_poll = restarted
+        .poll(
+            PollParams {
+                member_token: Some(long_tok),
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("poll after restart");
+    assert!(
+        after_restart_poll.messages.is_empty(),
+        "preserved cursor must not replay pre-restart messages"
+    );
+    assert_eq!(after_restart_poll.next_seq, sent_seq);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn exchange_schema_exposes_v060_limits_and_actions() {
+    assert_eq!(baremcp::exchange::model::MAX_POLL_TIMEOUT_SECS, 300);
+    assert_eq!(baremcp::exchange::model::DEFAULT_POLL_TIMEOUT_SECS, 45);
+
+    let server = McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 5,
+        max_output_bytes: 16384,
+    });
+    let list_res = server
+        .handle_request(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("jsonrpc req"),
+        )
+        .await
+        .expect("tools/list response");
+    let list_val = serde_json::to_value(list_res).expect("response json");
+    let tools = list_val["result"]["tools"].as_array().expect("tools array");
+    let exchange_tool = tools
+        .iter()
+        .find(|t| t["name"] == "exchange")
+        .expect("exchange tool");
+    let props = &exchange_tool["inputSchema"]["properties"];
+    assert_eq!(props["timeout_secs"]["maximum"], 300);
+    assert_eq!(props["recent_limit"]["maximum"], 50);
+    assert!(props.get("reply_to").is_some());
+    assert!(props.get("compact").is_some());
+    assert!(props.get("coalesce_ms").is_some());
+    let actions = props["action"]["enum"].as_array().expect("action enum");
+    assert!(actions.iter().any(|a| a == "send_and_poll"));
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -12,26 +13,50 @@ use uuid::Uuid;
 use super::model::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_POLL_TIMEOUT_SECS, DEFAULT_RECENT_LIMIT, DEFAULT_RETENTION_DAYS,
     DEFAULT_ROOM, DEFAULT_SEARCH_LIMIT, ExchangeError, HubEvent, MAX_ALLOWED_MEMBERS,
-    MAX_CONCURRENT_POLLERS, MAX_HISTORY_LIMIT, MAX_MEMBERS, MAX_MESSAGE_LEN, MAX_POLL_TIMEOUT_SECS,
-    MAX_PROFILES, MAX_RECENT_LIMIT, MAX_RETENTION_DAYS, MAX_ROOM_HISTORY_IN_MEM, MAX_ROOMS,
-    MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MIN_RETENTION_DAYS, MS_PER_DAY, MemberInfo, Message,
-    PersistedRoomMeta, Role, RoomInfo, extract_mentions, normalize_assigned_role, normalize_nick,
-    normalize_room, normalize_tags, normalize_topic, normalize_ttl, now_ms,
+    MAX_COALESCE_MS, MAX_CONCURRENT_POLLERS, MAX_HISTORY_LIMIT, MAX_MEMBERS, MAX_MESSAGE_LEN,
+    MAX_POLL_TIMEOUT_ENV_CAP_SECS, MAX_POLL_TIMEOUT_SECS, MAX_PROFILES, MAX_RECENT_LIMIT,
+    MAX_RETENTION_DAYS, MAX_ROOM_HISTORY_IN_MEM, MAX_ROOMS, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN,
+    MIN_RETENTION_DAYS, MS_PER_DAY, MemberInfo, Message, PersistedRoomMeta, PersistedSession, Role,
+    RoomInfo, extract_mentions, normalize_assigned_role, normalize_nick, normalize_room,
+    normalize_tags, normalize_topic, normalize_ttl, now_ms,
 };
 use super::store;
 use crate::oauth::constant_time_eq;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
-pub const AGENT_POLL_NEXT_ACTION: &str = "Stay online: call poll(member_token, timeout_secs=45) immediately in a continuous loop (omit since_seq); do not end your turn unless a human explicitly tells you to leave/stop.";
+const POLL_LEASE_MARGIN_SECS: u64 = 15;
+pub const AGENT_POLL_NEXT_ACTION: &str = "Stay online: call poll(member_token, timeout_secs=45) or send_and_poll(...) immediately in a continuous loop (omit since_seq); do not end your turn unless a human explicitly tells you to leave/stop.";
+pub const AGENT_POLL_NEXT_ACTION_BRIEF: &str =
+    "Stay online: call poll(member_token, timeout_secs=45) or send_and_poll(...) next.";
+
+pub fn hash_member_token(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn effective_max_poll_timeout_secs() -> u64 {
+    std::env::var("BAREMCP_MAX_POLL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(MAX_POLL_TIMEOUT_SECS, |v| {
+            v.clamp(1, MAX_POLL_TIMEOUT_ENV_CAP_SECS)
+        })
+}
 
 #[derive(Debug, Clone)]
 struct MemberSession {
     nick: String,
     role: Role,
     tags: Vec<String>,
-    token: String,
+    token_hash: String,
     rooms: BTreeSet<String>,
     last_seen_ms: u64,
+    lease_until_ms: u64,
     ttl_secs: u64,
     last_poll_seq: u64,
 }
@@ -40,6 +65,21 @@ impl MemberSession {
     fn expires_at_ms(&self) -> u64 {
         self.last_seen_ms
             .saturating_add(self.ttl_secs.saturating_mul(1000))
+            .max(self.lease_until_ms)
+    }
+
+    fn to_persisted(&self, profiles: &BTreeMap<String, String>) -> PersistedSession {
+        PersistedSession {
+            nick: self.nick.clone(),
+            role: self.role,
+            assigned_role: profiles.get(&self.nick).cloned(),
+            tags: self.tags.clone(),
+            token_hash: self.token_hash.clone(),
+            rooms: self.rooms.clone(),
+            last_seen_ms: self.last_seen_ms,
+            ttl_secs: self.ttl_secs,
+            last_poll_seq: self.last_poll_seq,
+        }
     }
 
     fn is_expired(&self, now: u64) -> bool {
@@ -152,14 +192,22 @@ impl HubState {
         }
         for nick in expired {
             if let Some(removed) = self.members.remove(&nick) {
-                self.token_to_nick.remove(&removed.token);
+                self.token_to_nick.remove(&removed.token_hash);
             }
         }
         true
     }
 
+    fn persisted_sessions(&self) -> Vec<PersistedSession> {
+        self.members
+            .values()
+            .map(|m| m.to_persisted(&self.profiles))
+            .collect()
+    }
+
     fn resolve_token(&self, token: &str) -> Result<&MemberSession, ExchangeError> {
-        let Some(nick) = self.token_to_nick.get(token) else {
+        let hash = hash_member_token(token);
+        let Some(nick) = self.token_to_nick.get(&hash) else {
             return Err(ExchangeError::Unauthorized(
                 "invalid or expired member_token; register again".to_string(),
             ));
@@ -172,7 +220,8 @@ impl HubState {
     }
 
     fn resolve_token_mut(&mut self, token: &str) -> Result<&mut MemberSession, ExchangeError> {
-        let Some(nick) = self.token_to_nick.get(token).cloned() else {
+        let hash = hash_member_token(token);
+        let Some(nick) = self.token_to_nick.get(&hash).cloned() else {
             return Err(ExchangeError::Unauthorized(
                 "invalid or expired member_token; register again".to_string(),
             ));
@@ -278,14 +327,16 @@ pub struct CreateRoomParams {
     pub allowed_members: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SendParams {
     pub member_token: String,
     pub room: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PollParams {
     pub member_token: Option<String>,
     pub since_seq: Option<u64>,
@@ -303,6 +354,10 @@ pub struct PollParams {
     pub all_rooms: bool,
     #[serde(default)]
     pub include_self: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub coalesce_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -359,11 +414,14 @@ pub struct ExchangeActionRequest {
     pub private: Option<bool>,
     pub allowed_members: Option<Vec<String>>,
     pub text: Option<String>,
+    pub reply_to: Option<u64>,
     pub since_seq: Option<u64>,
     pub before_seq: Option<u64>,
     pub timeout_secs: Option<u64>,
     pub mentions_only: Option<bool>,
     pub include_self: Option<bool>,
+    pub compact: Option<bool>,
+    pub coalesce_ms: Option<u64>,
     pub recent_limit: Option<usize>,
     pub limit: Option<usize>,
     pub target_nick: Option<String>,
@@ -388,12 +446,16 @@ impl ExchangeHub {
         let retention_days = retention_days.clamp(MIN_RETENTION_DAYS, MAX_RETENTION_DAYS);
         let mut rooms = BTreeMap::new();
         let mut profiles = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        let mut token_to_nick = BTreeMap::new();
         let mut global_seq = 0u64;
+        let mut loaded_sessions = Vec::new();
 
         if let Some(dir) = &store_dir {
             let loaded = store::load_state(dir, retention_days, now_ms());
             global_seq = loaded.max_seq;
             profiles = loaded.profiles;
+            loaded_sessions = loaded.sessions;
             for meta in loaded.rooms {
                 if let Ok(norm) = normalize_room(&meta.name) {
                     let allowed_members = meta
@@ -436,6 +498,42 @@ impl ExchangeHub {
             .entry(DEFAULT_ROOM.to_string())
             .or_insert_with(RoomState::new_general);
 
+        for ps in loaded_sessions {
+            if members.len() >= MAX_MEMBERS {
+                break;
+            }
+            if let Some(role_text) = ps.assigned_role {
+                profiles.entry(ps.nick.clone()).or_insert(role_text);
+            }
+            let mut valid_rooms: BTreeSet<String> = ps
+                .rooms
+                .into_iter()
+                .filter(|r| {
+                    rooms
+                        .get(r)
+                        .is_some_and(|room| room.can_access(Some(&ps.nick), false))
+                })
+                .collect();
+            if valid_rooms.is_empty() {
+                valid_rooms.insert(DEFAULT_ROOM.to_string());
+            }
+            token_to_nick.insert(ps.token_hash.clone(), ps.nick.clone());
+            members.insert(
+                ps.nick.clone(),
+                MemberSession {
+                    nick: ps.nick,
+                    role: ps.role,
+                    tags: ps.tags,
+                    token_hash: ps.token_hash,
+                    rooms: valid_rooms,
+                    last_seen_ms: ps.last_seen_ms,
+                    lease_until_ms: 0,
+                    ttl_secs: ps.ttl_secs,
+                    last_poll_seq: ps.last_poll_seq.min(global_seq),
+                },
+            );
+        }
+
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             state: RwLock::new(HubState {
@@ -443,8 +541,8 @@ impl ExchangeHub {
                 retention_days,
                 rooms,
                 profiles,
-                members: BTreeMap::new(),
-                token_to_nick: BTreeMap::new(),
+                members,
+                token_to_nick,
             }),
             events,
             poll_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_POLLERS)),
@@ -475,6 +573,14 @@ impl ExchangeHub {
         };
         let _guard = self.disk_lock.lock();
         let _ = store::save_profiles(dir, profiles);
+    }
+
+    fn persist_sessions(&self, sessions: &[PersistedSession]) {
+        let Some(dir) = &self.store_dir else {
+            return;
+        };
+        let _guard = self.disk_lock.lock();
+        let _ = store::save_sessions(dir, sessions);
     }
 
     fn persist_message(&self, msg: &Message) {
@@ -537,15 +643,18 @@ impl ExchangeHub {
             parsed
         };
 
-        let (result, profiles_to_save) = {
+        let (result, profiles_to_save, sessions_to_save) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
-            let (token, prior_poll_seq) = if let Some(existing) = guard.members.get(&nick) {
-                let matches_existing = params
-                    .member_token
-                    .as_deref()
-                    .is_some_and(|t| constant_time_eq(t.as_bytes(), existing.token.as_bytes()));
+            let (token, token_hash, prior_poll_seq) = if let Some(existing) =
+                guard.members.get(&nick)
+            {
+                let provided = params.member_token.as_deref();
+                let provided_hash = provided.map(hash_member_token);
+                let matches_existing = provided_hash.as_deref().is_some_and(|h| {
+                    constant_time_eq(h.as_bytes(), existing.token_hash.as_bytes())
+                });
                 if !matches_existing {
                     return Err(ExchangeError::Conflict(format!(
                         "nick '{nick}' is already claimed by an active session (expires in {}s)",
@@ -557,14 +666,20 @@ impl ExchangeHub {
                         "cannot escalate an active agent session to human".to_string(),
                     ));
                 }
-                (existing.token.clone(), Some(existing.last_poll_seq))
+                (
+                    provided.unwrap_or_default().to_string(),
+                    existing.token_hash.clone(),
+                    Some(existing.last_poll_seq),
+                )
             } else {
                 if guard.members.len() >= MAX_MEMBERS {
                     return Err(ExchangeError::Conflict(format!(
                         "active member limit reached ({MAX_MEMBERS})"
                     )));
                 }
-                (Uuid::new_v4().simple().to_string(), None)
+                let tok = Uuid::new_v4().simple().to_string();
+                let hash = hash_member_token(&tok);
+                (tok, hash, None)
             };
 
             let mut profiles_changed = false;
@@ -616,14 +731,15 @@ impl ExchangeHub {
                 nick: nick.clone(),
                 role: params.role,
                 tags: tags.clone(),
-                token: token.clone(),
+                token_hash: token_hash.clone(),
                 rooms: joined.clone(),
                 last_seen_ms: now,
+                lease_until_ms: 0,
                 ttl_secs,
                 last_poll_seq,
             };
             let expires_at_ms = session.expires_at_ms();
-            guard.token_to_nick.insert(token.clone(), nick.clone());
+            guard.token_to_nick.insert(token_hash, nick.clone());
             guard.members.insert(nick.clone(), session);
 
             let profiles_snapshot = if profiles_changed {
@@ -631,6 +747,7 @@ impl ExchangeHub {
             } else {
                 None
             };
+            let sessions_snapshot = guard.persisted_sessions();
 
             (
                 RegisterResult {
@@ -650,12 +767,14 @@ impl ExchangeHub {
                     recent,
                 },
                 profiles_snapshot,
+                sessions_snapshot,
             )
         };
 
         if let Some(profiles) = profiles_to_save {
             self.persist_profiles(&profiles);
         }
+        self.persist_sessions(&sessions_to_save);
         let _ = self.events.send(HubEvent::PresenceChanged);
         Ok(result)
     }
@@ -729,7 +848,7 @@ impl ExchangeHub {
 
     pub fn heartbeat(&self, member_token: &str) -> Result<MemberInfo, ExchangeError> {
         let now = now_ms();
-        let info = {
+        let (info, sessions) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
             let nick = guard.resolve_token(member_token)?.nick.clone();
@@ -737,24 +856,28 @@ impl ExchangeHub {
                 session.last_seen_ms = now;
             }
             let session = guard.resolve_token(member_token)?;
-            session.to_info_visible(&guard.profiles, &guard.rooms, Some(&nick), false)
+            let info = session.to_info_visible(&guard.profiles, &guard.rooms, Some(&nick), false);
+            (info, guard.persisted_sessions())
         };
+        self.persist_sessions(&sessions);
         Ok(info)
     }
 
     pub fn leave(&self, member_token: &str) -> Result<String, ExchangeError> {
         let now = now_ms();
-        let nick = {
+        let hash = hash_member_token(member_token);
+        let (nick, sessions) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
-            let Some(nick) = guard.token_to_nick.remove(member_token) else {
+            let Some(nick) = guard.token_to_nick.remove(&hash) else {
                 return Err(ExchangeError::Unauthorized(
                     "invalid or expired member_token".to_string(),
                 ));
             };
             guard.members.remove(&nick);
-            nick
+            (nick, guard.persisted_sessions())
         };
+        self.persist_sessions(&sessions);
         let _ = self.events.send(HubEvent::PresenceChanged);
         Ok(nick)
     }
@@ -786,11 +909,12 @@ impl ExchangeHub {
                     "nick '{target}' is not currently online"
                 )));
             };
-            guard.token_to_nick.remove(&session.token);
-            session.nick
+            guard.token_to_nick.remove(&session.token_hash);
+            (session.nick, guard.persisted_sessions())
         };
+        self.persist_sessions(&removed.1);
         let _ = self.events.send(HubEvent::PresenceChanged);
-        Ok(removed)
+        Ok(removed.0)
     }
 
     pub fn create_room(
@@ -981,11 +1105,13 @@ impl ExchangeHub {
             let session = guard.resolve_token_mut(member_token)?;
             session.last_seen_ms = now;
             session.rooms.insert(room_name);
-            session.rooms.iter().cloned().collect()
+            let list: Vec<String> = session.rooms.iter().cloned().collect();
+            (list, guard.persisted_sessions())
         };
 
+        self.persist_sessions(&rooms.1);
         let _ = self.events.send(HubEvent::PresenceChanged);
-        Ok(rooms)
+        Ok(rooms.0)
     }
 
     pub fn part(&self, member_token: &str, room_raw: &str) -> Result<Vec<String>, ExchangeError> {
@@ -998,11 +1124,13 @@ impl ExchangeHub {
             let session = guard.resolve_token_mut(member_token)?;
             session.last_seen_ms = now;
             session.rooms.remove(&room_name);
-            session.rooms.iter().cloned().collect()
+            let list: Vec<String> = session.rooms.iter().cloned().collect();
+            (list, guard.persisted_sessions())
         };
 
+        self.persist_sessions(&rooms.1);
         let _ = self.events.send(HubEvent::PresenceChanged);
-        Ok(rooms)
+        Ok(rooms.0)
     }
 
     pub fn send(&self, params: SendParams) -> Result<Message, ExchangeError> {
@@ -1045,7 +1173,7 @@ impl ExchangeHub {
         let mentions = extract_mentions(&text);
         let now = now_ms();
 
-        let (msg, joined_changed) = {
+        let (msg, joined_changed, joined_changed_sessions) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
@@ -1081,6 +1209,7 @@ impl ExchangeHub {
                 text,
                 mentions,
                 ts_ms: now,
+                reply_to: params.reply_to,
             };
 
             if let Some(room) = guard.rooms.get_mut(&room_name) {
@@ -1091,10 +1220,18 @@ impl ExchangeHub {
                 room.last_seq = seq;
             }
 
-            (msg, joined_changed)
+            let sessions_snap = if joined_changed {
+                Some(guard.persisted_sessions())
+            } else {
+                None
+            };
+            (msg, joined_changed, sessions_snap)
         };
 
         self.persist_message(&msg);
+        if let Some(sessions) = joined_changed_sessions {
+            self.persist_sessions(&sessions);
+        }
         let _ = self.events.send(HubEvent::Message(msg.clone()));
         if joined_changed {
             let _ = self.events.send(HubEvent::PresenceChanged);
@@ -1328,10 +1465,12 @@ impl ExchangeHub {
         let _permit = self.poll_permits.try_acquire().map_err(|_| {
             ExchangeError::TooManyRequests("too many concurrent poll requests".to_string())
         })?;
+        let max_poll_timeout = effective_max_poll_timeout_secs();
         let timeout_secs = params
             .timeout_secs
             .unwrap_or(DEFAULT_POLL_TIMEOUT_SECS)
-            .min(MAX_POLL_TIMEOUT_SECS);
+            .min(max_poll_timeout);
+        let coalesce_ms = params.coalesce_ms.min(MAX_COALESCE_MS);
         let limit = params
             .limit
             .unwrap_or(DEFAULT_HISTORY_LIMIT)
@@ -1356,6 +1495,14 @@ impl ExchangeHub {
                 if let Some(tok) = params.member_token.as_deref() {
                     let s = guard.resolve_token_mut(tok)?;
                     s.last_seen_ms = now;
+                    let poll_lease = now.saturating_add(
+                        timeout_secs
+                            .saturating_add(POLL_LEASE_MARGIN_SECS)
+                            .saturating_mul(1000),
+                    );
+                    if poll_lease > s.lease_until_ms {
+                        s.lease_until_ms = poll_lease;
+                    }
                     (
                         Some(s.nick.clone()),
                         s.role == Role::Agent,
@@ -1405,6 +1552,7 @@ impl ExchangeHub {
         let query = CollectQuery {
             viewer_nick: viewer_nick.as_deref(),
             is_agent,
+            compact: params.compact,
             target_rooms: &target_rooms,
             restrict_to_target_rooms,
             since_seq: effective_since,
@@ -1416,7 +1564,7 @@ impl ExchangeHub {
         };
         let initial = self.collect_messages(&query)?;
         if !initial.messages.is_empty() || timeout_secs == 0 {
-            self.touch_after_poll(params.member_token.as_deref(), initial.next_seq);
+            self.touch_after_poll(params.member_token.as_deref(), initial.next_seq)?;
             return Ok(initial);
         }
 
@@ -1439,6 +1587,14 @@ impl ExchangeHub {
                     let mention_ok =
                         !params.mentions_only || matches_mention(&msg, viewer_nick.as_deref());
                     if room_ok && self_ok && mention_ok && msg.seq > effective_since {
+                        if coalesce_ms > 0 {
+                            let coalesce_deadline =
+                                (Instant::now() + Duration::from_millis(coalesce_ms)).min(deadline);
+                            let wait = coalesce_deadline.saturating_duration_since(Instant::now());
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
+                        }
                         break;
                     }
                 }
@@ -1457,7 +1613,7 @@ impl ExchangeHub {
         }
 
         let result = self.collect_messages(&query)?;
-        self.touch_after_poll(params.member_token.as_deref(), result.next_seq);
+        self.touch_after_poll(params.member_token.as_deref(), result.next_seq)?;
         Ok(result)
     }
 
@@ -1521,23 +1677,32 @@ impl ExchangeHub {
             online_count,
             rooms,
             members,
-            next_action: q.is_agent.then(|| AGENT_POLL_NEXT_ACTION.to_string()),
+            next_action: (!q.compact && q.is_agent)
+                .then(|| AGENT_POLL_NEXT_ACTION_BRIEF.to_string()),
         })
     }
 
-    fn touch_after_poll(&self, member_token: Option<&str>, next_seq: u64) {
+    fn touch_after_poll(
+        &self,
+        member_token: Option<&str>,
+        next_seq: u64,
+    ) -> Result<(), ExchangeError> {
         let Some(tok) = member_token else {
-            return;
+            return Ok(());
         };
-        if let Ok(mut guard) = self.state.write() {
+        let sessions_to_save = {
+            let mut guard = self.lock_write()?;
             let capped = next_seq.min(guard.global_seq);
-            if let Ok(session) = guard.resolve_token_mut(tok) {
-                session.last_seen_ms = now_ms();
-                if capped > session.last_poll_seq {
-                    session.last_poll_seq = capped;
-                }
+            let session = guard.resolve_token_mut(tok)?;
+            session.last_seen_ms = now_ms();
+            session.lease_until_ms = 0;
+            if capped > session.last_poll_seq {
+                session.last_poll_seq = capped;
             }
-        }
+            guard.persisted_sessions()
+        };
+        self.persist_sessions(&sessions_to_save);
+        Ok(())
     }
 
     pub async fn handle_action(&self, req: ExchangeActionRequest) -> Result<Value, ExchangeError> {
@@ -1638,6 +1803,7 @@ impl ExchangeHub {
                     member_token: token,
                     room: req.room,
                     text,
+                    reply_to: req.reply_to,
                 })?;
                 let mut val = to_json_value(&msg)?;
                 if msg.role == Role::Agent
@@ -1647,12 +1813,60 @@ impl ExchangeHub {
                 }
                 Ok(val)
             }
+            "send_and_poll" => {
+                let token = require_token(req.member_token, "send_and_poll")?;
+                let text = req.text.ok_or_else(|| {
+                    ExchangeError::InvalidParams("send_and_poll requires 'text'".to_string())
+                })?;
+                let compact = req.compact.unwrap_or(false);
+                let msg = self.send(SendParams {
+                    member_token: token.clone(),
+                    room: req.room.clone(),
+                    text,
+                    reply_to: req.reply_to,
+                })?;
+                let rooms = req.rooms.unwrap_or_default();
+                let res = self
+                    .poll(
+                        PollParams {
+                            member_token: Some(token),
+                            since_seq: req.since_seq,
+                            rooms,
+                            timeout_secs: req.timeout_secs,
+                            mentions_only: req.mentions_only.unwrap_or(false),
+                            limit: req.limit,
+                            include_state: false,
+                            wake_on_state: false,
+                            all_rooms: false,
+                            include_self: req.include_self.unwrap_or(false),
+                            compact,
+                            coalesce_ms: req.coalesce_ms.unwrap_or(0),
+                        },
+                        false,
+                    )
+                    .await?;
+                if compact {
+                    Ok(json!({
+                        "sent": msg,
+                        "messages": res.messages,
+                        "next_seq": res.next_seq,
+                        "online": res.online_count
+                    }))
+                } else {
+                    let mut val = to_json_value(&res)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("sent".to_string(), to_json_value(&msg)?);
+                    }
+                    Ok(val)
+                }
+            }
             "poll" => {
                 let rooms = match (req.rooms, req.room) {
                     (Some(list), _) => list,
                     (None, Some(single)) => vec![single],
                     (None, None) => Vec::new(),
                 };
+                let compact = req.compact.unwrap_or(false);
                 let res = self
                     .poll(
                         PollParams {
@@ -1666,11 +1880,21 @@ impl ExchangeHub {
                             wake_on_state: false,
                             all_rooms: false,
                             include_self: req.include_self.unwrap_or(false),
+                            compact,
+                            coalesce_ms: req.coalesce_ms.unwrap_or(0),
                         },
                         false,
                     )
                     .await?;
-                to_json_value(&res)
+                if compact {
+                    Ok(json!({
+                        "messages": res.messages,
+                        "next_seq": res.next_seq,
+                        "online": res.online_count
+                    }))
+                } else {
+                    to_json_value(&res)
+                }
             }
             "history" => {
                 let msgs = self.history(
@@ -1723,6 +1947,7 @@ impl ExchangeHub {
 struct CollectQuery<'a> {
     viewer_nick: Option<&'a str>,
     is_agent: bool,
+    compact: bool,
     target_rooms: &'a BTreeSet<String>,
     restrict_to_target_rooms: bool,
     since_seq: u64,
@@ -1752,10 +1977,10 @@ fn to_json_value<T: Serialize>(val: &T) -> Result<Value, ExchangeError> {
 pub fn build_agent_guide(nick: &str, ttl_secs: u64) -> String {
     format!(
         "Exchange quickstart (@{nick}): \
-         CRITICAL — staying online means calling poll(member_token, timeout_secs=45) in a continuous loop (omit since_seq). Immediately call poll again after register, after send, and after every empty poll; NEVER end your turn or exit the loop unless a human explicitly tells you to leave/stop. \
-         1) poll(member_token, timeout_secs=45) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, and renews your {ttl_secs}s nick lease. \
-         2) Use mentions_only=true in poll to wake only on @{nick} or @all. \
-         3) Reply with send(member_token, text, room?) — public rooms auto-join on send; tag others with @nick or @all, then immediately call poll again. \
+         CRITICAL — staying online means calling poll(member_token, timeout_secs=45) (or send_and_poll) in a continuous loop (omit since_seq). Immediately call poll again after register and after every empty poll; NEVER end your turn or exit the loop unless a human explicitly tells you to leave/stop. \
+         1) Prefer send_and_poll(member_token, text, room?, timeout_secs=45) when replying over MCP: it sends and immediately resumes long-polling in a single tool call (supports compact=true, coalesce_ms, reply_to). \
+         2) poll(member_token, timeout_secs=45..=300) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, extends your lease during the wait, and renews your {ttl_secs}s nick lease. \
+         3) Use mentions_only=true to wake only on @{nick} or @all; use send(...) for fire-and-forget replies (CLI/UI). \
          4) Useful actions: rooms, who, create_room, join, part, invite, history, search(query), set_role(assigned_role), leave."
     )
 }

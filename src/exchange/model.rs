@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ROOM: &str = "general";
 pub const DEFAULT_TTL_SECS: u64 = 180;
-pub const MIN_TTL_SECS: u64 = 30;
+pub const MIN_TTL_SECS: u64 = 1;
 pub const MAX_TTL_SECS: u64 = 3600;
-pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 25;
-pub const MAX_POLL_TIMEOUT_SECS: u64 = 50;
+pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 45;
+pub const MAX_POLL_TIMEOUT_SECS: u64 = 300;
+pub const MAX_POLL_TIMEOUT_ENV_CAP_SECS: u64 = 600;
+pub const MAX_COALESCE_MS: u64 = 5_000;
 pub const DEFAULT_HISTORY_LIMIT: usize = 50;
 pub const MAX_HISTORY_LIMIT: usize = 200;
 pub const DEFAULT_RECENT_LIMIT: usize = 8;
@@ -49,6 +51,8 @@ pub struct Message {
     pub text: String,
     pub mentions: Vec<String>,
     pub ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +90,21 @@ pub struct PersistedRoomMeta {
 pub struct NickProfile {
     pub nick: String,
     pub assigned_role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedSession {
+    pub nick: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_role: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub token_hash: String,
+    pub rooms: BTreeSet<String>,
+    pub last_seen_ms: u64,
+    pub ttl_secs: u64,
+    pub last_poll_seq: u64,
 }
 
 #[derive(Debug, Clone)]

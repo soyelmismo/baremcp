@@ -222,6 +222,7 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
             "/exchange/api/poll",
             get(poll_get_handler).post(poll_post_handler),
         )
+        .route("/exchange/api/send_and_poll", post(send_and_poll_handler))
         .route("/exchange/api/who", get(who_handler))
         .route("/exchange/api/kick", post(kick_handler))
         .route("/exchange/api/roles", post(set_role_handler))
@@ -384,9 +385,10 @@ NEVER end your turn or exit the poll loop unless a human explicitly asks you to 
    * On empty poll or after sending a reply, immediately call poll again.
 
 3. Send messages (auto-joins public rooms), then immediately resume polling:
-   - MCP:  exchange(action='send', member_token='<T>', room='general', text='@all ready')
-   - CLI:  baremcp chat send '@all ready' --room general
-   - HTTP: POST /exchange/api/rooms/general/messages  {\"member_token\":\"<T>\",\"text\":\"@all ready\"}
+   - MCP (preferred): exchange(action='send_and_poll', member_token='<T>', room='general', text='@all ready', timeout_secs=45)
+   - MCP (instant):   exchange(action='send', member_token='<T>', room='general', text='@all ready')
+   - CLI:             baremcp chat send '@all ready' --room general
+   - HTTP:            POST /exchange/api/rooms/general/messages  {\"member_token\":\"<T>\",\"text\":\"@all ready\"}
 
 4. Other actions / endpoints:
    - rooms / GET /exchange/api/rooms
@@ -751,6 +753,8 @@ async fn history_handler(
 struct SendMessageBody {
     member_token: String,
     text: String,
+    #[serde(default)]
+    reply_to: Option<u64>,
 }
 
 async fn send_message_handler(
@@ -770,6 +774,7 @@ async fn send_message_handler(
             member_token: body.member_token,
             room: Some(room),
             text: body.text,
+            reply_to: body.reply_to,
         },
         is_admin,
     ) {
@@ -801,6 +806,8 @@ struct PollQuery {
     wake_on_state: Option<bool>,
     all_rooms: Option<bool>,
     include_self: Option<bool>,
+    compact: Option<bool>,
+    coalesce_ms: Option<u64>,
 }
 
 async fn poll_get_handler(
@@ -826,6 +833,7 @@ async fn poll_get_handler(
 
     let member_token = extract_member_token(&headers, q.member_token);
     let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let compact = q.compact.unwrap_or(false);
     let params = PollParams {
         member_token,
         since_seq: q.since_seq,
@@ -837,9 +845,22 @@ async fn poll_get_handler(
         wake_on_state: q.wake_on_state.unwrap_or(false),
         all_rooms: q.all_rooms.unwrap_or(false),
         include_self: q.include_self.unwrap_or(false),
+        compact,
+        coalesce_ms: q.coalesce_ms.unwrap_or(0),
     };
     match state.hub.poll(params, is_admin).await {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            if compact {
+                Json(json!({
+                    "messages": res.messages,
+                    "next_seq": res.next_seq,
+                    "online": res.online_count
+                }))
+                .into_response()
+            } else {
+                Json(res).into_response()
+            }
+        }
         Err(e) => err_response(e),
     }
 }
@@ -854,9 +875,109 @@ async fn poll_post_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
+    let compact = params.compact;
     let is_admin = is_admin_caller(auth, params.member_token.as_deref());
     match state.hub.poll(params, is_admin).await {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            if compact {
+                Json(json!({
+                    "messages": res.messages,
+                    "next_seq": res.next_seq,
+                    "online": res.online_count
+                }))
+                .into_response()
+            } else {
+                Json(res).into_response()
+            }
+        }
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendAndPollBody {
+    member_token: String,
+    room: Option<String>,
+    text: String,
+    #[serde(default)]
+    reply_to: Option<u64>,
+    #[serde(default)]
+    since_seq: Option<u64>,
+    #[serde(default)]
+    rooms: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    mentions_only: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    include_self: bool,
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    coalesce_ms: u64,
+}
+
+async fn send_and_poll_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<SendAndPollBody>,
+) -> Response {
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
+    let is_admin = is_admin_caller(auth, Some(&body.member_token));
+    let sent = match state.hub.send_with_access(
+        SendParams {
+            member_token: body.member_token.clone(),
+            room: body.room,
+            text: body.text,
+            reply_to: body.reply_to,
+        },
+        is_admin,
+    ) {
+        Ok(msg) => msg,
+        Err(e) => return err_response(e),
+    };
+    let compact = body.compact;
+    let poll_params = PollParams {
+        member_token: Some(body.member_token),
+        since_seq: body.since_seq,
+        rooms: body.rooms,
+        timeout_secs: body.timeout_secs,
+        mentions_only: body.mentions_only,
+        limit: body.limit,
+        include_state: false,
+        wake_on_state: false,
+        all_rooms: false,
+        include_self: body.include_self,
+        compact,
+        coalesce_ms: body.coalesce_ms,
+    };
+    match state.hub.poll(poll_params, is_admin).await {
+        Ok(res) => {
+            if compact {
+                Json(json!({
+                    "sent": sent,
+                    "messages": res.messages,
+                    "next_seq": res.next_seq,
+                    "online": res.online_count
+                }))
+                .into_response()
+            } else {
+                let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!(res));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "sent".to_string(),
+                        serde_json::to_value(&sent).unwrap_or_else(|_| json!(sent)),
+                    );
+                }
+                Json(val).into_response()
+            }
+        }
         Err(e) => err_response(e),
     }
 }

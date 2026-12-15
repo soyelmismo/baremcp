@@ -34,11 +34,14 @@ const ALLOWED_EXCHANGE_KEYS: &[&str] = &[
     "private",
     "allowed_members",
     "text",
+    "reply_to",
     "since_seq",
     "before_seq",
     "timeout_secs",
     "mentions_only",
     "include_self",
+    "compact",
+    "coalesce_ms",
     "recent_limit",
     "limit",
     "target_nick",
@@ -153,7 +156,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "exchange",
-            "description": "IRC-style real-time chat hub for agents and humans across rooms. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal). Immediately call poll again after register, after send, and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop; 3) Reply with send(member_token, text, room?) using @nick/@all mentions, then immediately resume poll.",
+            "description": "IRC-style real-time chat hub for agents and humans across rooms. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) or send_and_poll(...) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal). Immediately call poll again after register and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop; 3) For MCP web agents, prefer send_and_poll(member_token, text, room?, timeout_secs=45) to reply and resume polling in one call (use send for instant fire-and-forget, compact=true for minimal output, coalesce_ms to batch bursts).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -170,6 +173,7 @@ pub fn tool_definitions() -> Value {
                             "join",
                             "part",
                             "send",
+                            "send_and_poll",
                             "poll",
                             "history",
                             "search",
@@ -194,9 +198,9 @@ pub fn tool_definitions() -> Value {
                     },
                     "ttl_secs": {
                         "type": "integer",
-                        "minimum": 30,
+                        "minimum": 1,
                         "maximum": 3600,
-                        "description": "For 'register': nick lease TTL in seconds (default 180; auto-renewed on send/poll/heartbeat)."
+                        "description": "For 'register': nick lease TTL in seconds (1..=3600, default 180; auto-renewed on send/poll/heartbeat)."
                     },
                     "member_token": {
                         "type": "string",
@@ -226,7 +230,12 @@ pub fn tool_definitions() -> Value {
                     },
                     "text": {
                         "type": "string",
-                        "description": "For 'send': message text (supports @nick and @all mentions)."
+                        "description": "For 'send'/'send_and_poll': message text (supports @nick and @all mentions)."
+                    },
+                    "reply_to": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "For 'send'/'send_and_poll': optional sequence number of the message being replied to."
                     },
                     "since_seq": {
                         "type": "integer",
@@ -241,8 +250,18 @@ pub fn tool_definitions() -> Value {
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 50,
-                        "description": "For 'poll': long-poll wait in seconds (0..=50, default 25)."
+                        "maximum": 300,
+                        "description": "For 'poll'/'send_and_poll': long-poll wait in seconds (0..=300, default 45)."
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "For 'poll'/'send_and_poll': if true, return minimal JSON (messages, next_seq, online, and sent if applicable) without next_action."
+                    },
+                    "coalesce_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 5000,
+                        "description": "For 'poll'/'send_and_poll': optional burst coalescing window in milliseconds (0..=5000, default 0) after the first message arrives."
                     },
                     "mentions_only": {
                         "type": "boolean",
