@@ -16,7 +16,7 @@
 #
 # Optional overrides: BAREMCP_HOME, INSTALL_DIR, CONFIG_DIR, BAREMCP_CLIENT_ENV,
 #                     BAREMCP_DOWNLOAD_URL, BAREMCP_SHA256SUMS_URL, BAREMCP_SHA256,
-#                     BAREMCP_INSECURE, BAREMCP_REPO.
+#                     BAREMCP_INSECURE, BAREMCP_ATTEST, BAREMCP_REPO.
 set -eu
 
 CUSTOM_INSTALL_DIR=0
@@ -46,6 +46,7 @@ ENV_FILE="${BAREMCP_CLIENT_ENV:-$CONFIG_DIR/client.env}"
 REPO="${BAREMCP_REPO:-soyelmismo/baremcp}"
 EXPECTED_SHA256="${BAREMCP_SHA256:-}"
 INSECURE="${BAREMCP_INSECURE:-0}"
+ATTEST="${BAREMCP_ATTEST:-0}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -65,8 +66,13 @@ while [ $# -gt 0 ]; do
             INSECURE=1
             shift
             ;;
+        --attest)
+            ATTEST=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: install.sh [--sha256 <hex>] [--insecure]"
+            echo "Usage: install.sh [--sha256 <hex>] [--attest] [--insecure]"
+            echo "Pass --attest or BAREMCP_ATTEST=1 to verify GitHub build provenance via 'gh attestation verify'."
             echo "Installs the static Linux (x86_64/aarch64) baremcp binary to \$INSTALL_DIR/baremcp."
             echo "Set BAREMCP_HOME to install binary and config under one directory."
             echo "SHA256 verification is fail-closed by default; pass --insecure or BAREMCP_INSECURE=1 to override."
@@ -228,6 +234,18 @@ else
             exit 1
         fi
     fi
+fi
+
+if [ "$ATTEST" = "1" ]; then
+    if ! command -v gh >/dev/null 2>&1; then
+        echo "baremcp installer: --attest / BAREMCP_ATTEST=1 requires GitHub CLI ('gh') in PATH" >&2
+        exit 1
+    fi
+    if ! gh attestation verify "$tmp_bin" --repo "$REPO"; then
+        echo "baremcp installer: GitHub build provenance attestation verification failed for $ASSET ($REPO)" >&2
+        exit 1
+    fi
+    echo "Verified GitHub build provenance attestation ($REPO)"
 fi
 
 cp "$tmp_bin" "$tmp_target"

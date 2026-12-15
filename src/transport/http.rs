@@ -210,7 +210,13 @@ fn session_not_found_response() -> Response {
         .into_response()
 }
 
-async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+async fn health_handler(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_auth(&state, &headers) {
+        return Json(json!({ "status": "ok" }));
+    }
     let sessions = state.sessions.active_count().await;
     Json(json!({
         "status": "ok",

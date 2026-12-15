@@ -293,3 +293,80 @@ async fn root_route_serves_mcp_initialize() {
     assert_eq!(parsed["result"]["serverInfo"]["name"], "baremcp");
     handle.abort();
 }
+
+#[tokio::test]
+async fn health_redacts_metadata_without_auth_and_returns_full_details_with_bearer() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("health-secret".to_string()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Unauthenticated GET /health returns only {"status":"ok"}
+    let unauth_req = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (status, _, body) = raw_http_request(addr, unauth_req).await;
+    assert_eq!(status, 200);
+    let val: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(val, json!({ "status": "ok" }));
+
+    // 2. Wrong Bearer token also returns only {"status":"ok"}
+    let wrong_req = "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n";
+    let (status, _, body) = raw_http_request(addr, wrong_req).await;
+    assert_eq!(status, 200);
+    let val: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(val, json!({ "status": "ok" }));
+
+    // 3. Valid Bearer token returns full diagnostic payload
+    let auth_req = "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer health-secret\r\nConnection: close\r\n\r\n";
+    let (status, _, body) = raw_http_request(addr, auth_req).await;
+    assert_eq!(status, 200);
+    let val: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["name"], "baremcp");
+    assert_eq!(val["runtime"], "rust");
+    assert!(val.get("version").and_then(Value::as_str).is_some());
+    assert!(val.get("oauth").and_then(Value::as_bool).is_some());
+    assert!(
+        val.get("streamableSessions")
+            .and_then(Value::as_u64)
+            .is_some()
+    );
+    assert!(val.get("uptimeSec").and_then(Value::as_u64).is_some());
+
+    srv.abort();
+
+    // 4. Open server (no token configured) returns full diagnostic payload
+    let open_app = build_router(
+        server,
+        HttpConfig {
+            token: None,
+            public_url: None,
+        },
+    );
+    let open_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind open");
+    let open_addr = open_listener.local_addr().expect("open addr");
+    let open_srv = tokio::spawn(async move {
+        let _ = axum::serve(open_listener, open_app).await;
+    });
+
+    let (status, _, body) = raw_http_request(open_addr, unauth_req).await;
+    assert_eq!(status, 200);
+    let val: Value = serde_json::from_str(&body).expect("open json");
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["name"], "baremcp");
+    assert!(val.get("version").and_then(Value::as_str).is_some());
+
+    open_srv.abort();
+}
