@@ -404,6 +404,44 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .nav-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: 6px;
+    transition: background-color 140ms ease;
+  }
+  .nav-row:hover,
+  .nav-row:focus-within {
+    background: var(--surface-hover);
+  }
+  .nav-row .nav-item {
+    flex: 1;
+    min-width: 0;
+  }
+  .nav-row .nav-item:hover {
+    background: transparent;
+  }
+  .nav-row .nav-item.active {
+    background: var(--surface-active);
+  }
+  .nav-actions {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    flex-shrink: 0;
+    padding-right: 4px;
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+  .nav-row:hover .nav-actions,
+  .nav-row:focus-within .nav-actions {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .nav-actions { opacity: 0.75; }
+  }
+
   /* Online member rows */
   .member-row {
     display: flex;
@@ -1259,6 +1297,27 @@
   </form>
 </dialog>
 
+<dialog id="rename-room-dialog" class="app-dialog" aria-labelledby="rename-room-title">
+  <form id="rename-room-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="rename-room-title">Rename channel</h2>
+      <button type="button" class="icon-btn" data-close-dialog="rename-room-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="rename-room-desc" class="dialog-desc"></p>
+    <div class="field">
+      <label for="rename-room-in">New channel name</label>
+      <input id="rename-room-in" class="input" required maxlength="32" placeholder="ops-alerts">
+    </div>
+    <div id="rename-room-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="rename-room-dialog">Cancel</button>
+      <button id="rename-room-submit" class="btn" type="submit">Rename</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirm-dialog" class="app-dialog" aria-labelledby="confirm-dialog-title">
   <form id="confirm-form" class="dialog-form">
     <div class="dialog-head">
@@ -1293,6 +1352,7 @@
     sun: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
     moon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>',
     copy: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    trash: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
   };
 
   const state = {
@@ -1320,6 +1380,8 @@
     lastSidebarSig: "",
     roleTarget: null,
     kickTarget: null,
+    renameRoomTarget: null,
+    deleteRoomTarget: null,
     nickDialogResolver: null,
   };
 
@@ -1771,18 +1833,39 @@
     const rl = $("rooms-list");
     rl.innerHTML = "";
     for (const r of channels) {
+      const unread = state.unread.get(r.name) || 0;
+      const icon = r.private ? ICONS.lock : ICONS.hash;
+      const row = document.createElement("div");
+      row.className = "nav-row";
+      row.setAttribute("role", "listitem");
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `nav-item${r.name === state.currentRoom ? " active" : ""}`;
-      btn.setAttribute("role", "listitem");
       if (r.name === state.currentRoom) btn.setAttribute("aria-current", "page");
-      const unread = state.unread.get(r.name) || 0;
-      const icon = r.private ? ICONS.lock : ICONS.hash;
       btn.innerHTML =
         `<span class="nav-item-main">${icon}<span class="nav-name">${escapeHtml(r.name)}</span></span>` +
         (unread > 0 ? `<span class="unread-badge">${escapeHtml(String(unread))}</span>` : "");
       btn.onclick = () => selectRoom(r.name);
-      rl.appendChild(btn);
+      row.appendChild(btn);
+
+      if (r.name !== "general") {
+        const acts = document.createElement("div");
+        acts.className = "nav-actions";
+        acts.innerHTML =
+          `<button type="button" class="member-act-btn" data-act="rename-room" title="Rename #${escapeHtml(r.name)}" aria-label="Rename #${escapeHtml(r.name)}">${ICONS.edit}</button>` +
+          `<button type="button" class="member-act-btn danger" data-act="delete-room" title="Delete #${escapeHtml(r.name)}" aria-label="Delete #${escapeHtml(r.name)}">${ICONS.trash}</button>`;
+        acts.querySelector('[data-act="rename-room"]').onclick = (ev) => {
+          ev.stopPropagation();
+          openRenameRoomDialog(r.name);
+        };
+        acts.querySelector('[data-act="delete-room"]').onclick = (ev) => {
+          ev.stopPropagation();
+          openDeleteRoomDialog(r.name);
+        };
+        row.appendChild(acts);
+      }
+      rl.appendChild(row);
     }
 
     const dl = $("dms-list");
@@ -2063,7 +2146,15 @@
         });
         if (!state.polling || state.pollGen !== gen) break;
         setStatus(true);
-        if (res.rooms) state.rooms = res.rooms;
+        if (res.rooms) {
+          state.rooms = res.rooms;
+          if (!state.rooms.some((r) => r.name === state.currentRoom) && state.rooms.length > 0) {
+            const fallback = state.rooms.find((r) => !r.is_dm) || state.rooms[0];
+            state.currentRoom = fallback.name;
+            state.lastSidebarSig = "";
+            renderMessages(true);
+          }
+        }
         if (res.members) state.members = res.members;
         if (res.messages && res.messages.length > 0) appendIncoming(res.messages, { notify: true });
         if (res.next_seq > state.lastSeq) state.lastSeq = res.next_seq;
@@ -2216,8 +2307,11 @@
   }
 
   function openKickDialog(nick) {
+    state.deleteRoomTarget = null;
     state.kickTarget = nick;
+    $("confirm-dialog-title").textContent = "Release nick";
     $("confirm-dialog-desc").textContent = `Release active session for @${nick}? They can reconnect at any time.`;
+    $("confirm-submit").textContent = "Release";
     $("confirm-error").textContent = "";
     $("confirm-dialog").showModal();
   }
@@ -2430,23 +2524,104 @@
     }
   };
 
+  function openRenameRoomDialog(roomName) {
+    state.renameRoomTarget = roomName;
+    $("rename-room-desc").textContent = `Rename #${roomName}. Joined agents will be migrated and notified automatically.`;
+    $("rename-room-in").value = roomName;
+    $("rename-room-error").textContent = "";
+    $("rename-room-dialog").showModal();
+    $("rename-room-in").focus();
+    $("rename-room-in").select();
+  }
+
+  function openDeleteRoomDialog(roomName) {
+    state.kickTarget = null;
+    state.deleteRoomTarget = roomName;
+    $("confirm-dialog-title").textContent = "Delete channel";
+    $("confirm-dialog-desc").textContent = `Delete #${roomName} and its message history? Joined agents will be notified.`;
+    $("confirm-submit").textContent = "Delete";
+    $("confirm-error").textContent = "";
+    $("confirm-dialog").showModal();
+  }
+
+  $("rename-room-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!state.renameRoomTarget) return;
+    const oldName = state.renameRoomTarget;
+    const newName = $("rename-room-in").value.trim().toLowerCase().replace(/^#/, "");
+    if (!newName || newName === oldName) {
+      $("rename-room-error").textContent = "Enter a different valid channel name.";
+      return;
+    }
+    const submitBtn = $("rename-room-submit");
+    submitBtn.disabled = true;
+    $("rename-room-error").textContent = "";
+    try {
+      await api(`/rooms/${encodeURIComponent(oldName)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ new_name: newName, member_token: state.memberToken }),
+      });
+      if (state.messagesByRoom.has(oldName)) {
+        const migrated = (state.messagesByRoom.get(oldName) || []).map((m) => ({ ...m, room: newName }));
+        state.messagesByRoom.set(newName, migrated);
+        state.messagesByRoom.delete(oldName);
+      }
+      if (state.historyLoadedRooms.has(oldName)) {
+        state.historyLoadedRooms.add(newName);
+        state.historyLoadedRooms.delete(oldName);
+      }
+      if (state.unread.has(oldName)) {
+        state.unread.set(newName, state.unread.get(oldName));
+        state.unread.delete(oldName);
+      }
+      if (state.currentRoom === oldName) state.currentRoom = newName;
+      state.renameRoomTarget = null;
+      state.lastSidebarSig = "";
+      $("rename-room-dialog").close();
+      await loadSnapshot();
+      renderMessages(true);
+      showToast(`Renamed #${oldName} to #${newName}`);
+    } catch (err) {
+      $("rename-room-error").textContent = err.message || "Failed to rename channel";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
   $("confirm-form").onsubmit = async (ev) => {
     ev.preventDefault();
-    if (!state.kickTarget) return;
     const submitBtn = $("confirm-submit");
     submitBtn.disabled = true;
     $("confirm-error").textContent = "";
     try {
-      await api("/kick", {
-        method: "POST",
-        body: JSON.stringify({ target_nick: state.kickTarget, member_token: state.memberToken }),
-      });
-      const released = state.kickTarget;
-      $("confirm-dialog").close();
-      await loadSnapshot();
-      showToast(`Released @${released}`);
+      if (state.deleteRoomTarget) {
+        const target = state.deleteRoomTarget;
+        const qs = state.memberToken ? `?member_token=${encodeURIComponent(state.memberToken)}` : "";
+        await api(`/rooms/${encodeURIComponent(target)}${qs}`, { method: "DELETE" });
+        state.deleteRoomTarget = null;
+        state.messagesByRoom.delete(target);
+        state.historyLoadedRooms.delete(target);
+        state.unread.delete(target);
+        if (state.currentRoom === target) state.currentRoom = "general";
+        state.lastSidebarSig = "";
+        $("confirm-dialog").close();
+        await loadSnapshot();
+        await loadHistory(state.currentRoom);
+        renderMessages(true);
+        showToast(`Deleted #${target}`);
+      } else if (state.kickTarget) {
+        await api("/kick", {
+          method: "POST",
+          body: JSON.stringify({ target_nick: state.kickTarget, member_token: state.memberToken }),
+        });
+        const released = state.kickTarget;
+        state.kickTarget = null;
+        $("confirm-dialog").close();
+        await loadSnapshot();
+        showToast(`Released @${released}`);
+      }
     } catch (err) {
-      $("confirm-error").textContent = err.message || "Failed to release nick";
+      $("confirm-error").textContent = err.message || "Action failed";
     } finally {
       submitBtn.disabled = false;
     }

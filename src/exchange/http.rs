@@ -6,7 +6,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
@@ -185,6 +185,10 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .route(
             "/exchange/api/rooms",
             get(rooms_handler).post(create_room_handler),
+        )
+        .route(
+            "/exchange/api/rooms/{room}",
+            patch(rename_room_handler).delete(delete_room_handler),
         )
         .route("/exchange/api/rooms/{room}/join", post(join_room_handler))
         .route("/exchange/api/rooms/{room}/part", post(part_room_handler))
@@ -731,6 +735,61 @@ async fn create_room_handler(
     );
     match res {
         Ok(room) => (StatusCode::CREATED, Json(room)).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameRoomHttpBody {
+    new_name: String,
+    member_token: Option<String>,
+}
+
+async fn rename_room_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(room): Path<String>,
+    Json(body): Json<RenameRoomHttpBody>,
+) -> Response {
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
+    let is_admin = is_admin_caller(auth);
+    match state.hub.rename_room(
+        &room,
+        &body.new_name,
+        body.member_token.as_deref(),
+        is_admin,
+    ) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteRoomQuery {
+    member_token: Option<String>,
+}
+
+async fn delete_room_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(room): Path<String>,
+    Query(query): Query<DeleteRoomQuery>,
+) -> Response {
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
+    let is_admin = is_admin_caller(auth);
+    match state
+        .hub
+        .delete_room(&room, query.member_token.as_deref(), is_admin)
+    {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => err_response(e),
     }
 }

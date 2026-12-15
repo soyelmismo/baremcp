@@ -3860,6 +3860,7 @@ async fn poll_wakes_immediately_on_shutdown_and_empty_target_nick_rejected() {
         ttl_secs: None,
         member_token: Some(agent.member_token.clone()),
         room: None,
+        new_name: None,
         rooms: None,
         topic: None,
         private: None,
@@ -3884,4 +3885,438 @@ async fn poll_wakes_immediately_on_shutdown_and_empty_target_nick_rejected() {
         matches!(err, Err(ExchangeError::InvalidParams(_))),
         "whitespace target_nick must return InvalidParams, got: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn rename_room_notifies_joined_polling_agents_and_migrates_history() {
+    let dir =
+        std::env::temp_dir().join(format!("baremcp-rename-{}", uuid::Uuid::new_v4().simple()));
+    let hub = Arc::new(ExchangeHub::new(Some(dir.clone())));
+
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".to_string(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+    let agent = hub
+        .register(RegisterParams {
+            nick: "worker".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+
+    hub.create_room(
+        CreateRoomParams {
+            name: "alpha".to_string(),
+            topic: "old topic".to_string(),
+            private: false,
+            allowed_members: vec![],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .unwrap();
+    hub.join(&agent.member_token, "alpha").unwrap();
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("alpha".to_string()),
+        text: "before rename".to_string(),
+        reply_to: None,
+    })
+    .unwrap();
+
+    let init_poll = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token.clone()),
+                rooms: vec![],
+                all_rooms: false,
+                since_seq: None,
+                timeout_secs: Some(0),
+                mentions_only: false,
+                include_self: false,
+                limit: Some(20),
+                include_state: false,
+                wake_on_state: false,
+                compact: false,
+                coalesce_ms: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_poll.messages.len(), 1);
+
+    assert!(
+        hub.rename_room("alpha", "beta", Some(&agent.member_token), false)
+            .is_err()
+    );
+    assert!(
+        hub.rename_room("general", "gen2", Some(&human.member_token), false)
+            .is_err()
+    );
+
+    let hub_poll = Arc::clone(&hub);
+    let agent_tok = agent.member_token.clone();
+    let poller = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(agent_tok),
+                    rooms: vec![],
+                    all_rooms: false,
+                    since_seq: None,
+                    timeout_secs: Some(5),
+                    mentions_only: true,
+                    include_self: false,
+                    limit: Some(20),
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                false,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let renamed = hub
+        .rename_room("alpha", "beta", Some(&human.member_token), false)
+        .unwrap();
+    assert_eq!(renamed.name, "beta");
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(2), poller)
+        .await
+        .expect("poller should wake immediately on rename")
+        .unwrap()
+        .unwrap();
+    assert_eq!(poll_res.messages.len(), 1);
+    assert_eq!(poll_res.messages[0].room, "beta");
+    assert!(poll_res.messages[0].text.contains("#alpha"));
+    assert!(poll_res.messages[0].text.contains("#beta"));
+
+    drop(hub);
+    let reloaded = ExchangeHub::new(Some(dir.clone()));
+    let hist = reloaded
+        .history(
+            HistoryParams {
+                member_token: Some(human.member_token),
+                room: Some("beta".to_string()),
+                since_seq: Some(0),
+                before_seq: None,
+                limit: Some(50),
+            },
+            false,
+        )
+        .unwrap();
+    assert!(
+        hist.iter()
+            .any(|m| m.text == "before rename" && m.room == "beta")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn delete_room_notifies_joined_polling_agents_and_cleans_up() {
+    let dir =
+        std::env::temp_dir().join(format!("baremcp-delete-{}", uuid::Uuid::new_v4().simple()));
+    let hub = Arc::new(ExchangeHub::new(Some(dir.clone())));
+
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".to_string(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+    let agent = hub
+        .register(RegisterParams {
+            nick: "worker".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+
+    hub.create_room(
+        CreateRoomParams {
+            name: "ephemeral".to_string(),
+            topic: "".to_string(),
+            private: false,
+            allowed_members: vec![],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .unwrap();
+    hub.join(&agent.member_token, "ephemeral").unwrap();
+
+    assert!(
+        hub.delete_room("general", Some(&human.member_token), false)
+            .is_err()
+    );
+    assert!(
+        hub.delete_room("ephemeral", Some(&agent.member_token), false)
+            .is_err()
+    );
+
+    let hub_poll = Arc::clone(&hub);
+    let agent_tok = agent.member_token.clone();
+    let poller = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(agent_tok),
+                    rooms: vec![],
+                    all_rooms: false,
+                    since_seq: None,
+                    timeout_secs: Some(5),
+                    mentions_only: true,
+                    include_self: false,
+                    limit: Some(20),
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                false,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let deleted = hub
+        .delete_room("ephemeral", Some(&human.member_token), false)
+        .unwrap();
+    assert_eq!(deleted, "ephemeral");
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(2), poller)
+        .await
+        .expect("poller should wake immediately on delete")
+        .unwrap()
+        .unwrap();
+    assert_eq!(poll_res.messages.len(), 1);
+    assert_eq!(poll_res.messages[0].room, "ephemeral");
+    assert!(poll_res.messages[0].text.contains("deleted"));
+
+    let second = hub
+        .poll(
+            PollParams {
+                member_token: Some(agent.member_token),
+                rooms: vec![],
+                all_rooms: false,
+                since_seq: None,
+                timeout_secs: Some(0),
+                mentions_only: false,
+                include_self: false,
+                limit: Some(20),
+                include_state: false,
+                wake_on_state: false,
+                compact: false,
+                coalesce_ms: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(second.messages.is_empty());
+    assert!(!dir.join("rooms").join("ephemeral.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cross_channel_explicit_nick_mention_wakes_unjoined_agent_safely() {
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".to_string(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+    let bob = hub
+        .register(RegisterParams {
+            nick: "bob".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+    let alice = hub
+        .register(RegisterParams {
+            nick: "alice".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+
+    hub.create_room(
+        CreateRoomParams {
+            name: "deploy".to_string(),
+            topic: "".to_string(),
+            private: false,
+            allowed_members: vec![],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .unwrap();
+    hub.create_room(
+        CreateRoomParams {
+            name: "secret".to_string(),
+            topic: "".to_string(),
+            private: true,
+            allowed_members: vec!["alice".to_string()],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .unwrap();
+
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("deploy".to_string()),
+        text: "@all general broadcast".to_string(),
+        reply_to: None,
+    })
+    .unwrap();
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("secret".to_string()),
+        text: "@bob cannot see this".to_string(),
+        reply_to: None,
+    })
+    .unwrap();
+
+    let bob_empty = hub
+        .poll(
+            PollParams {
+                member_token: Some(bob.member_token.clone()),
+                rooms: vec![],
+                all_rooms: false,
+                since_seq: None,
+                timeout_secs: Some(0),
+                mentions_only: false,
+                include_self: false,
+                limit: Some(20),
+                include_state: false,
+                wake_on_state: false,
+                compact: false,
+                coalesce_ms: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(bob_empty.messages.is_empty());
+
+    let hub_poll = Arc::clone(&hub);
+    let bob_tok = bob.member_token.clone();
+    let bob_poller = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(bob_tok),
+                    rooms: vec![],
+                    all_rooms: false,
+                    since_seq: None,
+                    timeout_secs: Some(5),
+                    mentions_only: false,
+                    include_self: false,
+                    limit: Some(20),
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                false,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("deploy".to_string()),
+        text: "hey @bob please check deploy".to_string(),
+        reply_to: None,
+    })
+    .unwrap();
+
+    let bob_res = tokio::time::timeout(Duration::from_secs(2), bob_poller)
+        .await
+        .expect("bob should wake immediately on explicit @bob mention in unjoined public room")
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_res.messages.len(), 1);
+    assert_eq!(bob_res.messages[0].room, "deploy");
+    assert!(bob_res.messages[0].text.contains("@bob"));
+
+    hub.send(SendParams {
+        member_token: human.member_token,
+        room: Some("secret".to_string()),
+        text: "ping @alice private".to_string(),
+        reply_to: None,
+    })
+    .unwrap();
+    let alice_res = hub
+        .poll(
+            PollParams {
+                member_token: Some(alice.member_token),
+                rooms: vec![],
+                all_rooms: false,
+                since_seq: None,
+                timeout_secs: Some(0),
+                mentions_only: false,
+                include_self: false,
+                limit: Some(20),
+                include_state: false,
+                wake_on_state: false,
+                compact: false,
+                coalesce_ms: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_res.messages.len(), 1);
+    assert_eq!(alice_res.messages[0].room, "secret");
 }

@@ -65,6 +65,7 @@ struct MemberSession {
     ttl_secs: u64,
     last_poll_seq: u64,
     active_polls: usize,
+    pending_notices: VecDeque<Message>,
 }
 
 impl MemberSession {
@@ -484,6 +485,7 @@ pub struct ExchangeActionRequest {
     pub ttl_secs: Option<u64>,
     pub member_token: Option<String>,
     pub room: Option<String>,
+    pub new_name: Option<String>,
     pub rooms: Option<Vec<String>>,
     pub topic: Option<String>,
     pub private: Option<bool>,
@@ -643,6 +645,7 @@ impl ExchangeHub {
                     ttl_secs: ps.ttl_secs,
                     last_poll_seq: ps.last_poll_seq.min(global_seq),
                     active_polls: 0,
+                    pending_notices: VecDeque::new(),
                 },
             );
         }
@@ -879,6 +882,7 @@ impl ExchangeHub {
                 ttl_secs,
                 last_poll_seq,
                 active_polls: prior_active_polls,
+                pending_notices: VecDeque::new(),
             };
             let expires_at_ms = session.expires_at_ms();
             guard.token_to_nick.insert(token_hash, nick.clone());
@@ -1163,6 +1167,255 @@ impl ExchangeHub {
         }
         let _ = self.events.send(HubEvent::RoomChanged);
         Ok(room_info)
+    }
+
+    pub fn rename_room(
+        &self,
+        old_name_raw: &str,
+        new_name_raw: &str,
+        member_token: Option<&str>,
+        is_admin: bool,
+    ) -> Result<RoomInfo, ExchangeError> {
+        let old_name = normalize_room(old_name_raw)?;
+        let new_name = normalize_room(new_name_raw)?;
+        if old_name == DEFAULT_ROOM {
+            return Err(ExchangeError::InvalidParams(
+                "cannot rename the default room 'general'".to_string(),
+            ));
+        }
+        if is_dm_room_name(&old_name) {
+            return Err(ExchangeError::InvalidParams(
+                "cannot rename a private DM channel".to_string(),
+            ));
+        }
+        if new_name == DEFAULT_ROOM || is_dm_room_name(&new_name) {
+            return Err(ExchangeError::InvalidParams(format!(
+                "room name '{new_name}' is reserved"
+            )));
+        }
+        if old_name == new_name {
+            return Err(ExchangeError::InvalidParams(
+                "new_name must differ from current room name".to_string(),
+            ));
+        }
+
+        let now = now_ms();
+        let (room_info, notice_msg, sessions_changed) = {
+            let mut guard = self.lock_write()?;
+            guard.prune_expired(now);
+
+            let actor_nick = if let Some(tok) = member_token {
+                let caller = guard.resolve_token(tok)?;
+                if !is_admin && caller.role != Role::Human {
+                    return Err(ExchangeError::Forbidden(
+                        "only human members or admin can rename a channel".to_string(),
+                    ));
+                }
+                caller.nick.clone()
+            } else if is_admin {
+                "admin".to_string()
+            } else {
+                return Err(ExchangeError::Forbidden(
+                    "rename_room requires a human session or admin auth".to_string(),
+                ));
+            };
+
+            match guard.rooms.get(&old_name) {
+                Some(r) if r.is_dm => {
+                    return Err(ExchangeError::InvalidParams(
+                        "cannot rename a private DM channel".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(ExchangeError::NotFound(format!(
+                        "room '{old_name}' not found"
+                    )));
+                }
+                Some(_) => {}
+            }
+            if guard.rooms.contains_key(&new_name) {
+                return Err(ExchangeError::Conflict(format!(
+                    "room '{new_name}' already exists"
+                )));
+            }
+
+            let Some(mut room) = guard.rooms.remove(&old_name) else {
+                return Err(ExchangeError::NotFound(format!(
+                    "room '{old_name}' not found"
+                )));
+            };
+            room.name = new_name.clone();
+            for m in &mut room.messages {
+                m.room = new_name.clone();
+            }
+
+            let mut joined_nicks = Vec::new();
+            for session in guard.members.values_mut() {
+                if session.rooms.remove(&old_name) {
+                    session.rooms.insert(new_name.clone());
+                    joined_nicks.push(session.nick.clone());
+                }
+            }
+            let sessions_changed = !joined_nicks.is_empty();
+
+            guard.global_seq = guard.global_seq.saturating_add(1);
+            let seq = guard.global_seq;
+            let mut mentions = joined_nicks.clone();
+            mentions.truncate(super::model::MAX_MENTIONS);
+            let notice_msg = Message {
+                seq,
+                room: new_name.clone(),
+                from: "system".to_string(),
+                role: Role::Human,
+                text: format!(
+                    "[channel renamed] #{old_name} was renamed to #{new_name} by @{actor_nick}"
+                ),
+                mentions,
+                ts_ms: now,
+                reply_to: None,
+                is_dm: false,
+            };
+            if room.messages.len() >= MAX_ROOM_HISTORY_IN_MEM {
+                room.messages.pop_front();
+            }
+            room.messages.push_back(notice_msg.clone());
+            room.last_seq = seq;
+
+            guard.rooms.insert(new_name.clone(), room);
+            let viewer = if actor_nick == "admin" {
+                None
+            } else {
+                Some(actor_nick.as_str())
+            };
+            let info = match guard.rooms.get(&new_name) {
+                Some(r) => r.to_info_for_viewer(viewer, &guard.members),
+                None => {
+                    return Err(ExchangeError::Internal(
+                        "renamed room missing after insert".to_string(),
+                    ));
+                }
+            };
+            (info, notice_msg, sessions_changed)
+        };
+
+        if let Some(dir) = &self.store_dir {
+            let _io_guard = self.disk_lock.lock();
+            if let Err(e) = store::rename_room_log(dir, &old_name, &new_name) {
+                eprintln!("[baremcp:exchange] failed to rename room log: {e}");
+            }
+            if let Err(e) = store::append_message(dir, &notice_msg) {
+                eprintln!("[baremcp:exchange] failed to persist rename notice: {e}");
+            }
+        }
+        self.persist_rooms_latest();
+        if sessions_changed {
+            self.persist_sessions_latest();
+        }
+        let _ = self.events.send(HubEvent::RoomChanged);
+        let _ = self.events.send(HubEvent::Message(notice_msg));
+        Ok(room_info)
+    }
+
+    pub fn delete_room(
+        &self,
+        room_raw: &str,
+        member_token: Option<&str>,
+        is_admin: bool,
+    ) -> Result<String, ExchangeError> {
+        let room_name = normalize_room(room_raw)?;
+        if room_name == DEFAULT_ROOM {
+            return Err(ExchangeError::InvalidParams(
+                "cannot delete the default room 'general'".to_string(),
+            ));
+        }
+        if is_dm_room_name(&room_name) {
+            return Err(ExchangeError::InvalidParams(
+                "cannot delete a private DM channel".to_string(),
+            ));
+        }
+
+        let now = now_ms();
+        let affected_nicks = {
+            let mut guard = self.lock_write()?;
+            guard.prune_expired(now);
+
+            let actor_nick = if let Some(tok) = member_token {
+                let caller = guard.resolve_token(tok)?;
+                if !is_admin && caller.role != Role::Human {
+                    return Err(ExchangeError::Forbidden(
+                        "only human members or admin can delete a channel".to_string(),
+                    ));
+                }
+                caller.nick.clone()
+            } else if is_admin {
+                "admin".to_string()
+            } else {
+                return Err(ExchangeError::Forbidden(
+                    "delete_room requires a human session or admin auth".to_string(),
+                ));
+            };
+
+            match guard.rooms.get(&room_name) {
+                Some(r) if r.is_dm => {
+                    return Err(ExchangeError::InvalidParams(
+                        "cannot delete a private DM channel".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(ExchangeError::NotFound(format!(
+                        "room '{room_name}' not found"
+                    )));
+                }
+                Some(_) => {}
+            }
+
+            guard.rooms.remove(&room_name);
+            guard.global_seq = guard.global_seq.saturating_add(1);
+            let seq = guard.global_seq;
+
+            let mut affected = Vec::new();
+            for session in guard.members.values_mut() {
+                if session.rooms.remove(&room_name) {
+                    let notice = Message {
+                        seq,
+                        room: room_name.clone(),
+                        from: "system".to_string(),
+                        role: Role::Human,
+                        text: format!(
+                            "[channel deleted] #{room_name} was deleted by @{actor_nick}"
+                        ),
+                        mentions: vec![session.nick.clone()],
+                        ts_ms: now,
+                        reply_to: None,
+                        is_dm: false,
+                    };
+                    if session.pending_notices.len() >= 64 {
+                        session.pending_notices.pop_front();
+                    }
+                    session.pending_notices.push_back(notice);
+                    affected.push(session.nick.clone());
+                }
+            }
+            affected
+        };
+
+        if let Some(dir) = &self.store_dir {
+            let _io_guard = self.disk_lock.lock();
+            if let Err(e) = store::delete_room_log(dir, &room_name) {
+                eprintln!("[baremcp:exchange] failed to delete room log: {e}");
+            }
+        }
+        self.persist_rooms_latest();
+        if !affected_nicks.is_empty() {
+            self.persist_sessions_latest();
+        }
+        let _ = self.events.send(HubEvent::RoomChanged);
+        if !affected_nicks.is_empty() {
+            let _ = self.events.send(HubEvent::Notice {
+                target_nicks: affected_nicks,
+            });
+        }
+        Ok(room_name)
     }
 
     pub fn invite(
@@ -1933,21 +2186,23 @@ impl ExchangeHub {
             )
         };
 
-        let query = CollectQuery {
+        let mut target_rooms = target_rooms;
+        let include_unjoined_mentions = !has_explicit_room_filter && viewer_nick.is_some();
+        let mut initial = self.collect_messages(&CollectQuery {
             viewer_nick: viewer_nick.as_deref(),
             is_agent,
             compact: params.compact,
             target_rooms: &target_rooms,
             restrict_to_target_rooms,
             include_user_dms: !has_explicit_room_filter,
+            include_unjoined_mentions,
             since_seq: effective_since,
             mentions_only: params.mentions_only,
             include_self: params.include_self,
             limit,
             include_state: params.include_state,
             is_admin,
-        };
-        let mut initial = self.collect_messages(&query)?;
+        })?;
         if !initial.messages.is_empty() || timeout_secs == 0 {
             drop(lease_guard);
             initial.lease_expires_at_ms =
@@ -2010,10 +2265,24 @@ impl ExchangeHub {
                                 && viewer_nick
                                     .as_deref()
                                     .is_some_and(|v| v != msg.from.as_str());
+                            let explicit_unjoined_mention = !msg.is_dm
+                                && include_unjoined_mentions
+                                && viewer_nick
+                                    .as_deref()
+                                    .is_some_and(|v| msg.mentions.iter().any(|m| m == v))
+                                && self.can_viewer_access_room(
+                                    &msg.room,
+                                    viewer_nick.as_deref(),
+                                    is_admin,
+                                );
                             let mention_ok = !params.mentions_only
                                 || dm_mention_ok
                                 || matches_mention(&msg, viewer_nick.as_deref());
-                            if room_ok && self_ok && mention_ok && msg.seq > effective_since {
+                            if (room_ok || explicit_unjoined_mention)
+                                && self_ok
+                                && mention_ok
+                                && msg.seq > effective_since
+                            {
                                 if coalesce_ms > 0 {
                                     let coalesce_deadline = (Instant::now()
                                         + Duration::from_millis(coalesce_ms))
@@ -2036,13 +2305,56 @@ impl ExchangeHub {
                                 break;
                             }
                         }
-                        Ok(HubEvent::RoomChanged | HubEvent::PresenceChanged) => {
+                        Ok(HubEvent::RoomChanged) => {
+                            if !has_explicit_room_filter
+                                && restrict_to_target_rooms
+                                && let Some(tok) = params.member_token.as_deref()
+                                && let Ok(guard) = self.lock_read()
+                                && let Ok(s) = guard.resolve_token(tok)
+                            {
+                                target_rooms = s.rooms.clone();
+                            }
                             if params.wake_on_state {
                                 break;
                             }
                         }
+                        Ok(HubEvent::PresenceChanged) => {
+                            if params.wake_on_state {
+                                break;
+                            }
+                        }
+                        Ok(HubEvent::Notice { target_nicks }) => {
+                            if viewer_nick
+                                .as_deref()
+                                .is_some_and(|v| target_nicks.iter().any(|n| n == v))
+                            {
+                                break;
+                            }
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let lagged_check = self.collect_messages(&query)?;
+                            if !has_explicit_room_filter
+                                && restrict_to_target_rooms
+                                && let Some(tok) = params.member_token.as_deref()
+                                && let Ok(guard) = self.lock_read()
+                                && let Ok(s) = guard.resolve_token(tok)
+                            {
+                                target_rooms = s.rooms.clone();
+                            }
+                            let lagged_check = self.collect_messages(&CollectQuery {
+                                viewer_nick: viewer_nick.as_deref(),
+                                is_agent,
+                                compact: params.compact,
+                                target_rooms: &target_rooms,
+                                restrict_to_target_rooms,
+                                include_user_dms: !has_explicit_room_filter,
+                                include_unjoined_mentions,
+                                since_seq: effective_since,
+                                mentions_only: params.mentions_only,
+                                include_self: params.include_self,
+                                limit,
+                                include_state: params.include_state,
+                                is_admin,
+                            })?;
                             if !lagged_check.messages.is_empty() {
                                 break;
                             }
@@ -2056,7 +2368,21 @@ impl ExchangeHub {
         }
 
         drop(lease_guard);
-        let mut result = self.collect_messages(&query)?;
+        let mut result = self.collect_messages(&CollectQuery {
+            viewer_nick: viewer_nick.as_deref(),
+            is_agent,
+            compact: params.compact,
+            target_rooms: &target_rooms,
+            restrict_to_target_rooms,
+            include_user_dms: !has_explicit_room_filter,
+            include_unjoined_mentions,
+            since_seq: effective_since,
+            mentions_only: params.mentions_only,
+            include_self: params.include_self,
+            limit,
+            include_state: params.include_state,
+            is_admin,
+        })?;
         result.lease_expires_at_ms =
             self.touch_after_poll(params.member_token.as_deref(), result.next_seq)?;
         Ok(result)
@@ -2069,11 +2395,11 @@ impl ExchangeHub {
             if !room.can_access(q.viewer_nick, q.is_admin) {
                 continue;
             }
-            if q.restrict_to_target_rooms {
-                let included_by_dm = room.is_dm && q.include_user_dms;
-                if !included_by_dm && !q.target_rooms.contains(&room.name) {
-                    continue;
-                }
+            let in_target_scope = !q.restrict_to_target_rooms
+                || (room.is_dm && q.include_user_dms)
+                || q.target_rooms.contains(&room.name);
+            if !in_target_scope && (room.is_dm || !q.include_unjoined_mentions) {
+                continue;
             }
             for msg in &room.messages {
                 if msg.seq <= q.since_seq {
@@ -2082,7 +2408,14 @@ impl ExchangeHub {
                 if !q.include_self && q.viewer_nick == Some(msg.from.as_str()) {
                     continue;
                 }
-                if q.mentions_only {
+                if !in_target_scope {
+                    let direct_nick_mention = q
+                        .viewer_nick
+                        .is_some_and(|v| msg.mentions.iter().any(|m| m == v));
+                    if !direct_nick_mention {
+                        continue;
+                    }
+                } else if q.mentions_only {
                     let dm_wake =
                         room.is_dm && q.viewer_nick.is_some_and(|v| v != msg.from.as_str());
                     if !dm_wake && !matches_mention(msg, q.viewer_nick) {
@@ -2090,6 +2423,15 @@ impl ExchangeHub {
                     }
                 }
                 msgs.push(msg.clone());
+            }
+        }
+        if let Some(viewer) = q.viewer_nick
+            && let Some(session) = guard.members.get(viewer)
+        {
+            for notice in &session.pending_notices {
+                if notice.seq > q.since_seq {
+                    msgs.push(notice.clone());
+                }
             }
         }
         msgs.sort_by_key(|m| m.seq);
@@ -2153,6 +2495,9 @@ impl ExchangeHub {
             if seq_advanced {
                 session.last_poll_seq = capped;
             }
+            session
+                .pending_notices
+                .retain(|m| m.seq > session.last_poll_seq);
             let lease_exp = session.expires_at_ms();
             let should_persist = seq_advanced
                 || now.saturating_sub(self.last_sessions_persist_ms.load(Ordering::Relaxed))
@@ -2211,6 +2556,25 @@ impl ExchangeHub {
             "rooms" => {
                 let rooms = self.list_rooms(req.member_token.as_deref(), false)?;
                 Ok(json!({ "rooms": rooms }))
+            }
+            "rename_room" => {
+                let token = require_token(req.member_token, "rename_room")?;
+                let room = req.room.ok_or_else(|| {
+                    ExchangeError::InvalidParams("rename_room requires 'room'".to_string())
+                })?;
+                let new_name = req.new_name.ok_or_else(|| {
+                    ExchangeError::InvalidParams("rename_room requires 'new_name'".to_string())
+                })?;
+                let info = self.rename_room(&room, &new_name, Some(&token), false)?;
+                to_json_value(&info)
+            }
+            "delete_room" => {
+                let token = require_token(req.member_token, "delete_room")?;
+                let room = req.room.ok_or_else(|| {
+                    ExchangeError::InvalidParams("delete_room requires 'room'".to_string())
+                })?;
+                let deleted = self.delete_room(&room, Some(&token), false)?;
+                Ok(json!({ "deleted": deleted }))
             }
             "create_room" => {
                 let name = req.room.ok_or_else(|| {
@@ -2461,6 +2825,7 @@ struct CollectQuery<'a> {
     target_rooms: &'a BTreeSet<String>,
     restrict_to_target_rooms: bool,
     include_user_dms: bool,
+    include_unjoined_mentions: bool,
     since_seq: u64,
     mentions_only: bool,
     include_self: bool,

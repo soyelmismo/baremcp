@@ -131,6 +131,7 @@ pub enum HubEvent {
     Message(Message),
     RoomChanged,
     PresenceChanged,
+    Notice { target_nicks: Vec<String> },
 }
 
 #[derive(Debug, Clone)]

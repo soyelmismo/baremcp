@@ -169,6 +169,8 @@ pub fn tool_definitions() -> Value {
                             "leave",
                             "rooms",
                             "create_room",
+                            "rename_room",
+                            "delete_room",
                             "dm",
                             "invite",
                             "join",
@@ -215,6 +217,10 @@ pub fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional list of rooms for 'register' or 'poll'."
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "For 'rename_room': new channel name (1..=32 chars: [a-z0-9._-])."
                     },
                     "topic": {
                         "type": "string",

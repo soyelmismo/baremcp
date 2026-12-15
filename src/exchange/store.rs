@@ -284,6 +284,79 @@ pub fn save_sessions(dir: &Path, sessions: &[PersistedSession]) -> Result<(), St
     atomic_write(&final_path, payload.as_bytes())
 }
 
+pub fn rename_room_log(dir: &Path, old_name: &str, new_name: &str) -> Result<(), String> {
+    let old_norm = normalize_room(old_name).map_err(|e| format!("invalid old room name: {e}"))?;
+    let new_norm = normalize_room(new_name).map_err(|e| format!("invalid new room name: {e}"))?;
+    let rooms_dir = dir.join("rooms");
+    let old_path = rooms_dir.join(format!("{old_norm}.jsonl"));
+    let new_path = rooms_dir.join(format!("{new_norm}.jsonl"));
+    let file = match fs::File::open(&old_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "failed to open '{}' for rename: {e}",
+                old_path.display()
+            ));
+        }
+    };
+    ensure_private_dir(&rooms_dir, "exchange rooms dir")?;
+    let mut reader = BufReader::new(file);
+    let mut rewritten = Vec::new();
+    let mut raw_buf = Vec::new();
+    loop {
+        raw_buf.clear();
+        match reader.read_until(b'\n', &mut raw_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
+                    raw_buf.pop();
+                }
+                let Ok(line) = String::from_utf8(raw_buf.clone()) else {
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(mut msg) = serde_json::from_str::<Message>(&line) {
+                    msg.room = new_norm.clone();
+                    if let Ok(serialized) = serde_json::to_string(&msg) {
+                        rewritten.push(serialized);
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to read '{}' during rename: {e}",
+                    old_path.display()
+                ));
+            }
+        }
+    }
+    rewrite_jsonl(&new_path, &rewritten)?;
+    match fs::remove_file(&old_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to remove old room log '{}': {e}",
+            old_path.display()
+        )),
+    }
+}
+
+pub fn delete_room_log(dir: &Path, room_name: &str) -> Result<(), String> {
+    let norm = normalize_room(room_name).map_err(|e| format!("invalid room name: {e}"))?;
+    let path = dir.join("rooms").join(format!("{norm}.jsonl"));
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to delete room log '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
 pub fn append_message(dir: &Path, msg: &Message) -> Result<(), String> {
     let room_name =
         normalize_room(&msg.room).map_err(|e| format!("invalid room name for message: {e}"))?;
