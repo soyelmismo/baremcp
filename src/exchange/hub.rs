@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use crate::oauth::constant_time_eq;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const POLL_LEASE_MARGIN_SECS: u64 = 15;
+const POLL_SESSION_PERSIST_INTERVAL_MS: u64 = 60_000;
 pub const AGENT_POLL_NEXT_ACTION: &str = "Stay online: call poll(member_token, timeout_secs=45) or send_and_poll(...) immediately in a continuous loop (omit since_seq); do not end your turn unless a human explicitly tells you to leave/stop.";
 pub const AGENT_POLL_NEXT_ACTION_BRIEF: &str =
     "Stay online: call poll(member_token, timeout_secs=45) or send_and_poll(...) next.";
@@ -317,6 +319,28 @@ pub struct RegisterResult {
     pub next_action: Option<String>,
 }
 
+impl PollResult {
+    pub fn to_json(&self, compact: bool, sent: Option<&Message>) -> Result<Value, ExchangeError> {
+        let mut val = if compact {
+            let mut obj = json!({
+                "messages": self.messages,
+                "next_seq": self.next_seq,
+                "online": self.online_count
+            });
+            if let (Some(exp), Some(map)) = (self.lease_expires_at_ms, obj.as_object_mut()) {
+                map.insert("lease_expires_at_ms".to_string(), json!(exp));
+            }
+            obj
+        } else {
+            to_json_value(self)?
+        };
+        if let (Some(msg), Some(obj)) = (sent, val.as_object_mut()) {
+            obj.insert("sent".to_string(), to_json_value(msg)?);
+        }
+        Ok(val)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateRoomParams {
     pub name: String,
@@ -437,6 +461,7 @@ pub struct ExchangeHub {
     events: broadcast::Sender<HubEvent>,
     poll_permits: Arc<Semaphore>,
     disk_lock: Mutex<()>,
+    last_sessions_persist_ms: AtomicU64,
     store_dir: Option<PathBuf>,
 }
 
@@ -550,6 +575,7 @@ impl ExchangeHub {
             events,
             poll_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_POLLERS)),
             disk_lock: Mutex::new(()),
+            last_sessions_persist_ms: AtomicU64::new(0),
             store_dir,
         }
     }
@@ -583,7 +609,10 @@ impl ExchangeHub {
             return;
         };
         let _guard = self.disk_lock.lock();
-        let _ = store::save_sessions(dir, sessions);
+        if store::save_sessions(dir, sessions).is_ok() {
+            self.last_sessions_persist_ms
+                .store(now_ms(), Ordering::Relaxed);
+        }
     }
 
     fn persist_message(&self, msg: &Message) {
@@ -1697,19 +1726,27 @@ impl ExchangeHub {
         let Some(tok) = member_token else {
             return Ok(None);
         };
+        let now = now_ms();
         let (lease_expires_at_ms, sessions_to_save) = {
             let mut guard = self.lock_write()?;
             let capped = next_seq.min(guard.global_seq);
             let session = guard.resolve_token_mut(tok)?;
-            session.last_seen_ms = now_ms();
+            session.last_seen_ms = now;
             session.lease_until_ms = 0;
-            if capped > session.last_poll_seq {
+            let seq_advanced = capped > session.last_poll_seq;
+            if seq_advanced {
                 session.last_poll_seq = capped;
             }
             let lease_exp = session.expires_at_ms();
-            (lease_exp, guard.persisted_sessions())
+            let should_persist = seq_advanced
+                || now.saturating_sub(self.last_sessions_persist_ms.load(Ordering::Relaxed))
+                    >= POLL_SESSION_PERSIST_INTERVAL_MS;
+            let snapshot = should_persist.then(|| guard.persisted_sessions());
+            (lease_exp, snapshot)
         };
-        self.persist_sessions(&sessions_to_save);
+        if let Some(sessions) = sessions_to_save {
+            self.persist_sessions(&sessions);
+        }
         Ok(Some(lease_expires_at_ms))
     }
 
@@ -1853,24 +1890,7 @@ impl ExchangeHub {
                         false,
                     )
                     .await?;
-                if compact {
-                    let mut obj = json!({
-                        "sent": msg,
-                        "messages": res.messages,
-                        "next_seq": res.next_seq,
-                        "online": res.online_count
-                    });
-                    if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
-                        map.insert("lease_expires_at_ms".to_string(), json!(exp));
-                    }
-                    Ok(obj)
-                } else {
-                    let mut val = to_json_value(&res)?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("sent".to_string(), to_json_value(&msg)?);
-                    }
-                    Ok(val)
-                }
+                res.to_json(compact, Some(&msg))
             }
             "poll" => {
                 let rooms = match (req.rooms, req.room) {
@@ -1898,19 +1918,7 @@ impl ExchangeHub {
                         false,
                     )
                     .await?;
-                if compact {
-                    let mut obj = json!({
-                        "messages": res.messages,
-                        "next_seq": res.next_seq,
-                        "online": res.online_count
-                    });
-                    if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
-                        map.insert("lease_expires_at_ms".to_string(), json!(exp));
-                    }
-                    Ok(obj)
-                } else {
-                    to_json_value(&res)
-                }
+                res.to_json(compact, None)
             }
             "history" => {
                 let msgs = self.history(

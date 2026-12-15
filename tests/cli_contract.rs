@@ -338,16 +338,8 @@ BAREMCP_TOKEN='cli-secret-tok'
 }
 
 #[test]
-fn poll_backoff_and_invalid_token_detection() {
-    use baremcp::client::{is_invalid_member_token_error, next_backoff_secs};
-
-    let mut b = 0;
-    let mut seq = Vec::new();
-    for _ in 0..7 {
-        b = next_backoff_secs(b);
-        seq.push(b);
-    }
-    assert_eq!(seq, vec![1, 2, 4, 8, 15, 15, 15]);
+fn invalid_token_detection_matches_exchange_errors() {
+    use baremcp::client::is_invalid_member_token_error;
 
     assert!(is_invalid_member_token_error(
         "invalid or expired member_token; register again"
@@ -819,40 +811,60 @@ fn chat_poll_quiet_empty_flag_parses_single_and_loop() {
         cmd: ClientCommand,
     }
 
-    let parsed = TestCli::try_parse_from(["baremcp", "chat", "poll", "--quiet-empty"])
-        .expect("single-shot --quiet-empty");
+    let parsed = TestCli::try_parse_from(["baremcp", "chat", "poll", "--quiet-empty", "--json"])
+        .expect("single-shot --quiet-empty --json");
     match parsed.cmd {
         ClientCommand::Chat(ChatArgs {
-            command:
-                ChatSubcommand::Poll {
-                    quiet_empty,
-                    loop_mode,
-                    ..
-                },
+            json,
+            command: ChatSubcommand::Poll { quiet_empty, .. },
         }) => {
             assert!(quiet_empty);
-            assert!(!loop_mode);
+            assert!(json);
         }
         other => panic!("unexpected cmd: {other:?}"),
     }
 
-    let parsed_loop =
-        TestCli::try_parse_from(["baremcp", "chat", "poll", "--loop", "--quiet-empty"])
-            .expect("loop --quiet-empty");
-    match parsed_loop.cmd {
+    // --loop was pruned in v0.9.0 in favor of `baremcp chat watch`
+    assert!(
+        TestCli::try_parse_from(["baremcp", "chat", "poll", "--loop"]).is_err(),
+        "poll --loop must be rejected after v0.9.0 pruning"
+    );
+
+    // `chat history` accepts both positional [ROOM] and `--room <ROOM>` (and rejects both together)
+    let hist_pos = TestCli::try_parse_from(["baremcp", "chat", "history", "dev"])
+        .expect("history positional room");
+    match hist_pos.cmd {
         ClientCommand::Chat(ChatArgs {
-            command:
-                ChatSubcommand::Poll {
-                    quiet_empty,
-                    loop_mode,
-                    ..
-                },
+            command: ChatSubcommand::History {
+                room, room_flag, ..
+            },
+            ..
         }) => {
-            assert!(quiet_empty);
-            assert!(loop_mode);
+            assert_eq!(room.as_deref(), Some("dev"));
+            assert!(room_flag.is_none());
         }
         other => panic!("unexpected cmd: {other:?}"),
     }
+    let hist_flag =
+        TestCli::try_parse_from(["baremcp", "chat", "--json", "history", "--room", "ops"])
+            .expect("history --room flag + global --json");
+    match hist_flag.cmd {
+        ClientCommand::Chat(ChatArgs {
+            json,
+            command: ChatSubcommand::History {
+                room, room_flag, ..
+            },
+        }) => {
+            assert!(json);
+            assert!(room.is_none());
+            assert_eq!(room_flag.as_deref(), Some("ops"));
+        }
+        other => panic!("unexpected cmd: {other:?}"),
+    }
+    assert!(
+        TestCli::try_parse_from(["baremcp", "chat", "history", "dev", "--room", "ops"]).is_err(),
+        "positional room and --room must conflict"
+    );
 }
 
 #[test]
@@ -1100,7 +1112,7 @@ fn watch_and_poll_since_seq_cli_arg_parsing() {
                 assert_eq!(w.auto_ack_from.as_deref(), Some("miguel"));
                 assert_eq!(w.auto_ack_reply, "ACK custom");
                 assert_eq!(w.auto_ack_cooldown, 90);
-                assert!(w.json);
+                assert!(chat.json);
             }
             other => panic!("expected Watch, got {other:?}"),
         },

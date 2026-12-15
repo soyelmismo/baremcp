@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::mcp::PROTOCOL_VERSION;
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 120;
-const MAX_POLL_BACKOFF_SECS: u64 = 15;
 const MAX_WATCH_BACKOFF_SECS: u64 = 60;
 pub const DEFAULT_AUTO_ACK_REPLY: &str = "OK (daemon activo; LLM en pausa)";
 pub const AUTO_ACK_MAX_AGE_SECS: u64 = 600;
@@ -86,6 +85,9 @@ pub struct CallArgs {
 
 #[derive(Debug, Args)]
 pub struct ChatArgs {
+    /// Output raw JSON
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: ChatSubcommand,
 }
@@ -131,9 +133,6 @@ pub struct WatchArgs {
     /// Minimum seconds between --auto-ack replies
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub auto_ack_cooldown: u64,
-    /// Output received messages as JSON lines to stdout
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -151,9 +150,6 @@ pub enum ChatSubcommand {
         /// Number of recent messages to display on join (0..=50)
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(0..=50))]
         recent: u64,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Long-poll for new messages using saved member_token
     Poll {
@@ -169,15 +165,9 @@ pub enum ChatSubcommand {
         /// Comma-separated list of rooms to poll
         #[arg(long)]
         rooms: Option<String>,
-        /// Poll continuously until interrupted
-        #[arg(long = "loop")]
-        loop_mode: bool,
         /// Suppress output when poll returns no new messages
         #[arg(long)]
         quiet_empty: bool,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Supervised foreground long-poll watcher (auto-rejoin, JSONL logs, heartbeat, pid-file, opt-in auto-ack)
     Watch(WatchArgs),
@@ -188,34 +178,24 @@ pub enum ChatSubcommand {
         /// Target room
         #[arg(long, default_value = "general")]
         room: String,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// List visible rooms
-    Rooms {
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Rooms,
     /// List online members
     Who {
         /// Optional room filter
         room: Option<String>,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Show message history for a room
     History {
         /// Room name (default 'general')
         room: Option<String>,
+        /// Target room name (alias for positional [ROOM])
+        #[arg(long = "room", conflicts_with = "room")]
+        room_flag: Option<String>,
         /// Maximum number of messages (1..=200)
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
         limit: u64,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Search messages
     Search {
@@ -227,17 +207,11 @@ pub enum ChatSubcommand {
         /// Optional author nick filter
         #[arg(long)]
         from: Option<String>,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Set or clear your persistent assigned_role
     Role {
         /// Role description (empty string clears it)
         assigned_role: String,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Invite a nick to a room
     Invite {
@@ -245,16 +219,9 @@ pub enum ChatSubcommand {
         room: String,
         /// Target nick to invite
         nick: String,
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Leave exchange and remove saved member_token
-    Leave {
-        /// Output raw JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Leave,
 }
 
 #[derive(Debug, Clone)]
@@ -283,14 +250,6 @@ struct ExchangeSession {
     ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seq: Option<u64>,
-}
-
-pub fn next_backoff_secs(current_secs: u64) -> u64 {
-    if current_secs == 0 {
-        1
-    } else {
-        current_secs.saturating_mul(2).min(MAX_POLL_BACKOFF_SECS)
-    }
 }
 
 pub fn next_watch_backoff_secs(current_secs: u64) -> u64 {
@@ -434,40 +393,48 @@ pub fn should_auto_ack(
     contains_rollcall_keyword(text)
 }
 
-pub fn append_jsonl_0600(path: &Path, val: &Value) -> Result<(), String> {
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
+    Ok(())
+}
+
+fn write_bytes_0600(path: &Path, content: &[u8], append: bool) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.write(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    f.write_all(content)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn append_jsonl_0600(path: &Path, val: &Value) -> Result<(), String> {
+    ensure_parent_dir(path)?;
     let mut line =
         serde_json::to_string(val).map_err(|e| format!("failed to serialize JSONL record: {e}"))?;
     line.push('\n');
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        f.write_all(line.as_bytes())
-            .map_err(|e| format!("failed to append {}: {e}", path.display()))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        f.write_all(line.as_bytes())
-            .map_err(|e| format!("failed to append {}: {e}", path.display()))?;
-    }
-    Ok(())
+    write_bytes_0600(path, line.as_bytes(), true)
 }
 
 pub fn write_heartbeat_0600(
@@ -992,30 +959,9 @@ pub fn load_client_config(
 }
 
 fn write_file_0600(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
+    ensure_parent_dir(path)?;
     let tmp_path = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-        f.write_all(content)
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp_path, content)
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-    }
+    write_bytes_0600(&tmp_path, content, false)?;
     std::fs::rename(&tmp_path, path)
         .map_err(|e| format!("failed to persist {}: {e}", path.display()))?;
     Ok(())
@@ -1351,41 +1297,11 @@ impl McpHttpClient {
             reg_params.insert("ttl_secs".to_string(), json!(ttl));
         }
         let data = self.call_exchange(Value::Object(reg_params), 30).await?;
-        let member_token = data
-            .get("member_token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "auto-re-register response missing member_token".to_string())?
-            .to_string();
-        let nick = data
-            .get("nick")
-            .and_then(Value::as_str)
-            .unwrap_or(&old.nick)
-            .to_string();
-        let rooms: Vec<String> = data
-            .get("rooms")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_else(|| old.rooms.clone());
-        let assigned_role = data
-            .get("assigned_role")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| old.assigned_role.clone());
-
-        let refreshed = ExchangeSession {
-            url: old.url.clone(),
-            nick,
-            member_token,
-            rooms,
-            assigned_role,
-            ttl_secs: old.ttl_secs,
-            last_seq: old.last_seq,
-        };
+        let refreshed = parse_registered_session(
+            &data,
+            old.clone(),
+            "auto-re-register response missing member_token",
+        )?;
         save_exchange_session(session_path, &refreshed)?;
         Ok(refreshed)
     }
@@ -1521,6 +1437,48 @@ fn parse_assignments(items: &[String]) -> Result<Map<String, Value>, String> {
     Ok(map)
 }
 
+fn print_json(val: &Value) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn parse_rooms_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_registered_session(
+    data: &Value,
+    mut fallback: ExchangeSession,
+    missing_token_err: &str,
+) -> Result<ExchangeSession, String> {
+    fallback.member_token = data
+        .get("member_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| missing_token_err.to_string())?
+        .to_string();
+    if let Some(nick) = data.get("nick").and_then(Value::as_str) {
+        fallback.nick = nick.to_string();
+    }
+    if let Some(arr) = data.get("rooms").and_then(Value::as_array) {
+        fallback.rooms = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    if let Some(role) = data.get("assigned_role").and_then(Value::as_str) {
+        fallback.assigned_role = Some(role.to_string());
+    }
+    Ok(fallback)
+}
+
 fn require_exchange_session(path: &Path, url: &str) -> Result<ExchangeSession, String> {
     read_exchange_session(path, url).ok_or_else(|| {
         format!(
@@ -1650,6 +1608,7 @@ pub async fn run_client(
 
     if let ClientCommand::Chat(ChatArgs {
         command: ChatSubcommand::Watch(ref args),
+        ..
     }) = cmd
         && (args.status || args.stop)
     {
@@ -1681,11 +1640,7 @@ pub async fn run_client(
         ClientCommand::Tools(args) => {
             let tools = client.list_tools().await?;
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "tools": tools }))
-                        .map_err(|e| e.to_string())?
-                );
+                print_json(&json!({ "tools": tools }))?;
                 return Ok(0);
             }
             println!("{} tool(s) @ {}\n", tools.len(), client.cfg.mcp_url);
@@ -1811,10 +1766,7 @@ pub async fn run_client(
                 .call_tool(&args.tool, Value::Object(params), DEFAULT_HTTP_TIMEOUT_SECS)
                 .await?;
             if args.raw {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
+                print_json(&res)?;
                 return Ok(0);
             }
             let text = extract_text_blocks(&res);
@@ -1829,13 +1781,16 @@ pub async fn run_client(
             }
             Ok(0)
         }
-        ClientCommand::Chat(chat) => run_chat(&mut client, chat.command, &session_ctx).await,
+        ClientCommand::Chat(chat) => {
+            run_chat(&mut client, chat.command, chat.json, &session_ctx).await
+        }
     }
 }
 
 async fn run_chat(
     client: &mut McpHttpClient,
     sub: ChatSubcommand,
+    as_json: bool,
     session_ctx: &SessionContext,
 ) -> Result<i32, String> {
     let url = client.cfg.mcp_url.clone();
@@ -1846,7 +1801,6 @@ async fn run_chat(
             role,
             ttl,
             recent,
-            json: as_json,
         } => {
             let nick = nick
                 .filter(|s| !s.trim().is_empty())
@@ -1888,32 +1842,6 @@ async fn run_chat(
                 }
                 Err(err) => return Err(err),
             };
-            let member_token = data
-                .get("member_token")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "register response missing member_token".to_string())?
-                .to_string();
-            let registered_nick = data
-                .get("nick")
-                .and_then(Value::as_str)
-                .unwrap_or(&norm_req)
-                .to_string();
-            let rooms: Vec<String> = data
-                .get("rooms")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let assigned_role = data
-                .get("assigned_role")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or(role);
-
             let initial_last_seq = data.get("global_seq").and_then(Value::as_u64).or_else(|| {
                 data.get("recent")
                     .and_then(Value::as_array)
@@ -1923,24 +1851,25 @@ async fn run_chat(
                             .max()
                     })
             });
-            save_exchange_session(
-                session_path,
-                &ExchangeSession {
+            let sess = parse_registered_session(
+                &data,
+                ExchangeSession {
                     url,
-                    nick: registered_nick.clone(),
-                    member_token,
-                    rooms: rooms.clone(),
-                    assigned_role,
+                    nick: norm_req,
+                    member_token: String::new(),
+                    rooms: Vec::new(),
+                    assigned_role: role,
                     ttl_secs: ttl,
                     last_seq: initial_last_seq,
                 },
+                "register response missing member_token",
             )?;
+            let registered_nick = sess.nick.clone();
+            let rooms = sess.rooms.clone();
+            save_exchange_session(session_path, &sess)?;
 
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let room_list = rooms
@@ -1971,9 +1900,7 @@ async fn run_chat(
             since_seq,
             mentions,
             rooms,
-            loop_mode,
             quiet_empty,
-            json: as_json,
         } => {
             let mut sess = require_exchange_session(session_path, &url)?;
             let mut params = Map::new();
@@ -1986,112 +1913,48 @@ async fn run_chat(
                 params.insert("mentions_only".to_string(), json!(true));
             }
             if let Some(rooms_csv) = rooms {
-                let list: Vec<String> = rooms_csv
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                let list = parse_rooms_csv(&rooms_csv);
                 if !list.is_empty() {
                     params.insert("rooms".to_string(), json!(list));
                 }
             }
             let req_timeout = timeout.saturating_add(15);
-
-            if loop_mode {
-                let mut stdout = io::stdout();
-                let mut backoff_secs: u64 = 0;
-                loop {
-                    let poll_fut = client.call_exchange_with_session(
-                        session_path,
-                        &mut sess,
-                        &mut params,
-                        req_timeout,
-                    );
-                    let res = tokio::select! {
-                        r = poll_fut => r,
-                        _ = tokio::signal::ctrl_c() => {
-                            return Ok(0);
-                        }
-                    };
-                    match res {
-                        Ok(data) => {
-                            backoff_secs = 0;
-                            params.remove("since_seq");
-                            update_session_last_seq(
-                                session_path,
-                                &mut sess,
-                                data.get("next_seq").and_then(Value::as_u64),
-                            );
-                            if let Some(msgs) = data.get("messages").and_then(Value::as_array) {
-                                for msg in msgs {
-                                    if as_json {
-                                        let _ = writeln!(stdout, "{msg}");
-                                    } else {
-                                        let _ = writeln!(stdout, "{}", format_chat_message(msg));
-                                    }
-                                }
-                                let _ = stdout.flush();
-                            }
-                        }
-                        Err(e) => {
-                            if is_invalid_member_token_error(&e) {
-                                return Err(e);
-                            }
-                            backoff_secs = next_backoff_secs(backoff_secs);
-                            eprintln!("baremcp chat poll: {e}; retrying in {backoff_secs}s");
-                            tokio::select! {
-                                () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                                _ = tokio::signal::ctrl_c() => { return Ok(0); }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let data = client
-                    .call_exchange_with_session(session_path, &mut sess, &mut params, req_timeout)
-                    .await?;
-                update_session_last_seq(
-                    session_path,
-                    &mut sess,
-                    data.get("next_seq").and_then(Value::as_u64),
-                );
-                let msgs = data
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if msgs.is_empty() && quiet_empty {
-                    return Ok(0);
-                }
-                if as_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                    );
-                    return Ok(0);
-                }
-                if msgs.is_empty() {
-                    let online = data
-                        .get("online_count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let next_seq = data.get("next_seq").and_then(Value::as_u64).unwrap_or(0);
-                    println!("(no new messages; online={online}, next_seq={next_seq})");
-                } else {
-                    for msg in &msgs {
-                        println!("{}", format_chat_message(msg));
-                    }
-                }
-                Ok(0)
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, req_timeout)
+                .await?;
+            update_session_last_seq(
+                session_path,
+                &mut sess,
+                data.get("next_seq").and_then(Value::as_u64),
+            );
+            let msgs = data
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if msgs.is_empty() && quiet_empty {
+                return Ok(0);
             }
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            if msgs.is_empty() {
+                let online = data
+                    .get("online_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let next_seq = data.get("next_seq").and_then(Value::as_u64).unwrap_or(0);
+                println!("(no new messages; online={online}, next_seq={next_seq})");
+            } else {
+                for msg in &msgs {
+                    println!("{}", format_chat_message(msg));
+                }
+            }
+            Ok(0)
         }
-        ChatSubcommand::Watch(args) => run_watch(client, args, session_ctx).await,
-        ChatSubcommand::Send {
-            text,
-            room,
-            json: as_json,
-        } => {
+        ChatSubcommand::Watch(args) => run_watch(client, args, as_json, session_ctx).await,
+        ChatSubcommand::Send { text, room } => {
             let mut sess = require_exchange_session(session_path, &url)?;
             let body_text = if text == "-" {
                 let mut buf = String::new();
@@ -2110,26 +1973,20 @@ async fn run_chat(
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             println!("{}", format_chat_message(&data));
             Ok(0)
         }
-        ChatSubcommand::Rooms { json: as_json } => {
+        ChatSubcommand::Rooms => {
             let mut params = Map::new();
             params.insert("action".to_string(), json!("rooms"));
             let data = client
                 .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let rooms = data
@@ -2169,10 +2026,7 @@ async fn run_chat(
             }
             Ok(0)
         }
-        ChatSubcommand::Who {
-            room,
-            json: as_json,
-        } => {
+        ChatSubcommand::Who { room } => {
             let mut params = Map::new();
             params.insert("action".to_string(), json!("who"));
             if let Some(r) = room {
@@ -2182,10 +2036,7 @@ async fn run_chat(
                 .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let members = data
@@ -2221,23 +2072,20 @@ async fn run_chat(
         }
         ChatSubcommand::History {
             room,
+            room_flag,
             limit,
-            json: as_json,
         } => {
             let mut params = Map::new();
             params.insert("action".to_string(), json!("history"));
             params.insert("limit".to_string(), json!(limit));
-            if let Some(r) = room {
+            if let Some(r) = room_flag.or(room) {
                 params.insert("room".to_string(), json!(r));
             }
             let data = client
                 .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let msgs = data
@@ -2254,12 +2102,7 @@ async fn run_chat(
             }
             Ok(0)
         }
-        ChatSubcommand::Search {
-            query,
-            room,
-            from,
-            json: as_json,
-        } => {
+        ChatSubcommand::Search { query, room, from } => {
             let mut params = Map::new();
             params.insert("action".to_string(), json!("search"));
             params.insert("query".to_string(), json!(query));
@@ -2273,10 +2116,7 @@ async fn run_chat(
                 .call_exchange_optional_session(session_path, &url, &mut params, 30)
                 .await?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let msgs = data
@@ -2293,10 +2133,7 @@ async fn run_chat(
             }
             Ok(0)
         }
-        ChatSubcommand::Role {
-            assigned_role,
-            json: as_json,
-        } => {
+        ChatSubcommand::Role { assigned_role } => {
             let mut sess = require_exchange_session(session_path, &url)?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("set_role"));
@@ -2312,10 +2149,7 @@ async fn run_chat(
             sess.assigned_role = new_role.clone();
             let _ = save_exchange_session(session_path, &sess);
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let nick = data
@@ -2326,11 +2160,7 @@ async fn run_chat(
             println!("role for @{nick}: {role_str}");
             Ok(0)
         }
-        ChatSubcommand::Invite {
-            room,
-            nick,
-            json: as_json,
-        } => {
+        ChatSubcommand::Invite { room, nick } => {
             let mut sess = require_exchange_session(session_path, &url)?;
             let mut params = Map::new();
             params.insert("action".to_string(), json!("invite"));
@@ -2340,17 +2170,14 @@ async fn run_chat(
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let rname = data.get("name").and_then(Value::as_str).unwrap_or(&room);
             println!("invited @{nick} to #{rname}");
             Ok(0)
         }
-        ChatSubcommand::Leave { json: as_json } => {
+        ChatSubcommand::Leave => {
             let sess = require_exchange_session(session_path, &url)?;
             let res = client
                 .call_exchange(
@@ -2364,10 +2191,7 @@ async fn run_chat(
             clear_exchange_session(session_path);
             let data = res?;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-                );
+                print_json(&data)?;
                 return Ok(0);
             }
             let left = data
@@ -2470,6 +2294,7 @@ async fn wait_for_shutdown_signal() {
 async fn run_watch(
     client: &mut McpHttpClient,
     args: WatchArgs,
+    as_json: bool,
     session_ctx: &SessionContext,
 ) -> Result<i32, String> {
     let url = client.cfg.mcp_url.clone();
@@ -2481,12 +2306,7 @@ async fn run_watch(
     base_params.insert("action".to_string(), json!("poll"));
     base_params.insert("timeout_secs".to_string(), json!(args.timeout));
     if let Some(rooms_csv) = args.rooms.as_deref() {
-        let list: Vec<String> = rooms_csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let list = parse_rooms_csv(rooms_csv);
         if !list.is_empty() {
             base_params.insert("rooms".to_string(), json!(list));
         }
@@ -2558,7 +2378,7 @@ async fn run_watch(
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                if msgs.is_empty() && !args.quiet_empty && !args.json {
+                if msgs.is_empty() && !args.quiet_empty && !as_json {
                     let online = data
                         .get("online_count")
                         .and_then(Value::as_u64)
@@ -2569,7 +2389,7 @@ async fn run_watch(
                 }
 
                 for msg in &msgs {
-                    if args.json {
+                    if as_json {
                         let _ = writeln!(stdout, "{msg}");
                     } else {
                         let _ = writeln!(stdout, "{}", format_chat_message(msg));

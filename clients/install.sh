@@ -113,11 +113,6 @@ DL_PY
     fi
 }
 
-if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
-    echo "baremcp installer: missing downloader; install curl, wget, or python3" >&2
-    exit 1
-fi
-
 calc_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print tolower($1)}'
@@ -169,7 +164,7 @@ CHECKSUMS_URL="${BAREMCP_SHA256SUMS_URL:-https://github.com/$REPO/releases/lates
 mkdir -p "$INSTALL_DIR"
 tmp_bin="$(mktemp)"
 tmp_sums="$(mktemp)"
-tmp_target="$INSTALL_DIR/.baremcp.new.$$"
+tmp_target="$(mktemp "$INSTALL_DIR/.baremcp.new.XXXXXX")"
 trap 'rm -f "$tmp_bin" "$tmp_sums" "$tmp_target"' EXIT INT TERM
 
 download "$DOWNLOAD_URL" "$tmp_bin"
@@ -178,11 +173,12 @@ if [ -z "$EXPECTED_SHA256" ]; then
     if download "$CHECKSUMS_URL" "$tmp_sums" 2>/dev/null; then
         EXPECTED_SHA256="$(awk -v asset="$ASSET" '
             {
+                digest = tolower($1)
                 name = $2
                 sub(/^\*/, "", name)
                 sub(/^.*\//, "", name)
-                if (name == asset) {
-                    print tolower($1)
+                if (name == asset && digest ~ /^[0-9a-f]{64}$/) {
+                    print digest
                     exit
                 }
             }
@@ -258,6 +254,7 @@ if [ -n "${BAREMCP_URL:-}" ] || [ -n "${BAREMCP_TOKEN:-}" ]; then
     (
         umask 077
         tmp_env="$(mktemp "$env_dir/.client.env.XXXXXX")"
+        trap 'rm -f "$tmp_env"' EXIT INT TERM
         url_written=0
         token_written=0
         {

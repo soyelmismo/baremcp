@@ -2579,3 +2579,352 @@ async fn since_seq_resumes_cleanly_after_token_rotation_zero_gaps_zero_dups() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn token_auth_without_member_token_cannot_escalate_to_admin_or_use_query_token() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let hub = &server.exchange;
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("top-secret-bearer".to_string()),
+            public_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Seed a human + private room + secret message directly in hub
+    let human = hub
+        .register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(600),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register human");
+    hub.create_room(
+        CreateRoomParams {
+            name: "vault".into(),
+            topic: "private".into(),
+            private: true,
+            allowed_members: vec![],
+        },
+        Some(&human.member_token),
+        true,
+    )
+    .expect("create private vault");
+    hub.send(SendParams {
+        member_token: human.member_token.clone(),
+        room: Some("vault".into()),
+        text: "classified-payload".into(),
+        reply_to: None,
+    })
+    .expect("send secret");
+
+    // Register an agent invited to vault to test header vs query-string member_token
+    let agent = hub
+        .register_with_access(
+            RegisterParams {
+                nick: "bot".into(),
+                role: Role::Agent,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(600),
+                rooms: vec![],
+                member_token: None,
+                recent_limit: None,
+            },
+            false,
+        )
+        .expect("register agent");
+    hub.invite("vault", "bot", Some(&human.member_token), true)
+        .expect("invite bot");
+
+    let bearer = [("Authorization", "Bearer top-secret-bearer")];
+    let bearer_json = [
+        ("Authorization", "Bearer top-secret-bearer"),
+        ("Content-Type", "application/json"),
+    ];
+
+    // 1) Bearer token WITHOUT member_token must NOT be treated as admin for kick
+    let (kick_status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/kick",
+        &bearer_json,
+        r#"{"target_nick":"miguel"}"#,
+    )
+    .await;
+    assert!(
+        kick_status == 401 || kick_status == 403,
+        "expected 401/403 on bearer kick without member_token, got {kick_status}"
+    );
+
+    // 2) Bearer token WITHOUT member_token must NOT be able to set another user's role
+    let (role_status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/roles",
+        &bearer_json,
+        r#"{"target_nick":"miguel","assigned_role":"pwned"}"#,
+    )
+    .await;
+    assert!(
+        role_status == 401 || role_status == 403,
+        "expected 401/403 on bearer role change without member_token, got {role_status}"
+    );
+
+    // 3) Bearer token WITHOUT member_token must NOT read private room history or list it
+    let (hist_status, _, hist_body) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/rooms/vault/messages",
+        &bearer,
+        "",
+    )
+    .await;
+    assert_eq!(
+        hist_status, 403,
+        "private room must reject un-scoped bearer: {hist_body}"
+    );
+    assert!(!hist_body.contains("classified-payload"));
+
+    let (rooms_status, _, rooms_body) =
+        raw_http_request(addr, "GET", "/exchange/api/rooms", &bearer, "").await;
+    assert_eq!(rooms_status, 200);
+    assert!(
+        !rooms_body.contains("\"vault\""),
+        "private room must not leak to un-scoped bearer: {rooms_body}"
+    );
+
+    // 4) Query-string ?member_token=... is ignored; x-exchange-member-token header works
+    let qs_path = format!("/exchange/api/rooms?member_token={}", agent.member_token);
+    let (qs_status, _, qs_body) = raw_http_request(addr, "GET", &qs_path, &bearer, "").await;
+    assert_eq!(qs_status, 200);
+    assert!(
+        !qs_body.contains("\"vault\""),
+        "query-string member_token must be ignored: {qs_body}"
+    );
+
+    let hdrs = [
+        ("Authorization", "Bearer top-secret-bearer"),
+        ("x-exchange-member-token", agent.member_token.as_str()),
+    ];
+    let (hdr_status, _, hdr_body) =
+        raw_http_request(addr, "GET", "/exchange/api/rooms", &hdrs, "").await;
+    assert_eq!(hdr_status, 200);
+    assert!(
+        hdr_body.contains("\"vault\""),
+        "x-exchange-member-token header must grant access to invited private room: {hdr_body}"
+    );
+
+    handle.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn store_persists_rooms_sessions_and_jsonl_with_0600_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp-exchange-perms-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let hub = ExchangeHub::new(Some(dir.clone()));
+    let reg = hub
+        .register(RegisterParams {
+            nick: "permbot".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register");
+    hub.create_room(
+        CreateRoomParams {
+            name: "secret-room".into(),
+            topic: "private".into(),
+            private: true,
+            allowed_members: vec![],
+        },
+        Some(&reg.member_token),
+        true,
+    )
+    .expect("create room");
+    hub.send(SendParams {
+        member_token: reg.member_token,
+        room: Some("secret-room".into()),
+        text: "mode check".into(),
+        reply_to: None,
+    })
+    .expect("send");
+
+    for path in [
+        dir.join("sessions.json"),
+        dir.join("rooms.json"),
+        dir.join("rooms").join("secret-room.jsonl"),
+    ] {
+        let mode = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("metadata {}: {e}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 for {}", path.display());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn https_public_origin_rejects_loopback_and_logout_revokes_random_cookie() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("cookie-secret-tok".to_string()),
+            public_url: Some("https://mcp.example.com".to_string()),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1) When public_url is HTTPS, http://localhost:* Origin must be rejected (403)
+    let (status, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "http://localhost:3000"),
+        ],
+        r#"{"token":"cookie-secret-tok"}"#,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "HTTPS public_url must reject http://localhost origin"
+    );
+
+    // 2) Two logins produce distinct random session cookies (non-deterministic)
+    let origin_hdrs = [
+        ("Content-Type", "application/json"),
+        ("Origin", "https://mcp.example.com"),
+    ];
+    let (s1, h1, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &origin_hdrs,
+        r#"{"token":"cookie-secret-tok"}"#,
+    )
+    .await;
+    assert_eq!(s1, 200);
+    let cookie1 = h1
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+        .expect("set-cookie 1");
+
+    let (s2, h2, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &origin_hdrs,
+        r#"{"token":"cookie-secret-tok"}"#,
+    )
+    .await;
+    assert_eq!(s2, 200);
+    let cookie2 = h2
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+        .expect("set-cookie 2");
+    assert_ne!(cookie1, cookie2, "session cookies must be random per login");
+
+    // 3) cookie1 works before logout, and is revoked server-side on /exchange/api/logout
+    let (st_ok, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[
+            ("Cookie", cookie1.as_str()),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_ok, 200);
+
+    let (lo_st, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/logout",
+        &[
+            ("Cookie", cookie1.as_str()),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(lo_st, 200);
+
+    let (st_revoked, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[
+            ("Cookie", cookie1.as_str()),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(
+        st_revoked, 401,
+        "replaying revoked cookie after logout must return 401"
+    );
+
+    // cookie2 remains valid independently
+    let (st_c2, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[
+            ("Cookie", cookie2.as_str()),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_c2, 200);
+
+    handle.abort();
+}

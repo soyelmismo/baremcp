@@ -51,10 +51,6 @@ pub fn default_exchange_dir() -> PathBuf {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    atomic_write_mode(path, data, false)
-}
-
-fn atomic_write_mode(path: &Path, data: &[u8], mode_0600: bool) -> Result<(), String> {
     let mut tmp_name = path
         .file_name()
         .map(|n| n.to_os_string())
@@ -66,7 +62,7 @@ fn atomic_write_mode(path: &Path, data: &[u8], mode_0600: bool) -> Result<(), St
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        if mode_0600 {
+        {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -74,7 +70,7 @@ fn atomic_write_mode(path: &Path, data: &[u8], mode_0600: bool) -> Result<(), St
         file.write_all(data)?;
         file.sync_all()?;
         #[cfg(unix)]
-        if mode_0600 {
+        {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         }
@@ -243,7 +239,7 @@ pub fn save_sessions(dir: &Path, sessions: &[PersistedSession]) -> Result<(), St
     .map_err(|e| format!("failed to serialize sessions: {e}"))?;
 
     let final_path = dir.join("sessions.json");
-    atomic_write_mode(&final_path, payload.as_bytes(), true)
+    atomic_write(&final_path, payload.as_bytes())
 }
 
 pub fn append_message(dir: &Path, msg: &Message) -> Result<(), String> {
@@ -259,11 +255,22 @@ pub fn append_message(dir: &Path, msg: &Message) -> Result<(), String> {
     line.push('\n');
 
     let path = rooms_dir.join(format!("{}.jsonl", msg.room));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(&path)
         .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     file.write_all(line.as_bytes())
-        .map_err(|e| format!("failed to append '{}': {e}", path.display()))
+        .map_err(|e| format!("failed to append '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }

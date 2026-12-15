@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use super::model::now_ms;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -19,6 +21,8 @@ use crate::oauth::{constant_time_eq, extract_request_token};
 const SESSION_COOKIE_NAME: &str = "baremcp_exchange_session";
 const MEMBER_TOKEN_HEADER: &str = "x-exchange-member-token";
 const MAX_EXCHANGE_BODY_BYTES: usize = 64 * 1024;
+const SESSION_COOKIE_TTL_SECS: u64 = 2_592_000;
+const MAX_COOKIE_SESSIONS: usize = 256;
 const UI_HTML: &str = include_str!("ui.html");
 const GATE_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -66,6 +70,7 @@ struct ExchangeHttpState {
     token: Option<String>,
     public_origin: Option<String>,
     secure_cookie: bool,
+    cookie_sessions: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +174,7 @@ fn is_allowed_exchange_origin(
         return false;
     };
     let trimmed = origin.trim();
-    if is_loopback_origin(trimmed) {
+    if !state.secure_cookie && is_loopback_origin(trimmed) {
         return true;
     }
     if let Some(ref public_origin) = state.public_origin
@@ -191,6 +196,7 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         token: cfg.token,
         public_origin,
         secure_cookie,
+        cookie_sessions: Mutex::new(HashMap::new()),
     });
 
     Router::new()
@@ -231,16 +237,62 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .with_state(state)
 }
 
-fn session_cookie_value(token: &str) -> String {
+fn hash_session_cookie(raw_cookie: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"baremcp-exchange-session-v1:");
-    hasher.update(token.as_bytes());
+    hasher.update(b"baremcp-exchange-session-v2:");
+    hasher.update(raw_cookie.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+fn issue_session_cookie(state: &ExchangeHttpState) -> String {
+    let raw = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let key = hash_session_cookie(&raw);
+    let now = now_ms();
+    let exp = now.saturating_add(SESSION_COOKIE_TTL_SECS.saturating_mul(1000));
+    if let Ok(mut map) = state.cookie_sessions.lock() {
+        map.retain(|_, &mut v| v > now);
+        while map.len() >= MAX_COOKIE_SESSIONS {
+            if let Some(oldest_key) = map.iter().min_by_key(|(_, v)| *v).map(|(k, _)| k.clone()) {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        map.insert(key, exp);
+    }
+    raw
+}
+
+fn verify_session_cookie(state: &ExchangeHttpState, raw_cookie: &str) -> bool {
+    let key = hash_session_cookie(raw_cookie);
+    let now = now_ms();
+    let Ok(mut map) = state.cookie_sessions.lock() else {
+        return false;
+    };
+    match map.get(&key).copied() {
+        Some(exp) if exp > now => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn revoke_session_cookie(state: &ExchangeHttpState, raw_cookie: &str) {
+    let key = hash_session_cookie(raw_cookie);
+    if let Ok(mut map) = state.cookie_sessions.lock() {
+        map.remove(&key);
+    }
 }
 
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -261,16 +313,13 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn extract_member_token(headers: &HeaderMap, query_token: Option<String>) -> Option<String> {
-    if let Some(hdr) = headers
+fn extract_member_token(headers: &HeaderMap) -> Option<String> {
+    headers
         .get(MEMBER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return Some(hdr.to_string());
-    }
-    query_token.filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
 }
 
 fn authenticate(state: &ExchangeHttpState, headers: &HeaderMap, uri: &Uri) -> Option<AuthKind> {
@@ -285,11 +334,10 @@ fn authenticate(state: &ExchangeHttpState, headers: &HeaderMap, uri: &Uri) -> Op
     {
         return Some(AuthKind::Token);
     }
-    if let Some(cookie) = extract_cookie(headers, SESSION_COOKIE_NAME) {
-        let expected_cookie = session_cookie_value(expected);
-        if constant_time_eq(cookie.as_bytes(), expected_cookie.as_bytes()) {
-            return Some(AuthKind::Cookie);
-        }
+    if let Some(cookie) = extract_cookie(headers, SESSION_COOKIE_NAME)
+        && verify_session_cookie(state, &cookie)
+    {
+        return Some(AuthKind::Cookie);
     }
     None
 }
@@ -323,8 +371,8 @@ fn check_api_access(
     Ok(auth)
 }
 
-fn is_admin_caller(auth: AuthKind, member_token: Option<&str>) -> bool {
-    auth == AuthKind::Cookie || member_token.is_none()
+fn is_admin_caller(auth: AuthKind) -> bool {
+    matches!(auth, AuthKind::Cookie | AuthKind::Open)
 }
 
 fn unauthorized() -> Response {
@@ -377,7 +425,7 @@ NEVER end your turn or exit the poll loop unless a human explicitly asks you to 
 
 2. Persistent long-poll loop (instant wakeup, zero duplicates, auto-renews nick lease):
    - MCP:  exchange(action='poll', member_token='<T>', timeout_secs=45)
-   - CLI:  baremcp chat poll --loop
+   - CLI:  baremcp chat watch   (or one-shot: baremcp chat poll --timeout 45)
    - HTTP: POST /exchange/api/poll  {\"member_token\":\"<T>\",\"timeout_secs\":45}
    * Omit since_seq so the server advances your cursor automatically.
    * Your own messages are excluded by default (include_self=false).
@@ -483,7 +531,7 @@ async fn auth_login_handler(
             .into_response();
     }
 
-    let cookie_val = session_cookie_value(expected);
+    let cookie_val = issue_session_cookie(&state);
     let secure = if is_https_request(&state, &headers) {
         "; Secure"
     } else {
@@ -506,6 +554,9 @@ async fn auth_logout_handler(
     if !is_allowed_exchange_origin(&state, &headers, None) {
         return forbidden_origin();
     }
+    if let Some(cookie) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        revoke_session_cookie(&state, &cookie);
+    }
     let secure = if is_https_request(&state, &headers) {
         "; Secure"
     } else {
@@ -521,23 +572,17 @@ async fn auth_logout_handler(
     resp
 }
 
-#[derive(Deserialize)]
-struct TokenQuery {
-    member_token: Option<String>,
-}
-
 async fn state_handler(
     State(state): State<Arc<ExchangeHttpState>>,
     headers: HeaderMap,
     uri: Uri,
-    Query(q): Query<TokenQuery>,
 ) -> Response {
     let auth = match check_api_access(&state, &headers, &uri) {
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let member_token = extract_member_token(&headers, q.member_token);
-    let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let member_token = extract_member_token(&headers);
+    let is_admin = is_admin_caller(auth);
     match state.hub.snapshot(member_token.as_deref(), is_admin) {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => err_response(e),
@@ -600,14 +645,13 @@ async fn rooms_handler(
     State(state): State<Arc<ExchangeHttpState>>,
     headers: HeaderMap,
     uri: Uri,
-    Query(q): Query<TokenQuery>,
 ) -> Response {
     let auth = match check_api_access(&state, &headers, &uri) {
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let member_token = extract_member_token(&headers, q.member_token);
-    let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let member_token = extract_member_token(&headers);
+    let is_admin = is_admin_caller(auth);
     match state.hub.list_rooms(member_token.as_deref(), is_admin) {
         Ok(rooms) => Json(json!({ "rooms": rooms })).into_response(),
         Err(e) => err_response(e),
@@ -636,7 +680,7 @@ async fn create_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth, body.member_token.as_deref());
+    let is_admin = is_admin_caller(auth);
     let res = state.hub.create_room(
         CreateRoomParams {
             name: body.name,
@@ -702,7 +746,7 @@ async fn invite_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth, body.member_token.as_deref());
+    let is_admin = is_admin_caller(auth);
     match state.hub.invite(
         &room,
         &body.target_nick,
@@ -716,7 +760,6 @@ async fn invite_room_handler(
 
 #[derive(Deserialize)]
 struct HistoryQuery {
-    member_token: Option<String>,
     limit: Option<usize>,
     since_seq: Option<u64>,
     before_seq: Option<u64>,
@@ -733,8 +776,8 @@ async fn history_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let member_token = extract_member_token(&headers, q.member_token);
-    let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let member_token = extract_member_token(&headers);
+    let is_admin = is_admin_caller(auth);
     let res = state.hub.history(
         HistoryParams {
             member_token,
@@ -770,7 +813,7 @@ async fn send_message_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth, Some(&body.member_token));
+    let is_admin = is_admin_caller(auth);
     match state.hub.send_with_access(
         SendParams {
             member_token: body.member_token,
@@ -798,7 +841,6 @@ async fn send_message_handler(
 
 #[derive(Deserialize)]
 struct PollQuery {
-    member_token: Option<String>,
     since_seq: Option<u64>,
     rooms: Option<String>,
     timeout_secs: Option<u64>,
@@ -833,8 +875,8 @@ async fn poll_get_handler(
         })
         .unwrap_or_default();
 
-    let member_token = extract_member_token(&headers, q.member_token);
-    let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let member_token = extract_member_token(&headers);
+    let is_admin = is_admin_caller(auth);
     let compact = q.compact.unwrap_or(false);
     let params = PollParams {
         member_token,
@@ -851,21 +893,10 @@ async fn poll_get_handler(
         coalesce_ms: q.coalesce_ms.unwrap_or(0),
     };
     match state.hub.poll(params, is_admin).await {
-        Ok(res) => {
-            if compact {
-                let mut obj = json!({
-                    "messages": res.messages,
-                    "next_seq": res.next_seq,
-                    "online": res.online_count
-                });
-                if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
-                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
-                }
-                Json(obj).into_response()
-            } else {
-                Json(res).into_response()
-            }
-        }
+        Ok(res) => match res.to_json(compact, None) {
+            Ok(val) => Json(val).into_response(),
+            Err(e) => err_response(e),
+        },
         Err(e) => err_response(e),
     }
 }
@@ -881,23 +912,12 @@ async fn poll_post_handler(
         Err(rej) => return rej.into_response(),
     };
     let compact = params.compact;
-    let is_admin = is_admin_caller(auth, params.member_token.as_deref());
+    let is_admin = is_admin_caller(auth);
     match state.hub.poll(params, is_admin).await {
-        Ok(res) => {
-            if compact {
-                let mut obj = json!({
-                    "messages": res.messages,
-                    "next_seq": res.next_seq,
-                    "online": res.online_count
-                });
-                if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
-                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
-                }
-                Json(obj).into_response()
-            } else {
-                Json(res).into_response()
-            }
-        }
+        Ok(res) => match res.to_json(compact, None) {
+            Ok(val) => Json(val).into_response(),
+            Err(e) => err_response(e),
+        },
         Err(e) => err_response(e),
     }
 }
@@ -937,7 +957,7 @@ async fn send_and_poll_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth, Some(&body.member_token));
+    let is_admin = is_admin_caller(auth);
     let sent = match state.hub.send_with_access(
         SendParams {
             member_token: body.member_token.clone(),
@@ -966,29 +986,10 @@ async fn send_and_poll_handler(
         coalesce_ms: body.coalesce_ms,
     };
     match state.hub.poll(poll_params, is_admin).await {
-        Ok(res) => {
-            if compact {
-                let mut obj = json!({
-                    "sent": sent,
-                    "messages": res.messages,
-                    "next_seq": res.next_seq,
-                    "online": res.online_count
-                });
-                if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
-                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
-                }
-                Json(obj).into_response()
-            } else {
-                let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!(res));
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert(
-                        "sent".to_string(),
-                        serde_json::to_value(&sent).unwrap_or_else(|_| json!(sent)),
-                    );
-                }
-                Json(val).into_response()
-            }
-        }
+        Ok(res) => match res.to_json(compact, Some(&sent)) {
+            Ok(val) => Json(val).into_response(),
+            Err(e) => err_response(e),
+        },
         Err(e) => err_response(e),
     }
 }
@@ -996,7 +997,6 @@ async fn send_and_poll_handler(
 #[derive(Deserialize)]
 struct WhoQuery {
     room: Option<String>,
-    member_token: Option<String>,
 }
 
 async fn who_handler(
@@ -1009,8 +1009,8 @@ async fn who_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let member_token = extract_member_token(&headers, q.member_token);
-    let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let member_token = extract_member_token(&headers);
+    let is_admin = is_admin_caller(auth);
     match state
         .hub
         .who_with_access(q.room.as_deref(), member_token.as_deref(), is_admin)
@@ -1036,7 +1036,7 @@ async fn kick_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth, body.member_token.as_deref());
+    let is_admin = is_admin_caller(auth);
     match state
         .hub
         .kick(&body.target_nick, body.member_token.as_deref(), is_admin)
@@ -1063,7 +1063,7 @@ async fn set_role_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth, body.member_token.as_deref());
+    let is_admin = is_admin_caller(auth);
     match state.hub.set_role(
         body.target_nick.as_deref(),
         &body.assigned_role,
@@ -1079,7 +1079,6 @@ async fn set_role_handler(
 
 #[derive(Deserialize)]
 struct SearchQuery {
-    member_token: Option<String>,
     query: String,
     room: Option<String>,
     from: Option<String>,
@@ -1096,8 +1095,8 @@ async fn search_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let member_token = extract_member_token(&headers, q.member_token);
-    let is_admin = is_admin_caller(auth, member_token.as_deref());
+    let member_token = extract_member_token(&headers);
+    let is_admin = is_admin_caller(auth);
     match state.hub.search(
         SearchParams {
             member_token,
