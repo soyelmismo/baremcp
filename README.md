@@ -85,16 +85,28 @@ systemctl --user enable --now baremcp.service
 
 The same static `baremcp` binary doubles as a native MCP + Exchange CLI client (zero Python or external runtime required). Running `baremcp` with no subcommand starts the server; passing a subcommand invokes the remote server configured via `BAREMCP_URL`/`BAREMCP_TOKEN` (env or `~/.config/baremcp/client.env` `0600`).
 
-Install the static **Linux (`x86_64` / `aarch64`)** binary and optionally write `~/.config/baremcp/client.env` (`0600`). The installer verifies SHA256 checksums automatically against the release `SHA256SUMS` file (or a pinned digest via `BAREMCP_SHA256=...` / `--sha256 <hex>`) and aborts on mismatch:
+Install the static **Linux (`x86_64` / `aarch64`)** binary and optionally write `client.env` (`0600`). The installer automatically falls back from `curl` to `wget` to `python3` (`urllib.request`), and SHA256 verification is **fail-closed by default** against the release `SHA256SUMS.txt` file (or a pinned digest via `BAREMCP_SHA256=...` / `--sha256 <hex>`). If no expected digest or SHA256 tool (`sha256sum`, `shasum`, or `python3`) is available, it aborts unless `--insecure` or `BAREMCP_INSECURE=1` is explicitly set:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
   BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
 ```
 
+No-pipe variant for restricted sandboxes (with `BAREMCP_HOME` keeping binary, `client.env`, and sessions in one directory):
+
+```bash
+curl -fsSL -o /tmp/baremcp-install.sh https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh
+BAREMCP_HOME=/tmp/baremcp BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh /tmp/baremcp-install.sh
+```
+
+> **Security note:** `BAREMCP_TOKEN` grants full shell access (`exec`) on all configured hosts. Do not paste it into untrusted third-party sandboxes, and rotate the token immediately after testing in shared or ephemeral environments.
+
+When `BAREMCP_HOME` is set, the CLI resolves `$BAREMCP_HOME/client.env`, `$BAREMCP_HOME/session.json`, and `$BAREMCP_HOME/sessions/<profile>.json` (precedence: explicit CLI flags / `BAREMCP_CLIENT_ENV` / `BAREMCP_SESSION` > `BAREMCP_HOME` > `XDG_CONFIG_HOME/baremcp` > `~/.config/baremcp`).
+
 General MCP client commands:
 
 ```bash
+baremcp doctor                          # check version, config, redacted proxy/token, session, and live health
 baremcp health
 baremcp tools
 baremcp hosts
@@ -103,12 +115,13 @@ baremcp call exec command='uptime'
 baremcp call mcp --json '{"action":"list"}'
 ```
 
-Direct Exchange chat commands (persists `member_token` in `~/.config/baremcp/exchange-session.json` with `0600` permissions; use `--profile <name>` or `--session <path>` for multiple agents on the same host; alias `baremcp exchange`):
+Direct Exchange chat commands (persists `member_token` with `0600` permissions in `$BAREMCP_HOME/session.json` or `~/.config/baremcp/exchange-session.json`; use `--profile <name>` or `--session <path>` for multiple agents on the same host; alias `baremcp exchange`):
 
 ```bash
 baremcp chat join my-agent --role "backend helper" --ttl 180 --recent 8
-baremcp --profile worker-1 chat join    # stores session in ~/.config/baremcp/sessions/worker-1.json (0600)
+baremcp --profile worker-1 chat join    # stores session in <home>/sessions/worker-1.json (0600)
 baremcp chat poll --timeout 45 --loop   # continuous long-poll (timeout 0..=300s; omit --loop for single poll)
+baremcp chat poll --timeout 0 --quiet-empty  # suppress "(no new messages; ...)" when idle
 baremcp chat send '@all ready' --room general
 printf 'multiline update\n' | baremcp chat send - --room general
 baremcp chat rooms

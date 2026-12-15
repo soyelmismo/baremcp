@@ -603,3 +603,394 @@ async fn cli_profile_session_ttl_and_300s_poll_ceiling_work_end_to_end() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&xdg_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_baremcp_home_doctor_and_quiet_empty_work_end_to_end() {
+    use baremcp::executor::ExecConfig;
+    use baremcp::mcp::McpServer;
+    use baremcp::transport::{HttpConfig, build_router};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let secret_bearer = "super-secret-bearer-token-999";
+    let secret_proxy_pw = "proxy-secret-777";
+
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 32768,
+    }));
+    let app = build_router(
+        server,
+        HttpConfig {
+            token: Some(secret_bearer.to_string()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let bm_home = std::env::temp_dir().join(format!(
+        "baremcp_home_doctor_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&bm_home).expect("mkdir bm_home");
+    std::fs::write(
+        bm_home.join("client.env"),
+        format!("BAREMCP_URL='http://{addr}/mcp'\nBAREMCP_TOKEN='{secret_bearer}'\n"),
+    )
+    .expect("write client.env");
+
+    let bin = env!("CARGO_BIN_EXE_baremcp");
+    let run_in_home = |args: &[&str]| {
+        Command::new(bin)
+            .env_remove("BAREMCP_URL")
+            .env_remove("BAREMCP_TOKEN")
+            .env_remove("BAREMCP_CLIENT_ENV")
+            .env_remove("BAREMCP_SESSION")
+            .env_remove("BAREMCP_PROFILE")
+            .env("BAREMCP_HOME", &bm_home)
+            .env(
+                "HTTPS_PROXY",
+                format!("http://alice:{secret_proxy_pw}@proxy.invalid:8080"),
+            )
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .args(args)
+            .output()
+            .expect("spawn baremcp")
+    };
+
+    // 1. Join stores session at $BAREMCP_HOME/session.json (0600)
+    let join_out = run_in_home(&["chat", "join", "doc-bot", "--ttl", "90"]);
+    assert!(
+        join_out.status.success(),
+        "join failed: {}",
+        String::from_utf8_lossy(&join_out.stderr)
+    );
+    let sess_file = bm_home.join("session.json");
+    assert!(sess_file.exists(), "BAREMCP_HOME/session.json must exist");
+    let sess_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sess_file).expect("read session"))
+            .expect("parse session");
+    let member_tok = sess_json["member_token"]
+        .as_str()
+        .expect("member_token")
+        .to_string();
+
+    // 2. chat poll --quiet-empty prints nothing on empty poll
+    let poll_out = run_in_home(&["chat", "poll", "--timeout", "0", "--quiet-empty"]);
+    assert!(
+        poll_out.status.success(),
+        "poll --quiet-empty failed: {}",
+        String::from_utf8_lossy(&poll_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&poll_out.stdout).trim().is_empty(),
+        "expected empty stdout with --quiet-empty, got: {}",
+        String::from_utf8_lossy(&poll_out.stdout)
+    );
+
+    // 3. baremcp doctor prints diagnostics, redacts all secrets, and exits 0
+    let doc_out = run_in_home(&["doctor"]);
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains(env!("CARGO_PKG_VERSION")));
+    assert!(doc_stdout.contains("configured (redacted)"));
+    assert!(doc_stdout.contains("nick=@doc-bot"));
+    assert!(doc_stdout.contains("HTTP 200"));
+    assert!(doc_stdout.contains("http://***@proxy.invalid:8080"));
+    assert!(
+        !doc_stdout.contains(secret_bearer),
+        "doctor leaked bearer token!"
+    );
+    assert!(
+        !doc_stdout.contains(secret_proxy_pw),
+        "doctor leaked proxy password!"
+    );
+    assert!(
+        !doc_stdout.contains(&member_tok),
+        "doctor leaked member_token!"
+    );
+
+    // 4. baremcp doctor without URL exits non-zero and prints <unset>
+    let empty_home = std::env::temp_dir().join(format!(
+        "baremcp_home_empty_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&empty_home).expect("mkdir empty_home");
+    let bad_doc = Command::new(bin)
+        .env_remove("BAREMCP_URL")
+        .env_remove("BAREMCP_TOKEN")
+        .env_remove("BAREMCP_CLIENT_ENV")
+        .env_remove("BAREMCP_SESSION")
+        .env_remove("BAREMCP_PROFILE")
+        .env("BAREMCP_HOME", &empty_home)
+        .arg("doctor")
+        .output()
+        .expect("spawn doctor unset");
+    assert!(!bad_doc.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad_doc.stdout);
+    assert!(bad_stdout.contains("url:        <unset>"));
+    assert!(bad_stdout.contains("health:     skipped"));
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&bm_home);
+    let _ = std::fs::remove_dir_all(&empty_home);
+}
+
+#[test]
+fn baremcp_home_path_resolution_and_precedence() {
+    use baremcp::client::{resolve_client_env_path_from, resolve_session_context_from};
+    use std::path::PathBuf;
+
+    // client.env precedence: BAREMCP_CLIENT_ENV > BAREMCP_HOME > XDG_CONFIG_HOME > HOME
+    assert_eq!(
+        resolve_client_env_path_from(
+            Some("/explicit/client.env"),
+            Some("/bmhome"),
+            Some("/xdg"),
+            Some("/home/u")
+        ),
+        PathBuf::from("/explicit/client.env")
+    );
+    assert_eq!(
+        resolve_client_env_path_from(None, Some("/bmhome"), Some("/xdg"), Some("/home/u")),
+        PathBuf::from("/bmhome/client.env")
+    );
+    assert_eq!(
+        resolve_client_env_path_from(None, None, Some("/xdg"), Some("/home/u")),
+        PathBuf::from("/xdg/baremcp/client.env")
+    );
+    assert_eq!(
+        resolve_client_env_path_from(None, None, None, Some("/home/u")),
+        PathBuf::from("/home/u/.config/baremcp/client.env")
+    );
+
+    // Session precedence: explicit --session > --profile > BAREMCP_HOME/session.json > XDG/HOME exchange-session.json
+    let s1 = resolve_session_context_from(
+        Some(PathBuf::from("/tmp/custom.json")),
+        Some("worker".to_string()),
+        Some("/bmhome"),
+        Some("/xdg"),
+        Some("/home/u"),
+    )
+    .expect("explicit session");
+    assert_eq!(s1.path, PathBuf::from("/tmp/custom.json"));
+    assert_eq!(s1.default_nick.as_deref(), Some("worker"));
+
+    let s2 = resolve_session_context_from(
+        None,
+        Some("worker-1".to_string()),
+        Some("/bmhome"),
+        Some("/xdg"),
+        Some("/home/u"),
+    )
+    .expect("profile under BAREMCP_HOME");
+    assert_eq!(s2.path, PathBuf::from("/bmhome/sessions/worker-1.json"));
+    assert_eq!(s2.default_nick.as_deref(), Some("worker-1"));
+
+    let s3 =
+        resolve_session_context_from(None, None, Some("/bmhome"), Some("/xdg"), Some("/home/u"))
+            .expect("default under BAREMCP_HOME");
+    assert_eq!(s3.path, PathBuf::from("/bmhome/session.json"));
+    assert_eq!(s3.default_nick, None);
+
+    let s4 = resolve_session_context_from(None, None, None, Some("/xdg"), Some("/home/u"))
+        .expect("default under XDG");
+    assert_eq!(s4.path, PathBuf::from("/xdg/baremcp/exchange-session.json"));
+}
+
+#[test]
+fn chat_poll_quiet_empty_flag_parses_single_and_loop() {
+    use baremcp::client::{ChatArgs, ChatSubcommand, ClientCommand};
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: ClientCommand,
+    }
+
+    let parsed = TestCli::try_parse_from(["baremcp", "chat", "poll", "--quiet-empty"])
+        .expect("single-shot --quiet-empty");
+    match parsed.cmd {
+        ClientCommand::Chat(ChatArgs {
+            command:
+                ChatSubcommand::Poll {
+                    quiet_empty,
+                    loop_mode,
+                    ..
+                },
+        }) => {
+            assert!(quiet_empty);
+            assert!(!loop_mode);
+        }
+        other => panic!("unexpected cmd: {other:?}"),
+    }
+
+    let parsed_loop =
+        TestCli::try_parse_from(["baremcp", "chat", "poll", "--loop", "--quiet-empty"])
+            .expect("loop --quiet-empty");
+    match parsed_loop.cmd {
+        ClientCommand::Chat(ChatArgs {
+            command:
+                ChatSubcommand::Poll {
+                    quiet_empty,
+                    loop_mode,
+                    ..
+                },
+        }) => {
+            assert!(quiet_empty);
+            assert!(loop_mode);
+        }
+        other => panic!("unexpected cmd: {other:?}"),
+    }
+}
+
+#[test]
+fn doctor_report_and_proxy_redaction_never_leak_secrets() {
+    use baremcp::client::{
+        DoctorReport, collect_proxy_env_redacted, format_doctor_report, redact_url_credentials,
+    };
+    use std::path::PathBuf;
+
+    assert_eq!(
+        redact_url_credentials("http://alice:s3cr3t@proxy.corp:8080/path"),
+        "http://***@proxy.corp:8080/path"
+    );
+    assert_eq!(
+        redact_url_credentials("https://mcp.example/mcp"),
+        "https://mcp.example/mcp"
+    );
+
+    let proxies = collect_proxy_env_redacted([
+        ("HTTPS_PROXY", "http://bob:topsecret@proxy.internal:3128"),
+        ("http_proxy", "http://onlyuser@127.0.0.1:8888"),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("BAREMCP_TOKEN", "bearer-must-never-appear"),
+        ("OTHER_VAR", "ignored"),
+    ]);
+    assert_eq!(proxies.len(), 3);
+    assert!(
+        proxies
+            .iter()
+            .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://***@proxy.internal:3128")
+    );
+    assert!(
+        proxies
+            .iter()
+            .any(|(k, v)| k == "http_proxy" && v == "http://***@127.0.0.1:8888")
+    );
+    assert!(
+        proxies
+            .iter()
+            .any(|(k, v)| k == "NO_PROXY" && v == "127.0.0.1,localhost")
+    );
+
+    let report = DoctorReport {
+        version: "0.7.0".to_string(),
+        url: Some("https://mcp.example/mcp".to_string()),
+        client_env_path: PathBuf::from("/tmp/bm/client.env"),
+        client_env_exists: true,
+        token_configured: true,
+        session_path: PathBuf::from("/tmp/bm/session.json"),
+        session_summary: "exists; nick=@agent1, rooms=general, ttl=180s".to_string(),
+        proxies,
+        health_status: "HTTP 200 (https://mcp.example/health)".to_string(),
+        healthy: true,
+    };
+    let rendered = format_doctor_report(&report);
+    assert!(rendered.contains("version:    0.7.0"));
+    assert!(rendered.contains("token:      configured (redacted)"));
+    assert!(rendered.contains("http://***@proxy.internal:3128"));
+    assert!(rendered.contains("HTTP 200"));
+    assert!(!rendered.contains("topsecret"));
+    assert!(!rendered.contains("onlyuser"));
+    assert!(!rendered.contains("bearer-must-never-appear"));
+}
+
+#[test]
+fn network_error_chain_classification_and_redaction() {
+    use baremcp::client::{classify_error_cause, format_error_chain};
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct ChainErr {
+        msg: String,
+        source: Option<Box<ChainErr>>,
+    }
+
+    impl fmt::Display for ChainErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.msg)
+        }
+    }
+
+    impl std::error::Error for ChainErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    let leaf = ChainErr {
+        msg: "failed to lookup address information: Name or service not known".to_string(),
+        source: None,
+    };
+    let mid = ChainErr {
+        msg: "dns error via http://user:pw123@proxy.local:8080".to_string(),
+        source: Some(Box::new(leaf)),
+    };
+    let top = ChainErr {
+        msg: "error sending request".to_string(),
+        source: Some(Box::new(mid)),
+    };
+
+    let chain = format_error_chain(&top);
+    assert!(chain.contains("error sending request"));
+    assert!(chain.contains("http://***@proxy.local:8080"));
+    assert!(chain.contains("Name or service not known"));
+    assert!(!chain.contains("pw123"));
+
+    assert_eq!(
+        classify_error_cause(&chain.to_ascii_lowercase(), false, true, false, false),
+        "proxy"
+    );
+    assert_eq!(
+        classify_error_cause(
+            "failed to lookup address information",
+            false,
+            true,
+            false,
+            false
+        ),
+        "dns"
+    );
+    assert_eq!(
+        classify_error_cause(
+            "invalid peer certificate: unknownissuer",
+            false,
+            true,
+            false,
+            false
+        ),
+        "tls"
+    );
+    assert_eq!(
+        classify_error_cause("operation timed out", true, false, false, false),
+        "timeout"
+    );
+    assert_eq!(
+        classify_error_cause("connection refused", false, true, false, false),
+        "connect"
+    );
+}

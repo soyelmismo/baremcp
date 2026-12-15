@@ -5,19 +5,47 @@
 #   curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
 #     BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
 #
-# Checksum verification:
-#   Pass --sha256 <hex> or BAREMCP_SHA256=<hex>, or let the installer verify against
-#   the release SHA256SUMS.txt file when published (aborts on mismatch).
+# No-pipe variant (for restricted sandboxes):
+#   curl -fsSL -o /tmp/baremcp-install.sh https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh
+#   BAREMCP_HOME=/tmp/baremcp BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh /tmp/baremcp-install.sh
 #
-# Optional overrides: INSTALL_DIR, CONFIG_DIR, BAREMCP_CLIENT_ENV, BAREMCP_DOWNLOAD_URL,
-#                     BAREMCP_SHA256SUMS_URL, BAREMCP_SHA256, BAREMCP_REPO.
+# Checksum verification (fail-closed by default):
+#   Pass --sha256 <hex> or BAREMCP_SHA256=<hex>, or let the installer verify against
+#   the release SHA256SUMS.txt file. Aborts if no expected digest or SHA256 tool is
+#   available unless --insecure or BAREMCP_INSECURE=1 is explicitly set.
+#
+# Optional overrides: BAREMCP_HOME, INSTALL_DIR, CONFIG_DIR, BAREMCP_CLIENT_ENV,
+#                     BAREMCP_DOWNLOAD_URL, BAREMCP_SHA256SUMS_URL, BAREMCP_SHA256,
+#                     BAREMCP_INSECURE, BAREMCP_REPO.
 set -eu
 
-INSTALL_DIR="${INSTALL_DIR:-${HOME:-/tmp}/.local/bin}"
-CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/baremcp}"
+CUSTOM_INSTALL_DIR=0
+CUSTOM_CONFIG_DIR=0
+CUSTOM_CLIENT_ENV=0
+HAS_BAREMCP_HOME=0
+
+if [ -n "${INSTALL_DIR:-}" ]; then
+    CUSTOM_INSTALL_DIR=1
+fi
+if [ -n "${CONFIG_DIR:-}" ]; then
+    CUSTOM_CONFIG_DIR=1
+fi
+if [ -n "${BAREMCP_CLIENT_ENV:-}" ]; then
+    CUSTOM_CLIENT_ENV=1
+fi
+if [ -n "${BAREMCP_HOME:-}" ]; then
+    HAS_BAREMCP_HOME=1
+    INSTALL_DIR="${INSTALL_DIR:-$BAREMCP_HOME/bin}"
+    CONFIG_DIR="${CONFIG_DIR:-$BAREMCP_HOME}"
+else
+    INSTALL_DIR="${INSTALL_DIR:-${HOME:-/tmp}/.local/bin}"
+    CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/baremcp}"
+fi
+
 ENV_FILE="${BAREMCP_CLIENT_ENV:-$CONFIG_DIR/client.env}"
 REPO="${BAREMCP_REPO:-soyelmismo/baremcp}"
 EXPECTED_SHA256="${BAREMCP_SHA256:-}"
+INSECURE="${BAREMCP_INSECURE:-0}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -33,9 +61,15 @@ while [ $# -gt 0 ]; do
             EXPECTED_SHA256="${1#--sha256=}"
             shift
             ;;
+        --insecure)
+            INSECURE=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: install.sh [--sha256 <hex>]"
+            echo "Usage: install.sh [--sha256 <hex>] [--insecure]"
             echo "Installs the static Linux (x86_64/aarch64) baremcp binary to \$INSTALL_DIR/baremcp."
+            echo "Set BAREMCP_HOME to install binary and config under one directory."
+            echo "SHA256 verification is fail-closed by default; pass --insecure or BAREMCP_INSECURE=1 to override."
             exit 0
             ;;
         *)
@@ -52,19 +86,53 @@ need() {
     }
 }
 
-need curl
 need install
 need mktemp
 need uname
+
+download() {
+    url="$1"
+    dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dest"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$dest" "$url"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$url" "$dest" <<'DL_PY'
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "baremcp-installer"})
+with urllib.request.urlopen(req, timeout=60) as resp, open(sys.argv[2], "wb") as out:
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        out.write(chunk)
+DL_PY
+    else
+        echo "baremcp installer: missing downloader; install curl, wget, or python3" >&2
+        return 127
+    fi
+}
+
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    echo "baremcp installer: missing downloader; install curl, wget, or python3" >&2
+    exit 1
+fi
 
 calc_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print tolower($1)}'
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print tolower($1)}'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest().lower())' "$1"
     else
-        echo "baremcp installer: missing sha256sum or shasum for SHA256 verification" >&2
-        exit 1
+        return 1
     fi
 }
 
@@ -104,10 +172,10 @@ tmp_bin="$(mktemp)"
 tmp_sums="$(mktemp)"
 trap 'rm -f "$tmp_bin" "$tmp_sums"' EXIT INT TERM
 
-curl -fsSL "$DOWNLOAD_URL" -o "$tmp_bin"
+download "$DOWNLOAD_URL" "$tmp_bin"
 
 if [ -z "$EXPECTED_SHA256" ]; then
-    if curl -fsSL "$CHECKSUMS_URL" -o "$tmp_sums" 2>/dev/null; then
+    if download "$CHECKSUMS_URL" "$tmp_sums" 2>/dev/null; then
         EXPECTED_SHA256="$(awk -v asset="$ASSET" '
             {
                 name = $2
@@ -122,16 +190,33 @@ if [ -z "$EXPECTED_SHA256" ]; then
     fi
 fi
 
-if [ -n "$EXPECTED_SHA256" ]; then
-    expected_norm="$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')"
-    actual_sha="$(calc_sha256 "$tmp_bin")"
-    if [ "$actual_sha" != "$expected_norm" ]; then
-        echo "baremcp installer: SHA256 mismatch for $ASSET" >&2
-        echo "  expected: $expected_norm" >&2
-        echo "  actual:   $actual_sha" >&2
+if [ -z "$EXPECTED_SHA256" ]; then
+    if [ "$INSECURE" = "1" ]; then
+        echo "WARNING: skipping SHA256 verification (could not obtain expected digest for $ASSET from $CHECKSUMS_URL; --insecure / BAREMCP_INSECURE=1 set)" >&2
+    else
+        echo "baremcp installer: SHA256 verification failed — could not obtain expected digest for $ASSET from $CHECKSUMS_URL" >&2
+        echo "  Pass --sha256 <hex> / BAREMCP_SHA256=<hex>, or explicitly override with --insecure or BAREMCP_INSECURE=1." >&2
         exit 1
     fi
-    echo "Verified SHA256: $actual_sha"
+else
+    expected_norm="$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')"
+    if actual_sha="$(calc_sha256 "$tmp_bin")"; then
+        if [ "$actual_sha" != "$expected_norm" ]; then
+            echo "baremcp installer: SHA256 mismatch for $ASSET" >&2
+            echo "  expected: $expected_norm" >&2
+            echo "  actual:   $actual_sha" >&2
+            exit 1
+        fi
+        echo "Verified SHA256: $actual_sha"
+    else
+        if [ "$INSECURE" = "1" ]; then
+            echo "WARNING: skipping SHA256 verification (no sha256sum, shasum, or python3 available; --insecure / BAREMCP_INSECURE=1 set)" >&2
+        else
+            echo "baremcp installer: SHA256 verification failed — missing sha256sum, shasum, and python3" >&2
+            echo "  Install one of those tools, or explicitly override with --insecure or BAREMCP_INSECURE=1." >&2
+            exit 1
+        fi
+    fi
 fi
 
 install -m 755 "$tmp_bin" "$INSTALL_DIR/baremcp"
@@ -163,4 +248,24 @@ else
 fi
 
 echo "Installed: $INSTALL_DIR/baremcp ($ASSET)"
-echo "Try: baremcp health && baremcp tools"
+
+NEED_PATH_EXPORT=0
+case ":${PATH:-}:" in
+    *":$INSTALL_DIR:"*) ;;
+    *) NEED_PATH_EXPORT=1 ;;
+esac
+
+if [ "$HAS_BAREMCP_HOME" = "1" ] || [ "$CUSTOM_INSTALL_DIR" = "1" ] || [ "$CUSTOM_CONFIG_DIR" = "1" ] || [ "$CUSTOM_CLIENT_ENV" = "1" ] || [ "$NEED_PATH_EXPORT" = "1" ]; then
+    echo "Session exports (copy-paste into your shell):"
+    if [ "$NEED_PATH_EXPORT" = "1" ] || [ "$CUSTOM_INSTALL_DIR" = "1" ] || [ "$HAS_BAREMCP_HOME" = "1" ]; then
+        printf "  export PATH='%s':\"\$PATH\"\n" "$(sh_quote "$INSTALL_DIR")"
+    fi
+    if [ "$HAS_BAREMCP_HOME" = "1" ]; then
+        printf "  export BAREMCP_HOME='%s'\n" "$(sh_quote "$BAREMCP_HOME")"
+    fi
+    if [ "$CUSTOM_CLIENT_ENV" = "1" ] || { [ "$CUSTOM_CONFIG_DIR" = "1" ] && [ "$HAS_BAREMCP_HOME" = "0" ]; }; then
+        printf "  export BAREMCP_CLIENT_ENV='%s'\n" "$(sh_quote "$ENV_FILE")"
+    fi
+fi
+
+echo "Try: baremcp doctor && baremcp tools"

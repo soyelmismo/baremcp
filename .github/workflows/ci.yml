@@ -221,20 +221,27 @@ jobs:
             echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.cross_cc }}"
             echo "CC_${{ matrix.target }}=${{ matrix.cross_cc }}"
           } >> "$GITHUB_ENV"
-      - name: Sync crate version with release tag
+      - name: Verify Cargo.toml version matches release tag
+        env:
+          TAG: ${{ needs.prepare-version.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ needs.prepare-version.outputs.tag }}"
-          VERSION="${VERSION#v}"
-          if [ -z "$VERSION" ]; then
-            echo "release tag is empty" >&2
-            exit 1
-          fi
-          sed -i.bak -E "s/^version = \"[^\"]+\"/version = \"$VERSION\"/" Cargo.toml
-          rm -f Cargo.toml.bak
-          cargo update -p baremcp
-          cargo metadata --no-deps --format-version 1 >/dev/null
+          python3 - <<'PY'
+          import os, sys, tomllib
+          tag = os.environ.get("TAG", "").strip()
+          expected = tag[1:] if tag.startswith("v") else tag
+          if not expected:
+              sys.exit("ERROR: release tag is empty")
+          with open("Cargo.toml", "rb") as f:
+              actual = tomllib.load(f)["package"]["version"]
+          if actual != expected:
+              sys.exit(
+                  f"ERROR: Cargo.toml version ({actual}) does not match release tag ({tag} -> {expected}). "
+                  "Bump Cargo.toml and Cargo.lock before releasing."
+              )
+          print(f"Verified Cargo.toml version == {actual} (tag {tag})")
+          PY
       - name: Build release binary
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -267,6 +274,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - name: Verify Cargo.toml version matches release tag
+        env:
+          TAG: ${{ needs.prepare-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys, tomllib
+          tag = os.environ.get("TAG", "").strip()
+          expected = tag[1:] if tag.startswith("v") else tag
+          if not expected:
+              sys.exit("ERROR: release tag is empty")
+          with open("Cargo.toml", "rb") as f:
+              actual = tomllib.load(f)["package"]["version"]
+          if actual != expected:
+              sys.exit(
+                  f"ERROR: Cargo.toml version ({actual}) does not match release tag ({tag} -> {expected}). "
+                  "Bump Cargo.toml and Cargo.lock before releasing."
+              )
+          print(f"Verified Cargo.toml version == {actual} (tag {tag})")
+          PY
       - name: Download all release binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

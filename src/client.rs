@@ -17,6 +17,8 @@ const USER_AGENT: &str = concat!("baremcp/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Subcommand)]
 pub enum ClientCommand {
+    /// Print client diagnostics (version, config, redacted proxy/token, session, live health)
+    Doctor,
     /// Check server health (GET <base>/health)
     Health,
     /// List tools exposed by the remote MCP server
@@ -118,6 +120,9 @@ pub enum ChatSubcommand {
         /// Poll continuously until interrupted
         #[arg(long = "loop")]
         loop_mode: bool,
+        /// Suppress output when poll returns no new messages
+        #[arg(long)]
+        quiet_empty: bool,
         /// Output raw JSON
         #[arg(long)]
         json: bool,
@@ -240,31 +245,67 @@ pub fn is_invalid_member_token_error(err: &str) -> bool {
         || lower.contains("unknown member_token")
 }
 
-pub fn config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
+fn non_empty_str(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub fn config_dir_from(
+    baremcp_home: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(bm_home) = non_empty_str(baremcp_home) {
+        return PathBuf::from(bm_home);
+    }
+    if let Some(xdg) = non_empty_str(xdg_config_home) {
         return PathBuf::from(xdg).join("baremcp");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config").join("baremcp");
+    if let Some(h) = non_empty_str(home) {
+        return PathBuf::from(h).join(".config").join("baremcp");
     }
     std::env::temp_dir().join("baremcp")
 }
 
-pub fn client_env_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("BAREMCP_CLIENT_ENV")
-        && !explicit.trim().is_empty()
-    {
+pub fn config_dir() -> PathBuf {
+    let bm_home = std::env::var("BAREMCP_HOME").ok();
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    config_dir_from(bm_home.as_deref(), xdg.as_deref(), home.as_deref())
+}
+
+pub fn resolve_client_env_path_from(
+    explicit_client_env: Option<&str>,
+    baremcp_home: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(explicit) = non_empty_str(explicit_client_env) {
         return PathBuf::from(explicit);
     }
-    config_dir().join("client.env")
+    config_dir_from(baremcp_home, xdg_config_home, home).join("client.env")
+}
+
+pub fn client_env_path() -> PathBuf {
+    let explicit = std::env::var("BAREMCP_CLIENT_ENV").ok();
+    let bm_home = std::env::var("BAREMCP_HOME").ok();
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_client_env_path_from(
+        explicit.as_deref(),
+        bm_home.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
 }
 
 pub fn exchange_session_path() -> PathBuf {
-    config_dir().join("exchange-session.json")
+    let bm_home = std::env::var("BAREMCP_HOME").ok();
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    if let Some(h) = non_empty_str(bm_home.as_deref()) {
+        return PathBuf::from(h).join("session.json");
+    }
+    config_dir_from(None, xdg.as_deref(), home.as_deref()).join("exchange-session.json")
 }
 
 fn validate_profile_name(raw: &str) -> Result<String, String> {
@@ -284,9 +325,12 @@ fn validate_profile_name(raw: &str) -> Result<String, String> {
     Ok(norm)
 }
 
-pub fn resolve_session_context(
+pub fn resolve_session_context_from(
     session_override: Option<PathBuf>,
     profile_override: Option<String>,
+    baremcp_home: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
 ) -> Result<SessionContext, String> {
     let profile = match profile_override.filter(|s| !s.trim().is_empty()) {
         Some(raw) => Some(validate_profile_name(&raw)?),
@@ -298,15 +342,223 @@ pub fn resolve_session_context(
     let path = if let Some(p) = explicit_session {
         p
     } else if let Some(ref prof) = profile {
-        config_dir().join("sessions").join(format!("{prof}.json"))
+        config_dir_from(baremcp_home, xdg_config_home, home)
+            .join("sessions")
+            .join(format!("{prof}.json"))
+    } else if let Some(bm_home) = non_empty_str(baremcp_home) {
+        PathBuf::from(bm_home).join("session.json")
     } else {
-        exchange_session_path()
+        config_dir_from(None, xdg_config_home, home).join("exchange-session.json")
     };
 
     Ok(SessionContext {
         path,
         default_nick: profile,
     })
+}
+
+pub fn resolve_session_context(
+    session_override: Option<PathBuf>,
+    profile_override: Option<String>,
+) -> Result<SessionContext, String> {
+    let bm_home = std::env::var("BAREMCP_HOME").ok();
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_session_context_from(
+        session_override,
+        profile_override,
+        bm_home.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
+}
+
+pub fn redact_url_credentials(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | ',' | ')' | ']' | '"' | '\''
+                )
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        let msg = redact_url_credentials(e.to_string().trim());
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        current = e.source();
+    }
+    parts.join(": ")
+}
+
+pub fn classify_error_cause(
+    chain_lower: &str,
+    is_timeout: bool,
+    is_connect: bool,
+    is_redirect: bool,
+    is_body_or_decode: bool,
+) -> &'static str {
+    if is_timeout || chain_lower.contains("timed out") || chain_lower.contains("timeout") {
+        "timeout"
+    } else if chain_lower.contains("proxy") {
+        "proxy"
+    } else if chain_lower.contains("dns")
+        || chain_lower.contains("failed to lookup")
+        || chain_lower.contains("name or service not known")
+        || chain_lower.contains("nodename")
+        || chain_lower.contains("temporary failure in name resolution")
+    {
+        "dns"
+    } else if chain_lower.contains("tls")
+        || chain_lower.contains("ssl")
+        || chain_lower.contains("certificate")
+        || chain_lower.contains("rustls")
+        || chain_lower.contains("handshake")
+    {
+        "tls"
+    } else if is_connect
+        || chain_lower.contains("connection refused")
+        || chain_lower.contains("connection reset")
+        || chain_lower.contains("connect")
+    {
+        "connect"
+    } else if is_redirect {
+        "redirect"
+    } else if is_body_or_decode {
+        "response-body"
+    } else {
+        "network"
+    }
+}
+
+pub fn format_reqwest_error(url: &str, err: &reqwest::Error) -> String {
+    let chain = format_error_chain(err);
+    let lower = chain.to_ascii_lowercase();
+    let kind = classify_error_cause(
+        &lower,
+        err.is_timeout(),
+        err.is_connect(),
+        err.is_redirect(),
+        err.is_body() || err.is_decode(),
+    );
+    let safe_url = redact_url_credentials(url);
+    format!("HTTP request to {safe_url} failed [{kind}]: {chain}")
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    pub version: String,
+    pub url: Option<String>,
+    pub client_env_path: PathBuf,
+    pub client_env_exists: bool,
+    pub token_configured: bool,
+    pub session_path: PathBuf,
+    pub session_summary: String,
+    pub proxies: Vec<(String, String)>,
+    pub health_status: String,
+    pub healthy: bool,
+}
+
+pub fn collect_proxy_env_redacted<I, K, V>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut out: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let ks = k.as_ref();
+            let vs = v.as_ref().trim();
+            if vs.is_empty() {
+                return None;
+            }
+            if matches!(
+                ks.to_ascii_uppercase().as_str(),
+                "HTTPS_PROXY" | "HTTP_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            ) {
+                Some((ks.to_string(), redact_url_credentials(vs)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("version:    {}", report.version));
+    lines.push(format!(
+        "url:        {}",
+        report
+            .url
+            .as_deref()
+            .map(redact_url_credentials)
+            .unwrap_or_else(|| "<unset>".to_string())
+    ));
+    lines.push(format!(
+        "client_env: {} ({})",
+        report.client_env_path.display(),
+        if report.client_env_exists {
+            "exists"
+        } else {
+            "missing"
+        }
+    ));
+    lines.push(format!(
+        "token:      {}",
+        if report.token_configured {
+            "configured (redacted)"
+        } else {
+            "missing"
+        }
+    ));
+    lines.push(format!(
+        "session:    {} ({})",
+        report.session_path.display(),
+        report.session_summary
+    ));
+    if report.proxies.is_empty() {
+        lines.push("proxy:      none".to_string());
+    } else {
+        let joined = report
+            .proxies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("proxy:      {joined}"));
+    }
+    lines.push(format!("health:     {}", report.health_status));
+    lines.join(
+        "
+",
+    )
 }
 
 pub fn parse_env_file(contents: &str) -> BTreeMap<String, String> {
@@ -521,7 +773,7 @@ impl McpHttpClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("HTTP request to {url} failed: {e}"))?;
+            .map_err(|e| format_reqwest_error(url, &e))?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
         for (k, v) in resp.headers() {
@@ -532,7 +784,7 @@ impl McpHttpClient {
         let body_text = resp
             .text()
             .await
-            .map_err(|e| format!("failed to read HTTP response from {url}: {e}"))?;
+            .map_err(|e| format_reqwest_error(url, &e))?;
 
         Ok(HttpReply {
             status,
@@ -934,6 +1186,107 @@ fn require_exchange_session(path: &Path, url: &str) -> Result<ExchangeSession, S
     })
 }
 
+async fn run_doctor(
+    url_override: Option<String>,
+    token_override: Option<String>,
+    session_override: Option<PathBuf>,
+    profile_override: Option<String>,
+) -> Result<i32, String> {
+    let env_path = client_env_path();
+    let env_exists = env_path.is_file();
+    let file_vars = std::fs::read_to_string(&env_path)
+        .ok()
+        .map(|s| parse_env_file(&s))
+        .unwrap_or_default();
+
+    let token_configured = token_override
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("BAREMCP_TOKEN")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+        || file_vars
+            .get("BAREMCP_TOKEN")
+            .is_some_and(|s| !s.trim().is_empty());
+
+    let session_ctx = resolve_session_context(session_override, profile_override)?;
+    let cfg_res = load_client_config(url_override, token_override);
+
+    let session_summary = if !session_ctx.path.exists() {
+        "missing".to_string()
+    } else {
+        match std::fs::read_to_string(&session_ctx.path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ExchangeSession>(&raw).ok())
+        {
+            Some(sess) => {
+                let rooms_str = if sess.rooms.is_empty() {
+                    "-".to_string()
+                } else {
+                    sess.rooms.join(",")
+                };
+                let ttl_str = sess
+                    .ttl_secs
+                    .map_or_else(|| "default".to_string(), |t| format!("{t}s"));
+                let url_note = match &cfg_res {
+                    Ok(cfg) if sess.url != cfg.mcp_url => "; url-mismatch",
+                    _ => "",
+                };
+                format!(
+                    "exists; nick=@{}, rooms={rooms_str}, ttl={ttl_str}{url_note}",
+                    sess.nick
+                )
+            }
+            None => "exists; invalid JSON".to_string(),
+        }
+    };
+
+    let proxies = collect_proxy_env_redacted(std::env::vars());
+
+    let (url_display, health_status, healthy) = match cfg_res {
+        Ok(cfg) => {
+            let mcp_url = cfg.mcp_url.clone();
+            let base_url = cfg.base_url.clone();
+            match McpHttpClient::new(cfg) {
+                Ok(client) => match client.health().await {
+                    Ok((status, _)) if (200..300).contains(&status) => (
+                        Some(mcp_url),
+                        format!("HTTP {status} ({base_url}/health)"),
+                        true,
+                    ),
+                    Ok((status, body)) => {
+                        let snippet = body.trim();
+                        let detail = if snippet.is_empty() {
+                            format!("HTTP {status} ({base_url}/health)")
+                        } else {
+                            format!("HTTP {status} ({base_url}/health): {snippet}")
+                        };
+                        (Some(mcp_url), detail, false)
+                    }
+                    Err(err) => (Some(mcp_url), format!("ERROR: {err}"), false),
+                },
+                Err(err) => (Some(mcp_url), format!("ERROR: {err}"), false),
+            }
+        }
+        Err(err) => (None, format!("skipped ({err})"), false),
+    };
+
+    let report = DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        url: url_display,
+        client_env_path: env_path,
+        client_env_exists: env_exists,
+        token_configured,
+        session_path: session_ctx.path,
+        session_summary,
+        proxies,
+        health_status,
+        healthy,
+    };
+    println!("{}", format_doctor_report(&report));
+    Ok(if report.healthy { 0 } else { 1 })
+}
+
 pub async fn run_client(
     cmd: ClientCommand,
     url_override: Option<String>,
@@ -941,11 +1294,22 @@ pub async fn run_client(
     session_override: Option<PathBuf>,
     profile_override: Option<String>,
 ) -> Result<i32, String> {
+    if matches!(cmd, ClientCommand::Doctor) {
+        return run_doctor(
+            url_override,
+            token_override,
+            session_override,
+            profile_override,
+        )
+        .await;
+    }
+
     let cfg = load_client_config(url_override, token_override)?;
     let session_ctx = resolve_session_context(session_override, profile_override)?;
     let mut client = McpHttpClient::new(cfg)?;
 
     match cmd {
+        ClientCommand::Doctor => unreachable!("handled above"),
         ClientCommand::Health => {
             let (status, body) = client.health().await?;
             println!("HTTP {status} {}/health", client.cfg.base_url);
@@ -1245,6 +1609,7 @@ async fn run_chat(
             mentions,
             rooms,
             loop_mode,
+            quiet_empty,
             json: as_json,
         } => {
             let mut sess = require_exchange_session(session_path, &url)?;
@@ -1314,6 +1679,14 @@ async fn run_chat(
                 let data = client
                     .call_exchange_with_session(session_path, &mut sess, &mut params, req_timeout)
                     .await?;
+                let msgs = data
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if msgs.is_empty() && quiet_empty {
+                    return Ok(0);
+                }
                 if as_json {
                     println!(
                         "{}",
@@ -1321,11 +1694,6 @@ async fn run_chat(
                     );
                     return Ok(0);
                 }
-                let msgs = data
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
                 if msgs.is_empty() {
                     let online = data
                         .get("online_count")

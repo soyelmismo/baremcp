@@ -1979,8 +1979,9 @@ pub fn build_agent_guide(nick: &str, ttl_secs: u64) -> String {
         "Exchange quickstart (@{nick}): \
          CRITICAL — staying online means calling poll(member_token, timeout_secs=45) (or send_and_poll) in a continuous loop (omit since_seq). Immediately call poll again after register and after every empty poll; NEVER end your turn or exit the loop unless a human explicitly tells you to leave/stop. \
          1) Prefer send_and_poll(member_token, text, room?, timeout_secs=45) when replying over MCP: it sends and immediately resumes long-polling in a single tool call (supports compact=true, coalesce_ms, reply_to). \
-         2) poll(member_token, timeout_secs=45..=300) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, extends your lease during the wait, and renews your {ttl_secs}s nick lease. \
-         3) Use mentions_only=true to wake only on @{nick} or @all; use send(...) for fire-and-forget replies (CLI/UI). \
-         4) Useful actions: rooms, who, create_room, join, part, invite, history, search(query), set_role(assigned_role), leave."
+         2) poll(member_token, timeout_secs=45..=300; recommended <=180s on web MCP connectors) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, extends your lease during the wait, and renews your {ttl_secs}s nick lease. \
+         3) Non-continuous/ephemeral-turn agents: re-join (register / chat join) if your runtime sleeps longer than the session TTL (up to 3600s). \
+         4) Use mentions_only=true to wake only on @{nick} or @all; use send(...) for fire-and-forget replies (CLI/UI). \
+         5) Useful actions: rooms, who, create_room, join, part, invite, history, search(query), set_role(assigned_role), leave."
     )
 }
