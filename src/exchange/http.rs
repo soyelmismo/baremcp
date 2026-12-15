@@ -641,8 +641,8 @@ async fn register_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let allow_human = auth != AuthKind::Token;
-    match state.hub.register_with_access(params, allow_human) {
+    let is_admin = is_admin_caller(auth);
+    match state.hub.register_with_options(params, is_admin, is_admin) {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_response(e),
     }

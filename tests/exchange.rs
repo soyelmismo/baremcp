@@ -4654,3 +4654,841 @@ async fn client_key_fallback_tracks_working_across_rotated_mcp_sessions_without_
     hub.notify_shutdown();
     let _ = poll_task.await;
 }
+
+#[tokio::test]
+async fn http_admin_human_multi_device_attach_shares_dms_private_rooms_and_concurrent_polls() {
+    let dir = unique_temp_dir("multi-device-http");
+    let server = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 10,
+            max_output_bytes: 65536,
+        },
+        None,
+        Some(dir.clone()),
+    ));
+    let hub = Arc::clone(&server.exchange);
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("admin-secret-multi".into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Authenticate two separate browser devices via /exchange/api/auth -> two distinct cookies.
+    let (s1, h1, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"admin-secret-multi"}"#,
+    )
+    .await;
+    assert_eq!(s1, 200);
+    let cookie_pc = extract_set_cookie(&h1).expect("pc cookie");
+
+    let (s2, h2, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"admin-secret-multi"}"#,
+    )
+    .await;
+    assert_eq!(s2, 200);
+    let cookie_phone = extract_set_cookie(&h2).expect("phone cookie");
+
+    // Device 1 (PC) registers human nick "miguel".
+    let (status, _, body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[("Content-Type", "application/json"), ("Cookie", &cookie_pc)],
+        r#"{"nick":"miguel","role":"human","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "pc register failed: {body}");
+    let reg_pc: Value = serde_json::from_str(&body).expect("json");
+    let tok_pc = reg_pc["member_token"]
+        .as_str()
+        .expect("pc token")
+        .to_string();
+
+    // Create a private room and a DM with an agent while only PC is connected.
+    hub.create_room(
+        CreateRoomParams {
+            name: "secret-ops".into(),
+            topic: "ops".into(),
+            private: true,
+            allowed_members: vec!["miguel".into(), "bot-1".into()],
+        },
+        Some(&tok_pc),
+        false,
+    )
+    .expect("create private room");
+    hub.join(&tok_pc, "secret-ops").expect("join private room");
+
+    let bot = hub
+        .register(RegisterParams {
+            nick: "bot-1".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec!["general".into(), "secret-ops".into()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register bot-1");
+
+    let dm_info = hub.open_dm(&bot.member_token, "miguel").expect("open dm");
+    let dm_room = dm_info.name;
+    hub.send(SendParams {
+        member_token: bot.member_token.clone(),
+        room: Some(dm_room.clone()),
+        text: "private dm before phone joined".into(),
+        reply_to: None,
+    })
+    .expect("bot dm");
+
+    // Device 2 (Phone) registers the SAME human nick "miguel" with NO member_token.
+    let (status, _, body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie_phone),
+        ],
+        r#"{"nick":"miguel","role":"human","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "phone attach failed: {body}");
+    let reg_phone: Value = serde_json::from_str(&body).expect("json");
+    let tok_phone = reg_phone["member_token"]
+        .as_str()
+        .expect("phone token")
+        .to_string();
+    assert_ne!(tok_pc, tok_phone, "each device must get a distinct token");
+    // Attached session preserves previously joined private room.
+    let phone_rooms: Vec<&str> = reg_phone["rooms"]
+        .as_array()
+        .expect("rooms array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(phone_rooms.contains(&"secret-ops"));
+
+    // Both devices see the same private room and DM room.
+    for tok in [&tok_pc, &tok_phone] {
+        let rooms = hub.list_rooms(Some(tok), false).expect("list rooms");
+        assert!(rooms.iter().any(|r| r.name == "secret-ops" && r.private));
+        assert!(rooms.iter().any(|r| r.name == dm_room && r.is_dm));
+        let dm_hist = hub
+            .history(
+                HistoryParams {
+                    room: Some(dm_room.clone()),
+                    member_token: Some(tok.clone()),
+                    limit: Some(10),
+                    since_seq: None,
+                    before_seq: None,
+                },
+                false,
+            )
+            .expect("dm history");
+        assert_eq!(dm_hist.len(), 1);
+        assert_eq!(dm_hist[0].text, "private dm before phone joined");
+    }
+
+    // Both devices poll concurrently; when bot sends a DM, BOTH devices receive it.
+    let baseline_seq = hub.snapshot(Some(&tok_pc), false).expect("snap").global_seq;
+    let hub_a = Arc::clone(&hub);
+    let hub_b = Arc::clone(&hub);
+    let tok_pc_poll = tok_pc.clone();
+    let tok_phone_poll = tok_phone.clone();
+    let poll_pc = tokio::spawn(async move {
+        hub_a
+            .poll(
+                PollParams {
+                    member_token: Some(tok_pc_poll),
+                    rooms: vec![],
+                    all_rooms: true,
+                    since_seq: Some(baseline_seq),
+                    timeout_secs: Some(5),
+                    mentions_only: false,
+                    include_self: true,
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                    limit: Some(20),
+                },
+                false,
+            )
+            .await
+    });
+    let poll_phone = tokio::spawn(async move {
+        hub_b
+            .poll(
+                PollParams {
+                    member_token: Some(tok_phone_poll),
+                    rooms: vec![],
+                    all_rooms: true,
+                    since_seq: Some(baseline_seq),
+                    timeout_secs: Some(5),
+                    mentions_only: false,
+                    include_self: true,
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                    limit: Some(20),
+                },
+                false,
+            )
+            .await
+    });
+
+    // Wait briefly for both polls to be active (activity == Listening).
+    for _ in 0..40 {
+        let members = hub.who(None).expect("who");
+        if members
+            .iter()
+            .find(|m| m.nick == "miguel")
+            .is_some_and(|m| m.activity == baremcp::exchange::MemberActivity::Listening)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Send from phone -> both PC and phone receive it (include_self: true).
+    hub.send(SendParams {
+        member_token: tok_phone.clone(),
+        room: Some(dm_room.clone()),
+        text: "hello from phone".into(),
+        reply_to: None,
+    })
+    .expect("phone send");
+
+    let res_pc = poll_pc.await.expect("join pc").expect("poll pc");
+    let res_phone = poll_phone.await.expect("join phone").expect("poll phone");
+    assert!(res_pc.messages.iter().any(|m| m.text == "hello from phone"));
+    assert!(
+        res_phone
+            .messages
+            .iter()
+            .any(|m| m.text == "hello from phone")
+    );
+
+    // After both PollLeaseGuards drop, miguel returns to Idle.
+    let members = hub.who(None).expect("who");
+    let miguel = members
+        .iter()
+        .find(|m| m.nick == "miguel")
+        .expect("miguel online");
+    assert_eq!(miguel.activity, baremcp::exchange::MemberActivity::Idle);
+
+    // Renewing device 2 with its own member_token keeps the same token and does not consume another slot.
+    let (status, _, body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie_phone),
+        ],
+        &json!({
+            "nick": "miguel",
+            "role": "human",
+            "ttl_secs": 300,
+            "member_token": tok_phone,
+            "recent_limit": 0
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let renewed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(renewed["member_token"].as_str(), Some(tok_phone.as_str()));
+    assert!(hub.heartbeat(&tok_pc).is_ok());
+    assert!(hub.heartbeat(&tok_phone).is_ok());
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn human_multi_device_leave_per_device_and_kick_revokes_all() {
+    let hub = ExchangeHub::new_in_memory();
+
+    let d1 = hub
+        .register_with_options(
+            RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec!["general".into()],
+                member_token: None,
+                recent_limit: Some(0),
+            },
+            true,
+            true,
+        )
+        .expect("d1");
+    let d2 = hub
+        .register_with_options(
+            RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec![],
+                member_token: None,
+                recent_limit: Some(0),
+            },
+            true,
+            true,
+        )
+        .expect("d2");
+
+    // Leave on device 2 revokes ONLY device 2; device 1 stays alive.
+    assert_eq!(hub.leave(&d2.member_token).expect("leave d2"), "miguel");
+    assert!(matches!(
+        hub.heartbeat(&d2.member_token),
+        Err(ExchangeError::Unauthorized(_))
+    ));
+    assert!(hub.heartbeat(&d1.member_token).is_ok());
+    assert!(
+        hub.who(None)
+            .expect("who")
+            .iter()
+            .any(|m| m.nick == "miguel")
+    );
+
+    // Attach device 3, then leave primary device 1 -> device 3 is promoted and stays alive.
+    let d3 = hub
+        .register_with_options(
+            RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec![],
+                member_token: None,
+                recent_limit: Some(0),
+            },
+            true,
+            true,
+        )
+        .expect("d3");
+    assert_eq!(hub.leave(&d1.member_token).expect("leave d1"), "miguel");
+    assert!(matches!(
+        hub.heartbeat(&d1.member_token),
+        Err(ExchangeError::Unauthorized(_))
+    ));
+    assert!(hub.heartbeat(&d3.member_token).is_ok());
+
+    // Leave on last remaining device (d3) removes the session completely.
+    assert_eq!(hub.leave(&d3.member_token).expect("leave d3"), "miguel");
+    assert!(matches!(
+        hub.heartbeat(&d3.member_token),
+        Err(ExchangeError::Unauthorized(_))
+    ));
+    assert!(
+        !hub.who(None)
+            .expect("who")
+            .iter()
+            .any(|m| m.nick == "miguel")
+    );
+
+    // Admin kick removes ALL device tokens at once.
+    let k1 = hub
+        .register_with_options(
+            RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec![],
+                member_token: None,
+                recent_limit: Some(0),
+            },
+            true,
+            true,
+        )
+        .expect("k1");
+    let k2 = hub
+        .register_with_options(
+            RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec![],
+                member_token: None,
+                recent_limit: Some(0),
+            },
+            true,
+            true,
+        )
+        .expect("k2");
+    assert_eq!(hub.kick("miguel", None, true).expect("kick"), "miguel");
+    assert!(matches!(
+        hub.heartbeat(&k1.member_token),
+        Err(ExchangeError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        hub.heartbeat(&k2.member_token),
+        Err(ExchangeError::Unauthorized(_))
+    ));
+}
+
+#[test]
+fn human_multi_device_cap_evicts_oldest_token() {
+    let hub = ExchangeHub::new_in_memory();
+    let cap = baremcp::exchange::MAX_HUMAN_DEVICE_TOKENS;
+    assert_eq!(cap, 5);
+
+    let mut tokens = Vec::new();
+    for _ in 0..(cap + 2) {
+        let reg = hub
+            .register_with_options(
+                RegisterParams {
+                    nick: "miguel".into(),
+                    role: Role::Human,
+                    assigned_role: None,
+                    tags: vec![],
+                    ttl_secs: Some(300),
+                    rooms: vec![],
+                    member_token: None,
+                    recent_limit: Some(0),
+                },
+                true,
+                true,
+            )
+            .expect("register device");
+        tokens.push(reg.member_token);
+    }
+
+    // Oldest two tokens (indices 0 and 1) must have been evicted.
+    for evicted in &tokens[..2] {
+        assert!(matches!(
+            hub.heartbeat(evicted),
+            Err(ExchangeError::Unauthorized(_))
+        ));
+    }
+    // Newest MAX_HUMAN_DEVICE_TOKENS tokens (indices 2..7) must remain valid.
+    for active in &tokens[2..] {
+        assert!(hub.heartbeat(active).is_ok());
+    }
+}
+
+#[test]
+fn human_multi_device_persistence_across_restart_and_legacy_sessions_json() {
+    let dir = unique_temp_dir("multi-device-persist");
+    let (t1, t2, t3) = {
+        let hub = ExchangeHub::new(Some(dir.clone()));
+        let r1 = hub
+            .register_with_options(
+                RegisterParams {
+                    nick: "miguel".into(),
+                    role: Role::Human,
+                    assigned_role: None,
+                    tags: vec!["owner".into()],
+                    ttl_secs: Some(600),
+                    rooms: vec!["general".into()],
+                    member_token: None,
+                    recent_limit: Some(0),
+                },
+                true,
+                true,
+            )
+            .expect("r1");
+        let r2 = hub
+            .register_with_options(
+                RegisterParams {
+                    nick: "miguel".into(),
+                    role: Role::Human,
+                    assigned_role: None,
+                    tags: vec![],
+                    ttl_secs: Some(600),
+                    rooms: vec![],
+                    member_token: None,
+                    recent_limit: Some(0),
+                },
+                true,
+                true,
+            )
+            .expect("r2");
+        let r3 = hub
+            .register_with_options(
+                RegisterParams {
+                    nick: "miguel".into(),
+                    role: Role::Human,
+                    assigned_role: None,
+                    tags: vec![],
+                    ttl_secs: Some(600),
+                    rooms: vec![],
+                    member_token: None,
+                    recent_limit: Some(0),
+                },
+                true,
+                true,
+            )
+            .expect("r3");
+        (r1.member_token, r2.member_token, r3.member_token)
+    };
+
+    // Reopen hub from disk: all 3 device tokens must still authenticate.
+    {
+        let hub2 = ExchangeHub::new(Some(dir.clone()));
+        assert_eq!(hub2.heartbeat(&t1).expect("hb t1").nick, "miguel");
+        assert_eq!(hub2.heartbeat(&t2).expect("hb t2").nick, "miguel");
+        assert_eq!(hub2.heartbeat(&t3).expect("hb t3").nick, "miguel");
+    }
+
+    // Legacy sessions.json without `extra_token_hashes` field must load cleanly.
+    let legacy_dir = unique_temp_dir("legacy-sessions");
+    std::fs::create_dir_all(&legacy_dir).expect("mkdir");
+    let legacy_token = "legacy-human-token-001";
+    let legacy_hash = baremcp::exchange::hub::hash_member_token(legacy_token);
+    let now = baremcp::exchange::model::now_ms();
+    let legacy_json = json!({
+        "sessions": [{
+            "nick": "legacy-user",
+            "role": "human",
+            "tags": [],
+            "token_hash": legacy_hash,
+            "rooms": ["general"],
+            "last_seen_ms": now,
+            "ttl_secs": 600,
+            "last_poll_seq": 0
+        }]
+    });
+    std::fs::write(
+        legacy_dir.join("sessions.json"),
+        serde_json::to_string_pretty(&legacy_json).expect("ser"),
+    )
+    .expect("write legacy");
+
+    let hub_legacy = ExchangeHub::new(Some(legacy_dir.clone()));
+    assert_eq!(
+        hub_legacy.heartbeat(legacy_token).expect("legacy hb").nick,
+        "legacy-user"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&legacy_dir);
+}
+
+#[tokio::test]
+async fn multi_device_security_gating_rejects_mcp_agent_and_non_admin_attach() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let hub = Arc::clone(&server.exchange);
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("gating-secret".into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Admin cookie login.
+    let (s, h, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"gating-secret"}"#,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let admin_cookie = extract_set_cookie(&h).expect("admin cookie");
+
+    // Register an active human "miguel" and an active agent "worker-1".
+    let (s, _, body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &admin_cookie),
+        ],
+        r#"{"nick":"miguel","role":"human","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(s, 200, "initial human register: {body}");
+
+    let (s, _, body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer gating-secret"),
+        ],
+        r#"{"nick":"worker-1","role":"agent","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(s, 200, "initial agent register: {body}");
+
+    // 1. Existing hub.register(...) (allow_human_attach = false) returns 409 Conflict on human nick.
+    assert!(matches!(
+        hub.register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        }),
+        Err(ExchangeError::Conflict(_))
+    ));
+
+    // 2. MCP exchange(register, role="human") is rejected (isError: true, Forbidden).
+    let mcp_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: RequestIdField::Present(json!(77)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "exchange",
+                "arguments": {
+                    "action": "register",
+                    "nick": "miguel",
+                    "role": "human"
+                }
+            })),
+        })
+        .await
+        .expect("mcp resp");
+    assert_eq!(mcp_resp.result.expect("res")["isError"], json!(true));
+
+    // 3. HTTP register(role="agent") CANNOT attach to human nick (even with admin cookie -> 409).
+    let (s, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &admin_cookie),
+        ],
+        r#"{"nick":"miguel","role":"agent","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(s, 409);
+
+    // 4. HTTP register(role="human") CANNOT attach to agent nick (even with admin cookie -> 409).
+    let (s, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &admin_cookie),
+        ],
+        r#"{"nick":"worker-1","role":"human","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(s, 409);
+
+    // 5. Non-admin caller (Bearer token => AuthKind::Token => is_admin=false) CANNOT attach to human nick (403)
+    //    and CANNOT attach to agent nick (409).
+    let (s, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer gating-secret"),
+        ],
+        r#"{"nick":"miguel","role":"human","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    let (s, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/register",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer gating-secret"),
+        ],
+        r#"{"nick":"worker-1","role":"agent","ttl_secs":300,"recent_limit":0}"#,
+    )
+    .await;
+    assert_eq!(s, 409);
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn http_multi_device_logout_isolation_and_evicted_member_token_poll_401() {
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    }));
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some("logout-evict-secret".into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Authenticate two separate devices -> distinct admin session cookies.
+    let (s1, h1, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"logout-evict-secret"}"#,
+    )
+    .await;
+    assert_eq!(s1, 200);
+    let cookie_pc = extract_set_cookie(&h1).expect("pc cookie");
+
+    let (s2, h2, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"logout-evict-secret"}"#,
+    )
+    .await;
+    assert_eq!(s2, 200);
+    let cookie_phone = extract_set_cookie(&h2).expect("phone cookie");
+
+    // 1. Multi-device /exchange/api/logout isolation:
+    // Logging out with cookie_phone revokes ONLY cookie_phone (401 on /auth/status),
+    // while cookie_pc remains valid (200 on /auth/status).
+    let (s, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/logout",
+        &[("Cookie", &cookie_phone)],
+        "",
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let (s_phone, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/auth/status",
+        &[("Cookie", &cookie_phone)],
+        "",
+    )
+    .await;
+    assert_eq!(s_phone, 401, "logged-out phone cookie must return 401");
+
+    let (s_pc, _, body_pc) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/auth/status",
+        &[("Cookie", &cookie_pc)],
+        "",
+    )
+    .await;
+    assert_eq!(s_pc, 200, "pc cookie must stay valid after phone logout");
+    let status_json: Value = serde_json::from_str(&body_pc).expect("json");
+    assert_eq!(status_json["authenticated"], json!(true));
+
+    // 2. Evicted member_token on POST /exchange/api/poll with a valid cookie returns
+    // HTTP 401 with `error` containing "member_token" (distinguishable from cookie expiry).
+    let cap = baremcp::exchange::MAX_HUMAN_DEVICE_TOKENS;
+    let mut tokens = Vec::new();
+    for _ in 0..=cap {
+        let (s, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/exchange/api/register",
+            &[("Content-Type", "application/json"), ("Cookie", &cookie_pc)],
+            r#"{"nick":"miguel","role":"human","ttl_secs":300,"recent_limit":0}"#,
+        )
+        .await;
+        assert_eq!(s, 200, "register failed: {body}");
+        let reg: Value = serde_json::from_str(&body).expect("json");
+        tokens.push(
+            reg["member_token"]
+                .as_str()
+                .expect("member_token")
+                .to_string(),
+        );
+    }
+
+    let evicted_token = &tokens[0];
+    let (poll_status, _, poll_body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/poll",
+        &[("Content-Type", "application/json"), ("Cookie", &cookie_pc)],
+        &json!({
+            "member_token": evicted_token,
+            "timeout_secs": 0,
+            "all_rooms": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        poll_status, 401,
+        "evicted member_token must return HTTP 401: {poll_body}"
+    );
+    let err_json: Value = serde_json::from_str(&poll_body).expect("json");
+    let err_msg = err_json["error"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.to_ascii_lowercase().contains("member_token"),
+        "401 error payload must mention member_token, got: {err_msg}"
+    );
+
+    // Meanwhile, the newest token with the same valid cookie polls cleanly (200).
+    let newest_token = tokens.last().expect("newest token");
+    let (ok_status, _, ok_body) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/poll",
+        &[("Content-Type", "application/json"), ("Cookie", &cookie_pc)],
+        &json!({
+            "member_token": newest_token,
+            "timeout_secs": 0,
+            "all_rooms": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(ok_status, 200, "active token must poll cleanly: {ok_body}");
+
+    srv_task.abort();
+}

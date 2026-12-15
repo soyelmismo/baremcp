@@ -6,9 +6,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    MAX_ROOM_HISTORY_IN_MEM, MAX_TTL_SECS, MIN_TTL_SECS, MS_PER_DAY, Message, NickProfile,
-    PersistedRoomMeta, PersistedSession, normalize_assigned_role, normalize_nick, normalize_room,
+    MAX_HUMAN_DEVICE_TOKENS, MAX_ROOM_HISTORY_IN_MEM, MAX_TTL_SECS, MIN_TTL_SECS, MS_PER_DAY,
+    Message, NickProfile, PersistedRoomMeta, PersistedSession, Role, normalize_assigned_role,
+    normalize_nick, normalize_room,
 };
+
+fn is_valid_token_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RoomsFile {
@@ -154,8 +159,24 @@ pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> Result<Loaded
             let Ok(norm_nick) = normalize_nick(&s.nick) else {
                 continue;
             };
-            if s.token_hash.len() != 64 || !s.token_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_valid_token_hash(&s.token_hash) {
                 continue;
+            }
+            if s.role != Role::Human {
+                s.extra_token_hashes.clear();
+            } else {
+                let mut deduped = Vec::new();
+                for h in s.extra_token_hashes.drain(..) {
+                    if is_valid_token_hash(&h) && h != s.token_hash && !deduped.contains(&h) {
+                        deduped.push(h);
+                    }
+                }
+                let max_extra = MAX_HUMAN_DEVICE_TOKENS.saturating_sub(1);
+                if deduped.len() > max_extra {
+                    let drop_count = deduped.len().saturating_sub(max_extra);
+                    deduped.drain(..drop_count);
+                }
+                s.extra_token_hashes = deduped;
             }
             s.nick = norm_nick;
             s.ttl_secs = s.ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS);

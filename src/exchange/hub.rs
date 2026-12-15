@@ -15,12 +15,12 @@ use super::model::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_POLL_TIMEOUT_SECS, DEFAULT_RECENT_LIMIT, DEFAULT_RETENTION_DAYS,
     DEFAULT_ROOM, DEFAULT_SEARCH_LIMIT, DM_ROOM_PREFIX, ExchangeError, HubEvent,
     MAX_ALLOWED_MEMBERS, MAX_COALESCE_MS, MAX_CONCURRENT_POLLERS, MAX_DM_ROOMS, MAX_HISTORY_LIMIT,
-    MAX_MEMBERS, MAX_MESSAGE_LEN, MAX_POLL_TIMEOUT_ENV_CAP_SECS, MAX_POLL_TIMEOUT_SECS,
-    MAX_PROFILES, MAX_RECENT_LIMIT, MAX_RETENTION_DAYS, MAX_ROOM_HISTORY_IN_MEM, MAX_ROOMS,
-    MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MIN_RETENTION_DAYS, MS_PER_DAY, MemberActivity,
-    MemberInfo, Message, PersistedRoomMeta, PersistedSession, Role, RoomInfo, dm_room_name,
-    extract_mentions, is_dm_room_name, normalize_assigned_role, normalize_nick, normalize_room,
-    normalize_tags, normalize_topic, normalize_ttl, now_ms,
+    MAX_HUMAN_DEVICE_TOKENS, MAX_MEMBERS, MAX_MESSAGE_LEN, MAX_POLL_TIMEOUT_ENV_CAP_SECS,
+    MAX_POLL_TIMEOUT_SECS, MAX_PROFILES, MAX_RECENT_LIMIT, MAX_RETENTION_DAYS,
+    MAX_ROOM_HISTORY_IN_MEM, MAX_ROOMS, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MIN_RETENTION_DAYS,
+    MS_PER_DAY, MemberActivity, MemberInfo, Message, PersistedRoomMeta, PersistedSession, Role,
+    RoomInfo, dm_room_name, extract_mentions, is_dm_room_name, normalize_assigned_role,
+    normalize_nick, normalize_room, normalize_tags, normalize_topic, normalize_ttl, now_ms,
 };
 use super::store;
 use crate::oauth::constant_time_eq;
@@ -55,10 +55,12 @@ pub fn effective_max_poll_timeout_secs() -> u64 {
 
 #[derive(Debug, Clone)]
 struct MemberSession {
+    session_uid: u64,
     nick: String,
     role: Role,
     tags: Vec<String>,
     token_hash: String,
+    extra_token_hashes: Vec<String>,
     rooms: BTreeSet<String>,
     last_seen_ms: u64,
     lease_until_ms: u64,
@@ -72,6 +74,30 @@ struct MemberSession {
 }
 
 impl MemberSession {
+    fn matches_token_hash(&self, candidate_hash: &str) -> bool {
+        let mut matched = constant_time_eq(candidate_hash.as_bytes(), self.token_hash.as_bytes());
+        for extra in &self.extra_token_hashes {
+            matched |= constant_time_eq(candidate_hash.as_bytes(), extra.as_bytes());
+        }
+        matched
+    }
+
+    fn revoke_token_hash(&mut self, hash: &str) -> bool {
+        if constant_time_eq(hash.as_bytes(), self.token_hash.as_bytes()) {
+            if let Some(next_primary) = self.extra_token_hashes.first().cloned() {
+                self.extra_token_hashes.remove(0);
+                self.token_hash = next_primary;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.extra_token_hashes
+                .retain(|h| !constant_time_eq(hash.as_bytes(), h.as_bytes()));
+            true
+        }
+    }
+
     fn expires_at_ms(&self) -> u64 {
         self.last_seen_ms
             .saturating_add(self.ttl_secs.saturating_mul(1000))
@@ -85,6 +111,7 @@ impl MemberSession {
             assigned_role: profiles.get(&self.nick).cloned(),
             tags: self.tags.clone(),
             token_hash: self.token_hash.clone(),
+            extra_token_hashes: self.extra_token_hashes.clone(),
             rooms: self.rooms.clone(),
             last_seen_ms: self.last_seen_ms,
             ttl_secs: self.ttl_secs,
@@ -277,11 +304,18 @@ impl HubState {
         }
         for nick in expired {
             if let Some(removed) = self.members.remove(&nick) {
-                self.token_to_nick.remove(&removed.token_hash);
+                self.remove_session_tokens(&removed);
                 self.mcp_session_to_nick.retain(|_, n| n != &removed.nick);
             }
         }
         true
+    }
+
+    fn remove_session_tokens(&mut self, session: &MemberSession) {
+        self.token_to_nick.remove(&session.token_hash);
+        for extra in &session.extra_token_hashes {
+            self.token_to_nick.remove(extra);
+        }
     }
 
     fn persisted_sessions(&self) -> Vec<PersistedSession> {
@@ -534,6 +568,7 @@ pub struct ExchangeHub {
     poll_permits: Arc<Semaphore>,
     disk_lock: Mutex<()>,
     last_sessions_persist_ms: AtomicU64,
+    next_session_uid: AtomicU64,
     store_dir: Option<PathBuf>,
 }
 
@@ -633,9 +668,13 @@ impl ExchangeHub {
             .entry(DEFAULT_ROOM.to_string())
             .or_insert_with(RoomState::new_general);
 
+        let mut next_uid: u64 = 1;
         for ps in loaded_sessions {
             if members.len() >= MAX_MEMBERS {
                 break;
+            }
+            if members.contains_key(&ps.nick) || token_to_nick.contains_key(&ps.token_hash) {
+                continue;
             }
             if let Some(role_text) = ps.assigned_role {
                 profiles.entry(ps.nick.clone()).or_insert(role_text);
@@ -653,13 +692,29 @@ impl ExchangeHub {
                 valid_rooms.insert(DEFAULT_ROOM.to_string());
             }
             token_to_nick.insert(ps.token_hash.clone(), ps.nick.clone());
+            let mut valid_extra_hashes = Vec::new();
+            if ps.role == Role::Human {
+                for extra in ps.extra_token_hashes {
+                    if valid_extra_hashes.len() + 1 >= MAX_HUMAN_DEVICE_TOKENS {
+                        break;
+                    }
+                    if !token_to_nick.contains_key(&extra) {
+                        token_to_nick.insert(extra.clone(), ps.nick.clone());
+                        valid_extra_hashes.push(extra);
+                    }
+                }
+            }
+            let session_uid = next_uid;
+            next_uid = next_uid.saturating_add(1);
             members.insert(
                 ps.nick.clone(),
                 MemberSession {
+                    session_uid,
                     nick: ps.nick,
                     role: ps.role,
                     tags: ps.tags,
                     token_hash: ps.token_hash,
+                    extra_token_hashes: valid_extra_hashes,
                     rooms: valid_rooms,
                     last_seen_ms: ps.last_seen_ms,
                     lease_until_ms: 0,
@@ -691,6 +746,7 @@ impl ExchangeHub {
             poll_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_POLLERS)),
             disk_lock: Mutex::new(()),
             last_sessions_persist_ms: AtomicU64::new(0),
+            next_session_uid: AtomicU64::new(next_uid),
             store_dir,
         }
     }
@@ -771,13 +827,22 @@ impl ExchangeHub {
     }
 
     pub fn register(&self, params: RegisterParams) -> Result<RegisterResult, ExchangeError> {
-        self.register_with_access(params, true)
+        self.register_with_options(params, true, false)
     }
 
     pub fn register_with_access(
         &self,
         params: RegisterParams,
         allow_human: bool,
+    ) -> Result<RegisterResult, ExchangeError> {
+        self.register_with_options(params, allow_human, false)
+    }
+
+    pub fn register_with_options(
+        &self,
+        params: RegisterParams,
+        allow_human: bool,
+        allow_human_attach: bool,
     ) -> Result<RegisterResult, ExchangeError> {
         if !allow_human && params.role == Role::Human {
             return Err(ExchangeError::Forbidden(
@@ -786,6 +851,7 @@ impl ExchangeHub {
         }
         let nick = normalize_nick(&params.nick)?;
         let tags = normalize_tags(params.tags)?;
+        let ttl_explicit = params.ttl_secs.is_some();
         let ttl_secs = normalize_ttl(params.ttl_secs)?;
         let recent_limit = params
             .recent_limit
@@ -797,6 +863,7 @@ impl ExchangeHub {
         };
         let now = now_ms();
 
+        let has_explicit_rooms = !params.rooms.is_empty();
         let requested_rooms = if params.rooms.is_empty() {
             vec![DEFAULT_ROOM.to_string()]
         } else {
@@ -814,44 +881,106 @@ impl ExchangeHub {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
-            let (
-                token,
-                token_hash,
-                prior_poll_seq,
-                prior_lease_until_ms,
-                prior_active_polls,
-                prior_active_tool_calls,
-                prior_active_tools,
-                prior_client_key,
-                prior_pending_notices,
-            ) = if let Some(existing) = guard.members.get(&nick) {
+            struct PreparedSession {
+                session_uid: u64,
+                token: String,
+                primary_token_hash: String,
+                extra_token_hashes: Vec<String>,
+                new_token_hash_to_insert: Option<String>,
+                evicted_token_hash: Option<String>,
+                is_human_attach: bool,
+                prior_rooms: Option<BTreeSet<String>>,
+                prior_tags: Option<Vec<String>>,
+                prior_ttl_secs: Option<u64>,
+                prior_poll_seq: Option<u64>,
+                prior_lease_until_ms: u64,
+                prior_active_polls: usize,
+                prior_active_tool_calls: usize,
+                prior_active_tools: Vec<String>,
+                prior_client_key: Option<String>,
+                prior_pending_notices: VecDeque<Message>,
+            }
+
+            let prepared = if let Some(existing) = guard.members.get(&nick) {
                 let provided = params.member_token.as_deref();
                 let provided_hash = provided.map(hash_member_token);
-                let matches_existing = provided_hash.as_deref().is_some_and(|h| {
-                    constant_time_eq(h.as_bytes(), existing.token_hash.as_bytes())
-                });
-                if !matches_existing {
+                let matches_existing = provided_hash
+                    .as_deref()
+                    .is_some_and(|h| existing.matches_token_hash(h));
+                if matches_existing {
+                    if existing.role == Role::Agent && params.role == Role::Human {
+                        return Err(ExchangeError::Forbidden(
+                            "cannot escalate an active agent session to human".to_string(),
+                        ));
+                    }
+                    if existing.role == Role::Human && params.role == Role::Agent {
+                        return Err(ExchangeError::Forbidden(
+                            "cannot downgrade an active human session to agent".to_string(),
+                        ));
+                    }
+                    PreparedSession {
+                        session_uid: existing.session_uid,
+                        token: provided.unwrap_or_default().to_string(),
+                        primary_token_hash: existing.token_hash.clone(),
+                        extra_token_hashes: existing.extra_token_hashes.clone(),
+                        new_token_hash_to_insert: None,
+                        evicted_token_hash: None,
+                        is_human_attach: false,
+                        prior_rooms: None,
+                        prior_tags: None,
+                        prior_ttl_secs: None,
+                        prior_poll_seq: Some(existing.last_poll_seq),
+                        prior_lease_until_ms: existing.lease_until_ms,
+                        prior_active_polls: existing.active_polls,
+                        prior_active_tool_calls: existing.active_tool_calls,
+                        prior_active_tools: existing.active_tools.clone(),
+                        prior_client_key: existing.client_key.clone(),
+                        prior_pending_notices: existing.pending_notices.clone(),
+                    }
+                } else if allow_human_attach
+                    && allow_human
+                    && existing.role == Role::Human
+                    && params.role == Role::Human
+                {
+                    let tok = Uuid::new_v4().simple().to_string();
+                    let new_hash = hash_member_token(&tok);
+                    let mut primary_token_hash = existing.token_hash.clone();
+                    let mut extra_token_hashes = existing.extra_token_hashes.clone();
+                    extra_token_hashes.push(new_hash.clone());
+                    let evicted_token_hash = if 1 + extra_token_hashes.len()
+                        > MAX_HUMAN_DEVICE_TOKENS
+                        && let Some(next_primary) = extra_token_hashes.first().cloned()
+                    {
+                        extra_token_hashes.remove(0);
+                        Some(std::mem::replace(&mut primary_token_hash, next_primary))
+                    } else {
+                        None
+                    };
+                    PreparedSession {
+                        session_uid: existing.session_uid,
+                        token: tok,
+                        primary_token_hash,
+                        extra_token_hashes,
+                        new_token_hash_to_insert: Some(new_hash),
+                        evicted_token_hash,
+                        is_human_attach: true,
+                        prior_rooms: Some(existing.rooms.clone()),
+                        prior_tags: Some(existing.tags.clone()),
+                        prior_ttl_secs: Some(existing.ttl_secs),
+                        prior_poll_seq: Some(existing.last_poll_seq),
+                        prior_lease_until_ms: existing.lease_until_ms,
+                        prior_active_polls: existing.active_polls,
+                        prior_active_tool_calls: existing.active_tool_calls,
+                        prior_active_tools: existing.active_tools.clone(),
+                        prior_client_key: existing.client_key.clone(),
+                        prior_pending_notices: existing.pending_notices.clone(),
+                    }
+                } else {
                     return Err(ExchangeError::Conflict(format!(
                         "nick '{nick}' is already claimed by an active session (expires in {}s)",
                         existing.expires_at_ms().saturating_sub(now) / 1000
                     )));
                 }
-                if existing.role == Role::Agent && params.role == Role::Human {
-                    return Err(ExchangeError::Forbidden(
-                        "cannot escalate an active agent session to human".to_string(),
-                    ));
-                }
-                (
-                    provided.unwrap_or_default().to_string(),
-                    existing.token_hash.clone(),
-                    Some(existing.last_poll_seq),
-                    existing.lease_until_ms,
-                    existing.active_polls,
-                    existing.active_tool_calls,
-                    existing.active_tools.clone(),
-                    existing.client_key.clone(),
-                    existing.pending_notices.clone(),
-                )
             } else {
                 if guard.members.len() >= MAX_MEMBERS {
                     return Err(ExchangeError::Conflict(format!(
@@ -860,7 +989,26 @@ impl ExchangeHub {
                 }
                 let tok = Uuid::new_v4().simple().to_string();
                 let hash = hash_member_token(&tok);
-                (tok, hash, None, 0, 0, 0, Vec::new(), None, VecDeque::new())
+                let session_uid = self.next_session_uid.fetch_add(1, Ordering::Relaxed);
+                PreparedSession {
+                    session_uid,
+                    token: tok,
+                    primary_token_hash: hash.clone(),
+                    extra_token_hashes: Vec::new(),
+                    new_token_hash_to_insert: Some(hash),
+                    evicted_token_hash: None,
+                    is_human_attach: false,
+                    prior_rooms: None,
+                    prior_tags: None,
+                    prior_ttl_secs: None,
+                    prior_poll_seq: None,
+                    prior_lease_until_ms: 0,
+                    prior_active_polls: 0,
+                    prior_active_tool_calls: 0,
+                    prior_active_tools: Vec::new(),
+                    prior_client_key: None,
+                    prior_pending_notices: VecDeque::new(),
+                }
             };
 
             let mut profiles_changed = false;
@@ -891,57 +1039,94 @@ impl ExchangeHub {
             let notice = assigned_role.as_ref().map(|r| format!("Tu rol es {r}"));
 
             let mut joined = BTreeSet::new();
-            for room_name in &requested_rooms {
-                if let Some(room) = guard.rooms.get(room_name)
-                    && !room.is_dm
-                    && room.can_access(Some(&nick), false)
-                {
-                    joined.insert(room_name.clone());
+            if let Some(prior_rooms) = &prepared.prior_rooms {
+                for room_name in prior_rooms {
+                    if let Some(room) = guard.rooms.get(room_name)
+                        && !room.is_dm
+                        && room.can_access(Some(&nick), false)
+                    {
+                        joined.insert(room_name.clone());
+                    }
+                }
+            }
+            if !prepared.is_human_attach || has_explicit_rooms {
+                for room_name in &requested_rooms {
+                    if let Some(room) = guard.rooms.get(room_name)
+                        && !room.is_dm
+                        && room.can_access(Some(&nick), false)
+                    {
+                        joined.insert(room_name.clone());
+                    }
                 }
             }
             if joined.is_empty() {
                 joined.insert(DEFAULT_ROOM.to_string());
             }
 
+            let effective_tags = if prepared.is_human_attach && tags.is_empty() {
+                prepared.prior_tags.unwrap_or_default()
+            } else {
+                tags
+            };
+            let effective_ttl_secs = if prepared.is_human_attach && !ttl_explicit {
+                prepared.prior_ttl_secs.unwrap_or(ttl_secs)
+            } else {
+                ttl_secs
+            };
+
             let global_seq = guard.global_seq;
             let recent = guard.recent_for_rooms(&joined, recent_limit);
-            let last_poll_seq = match prior_poll_seq {
-                Some(prev) if recent.is_empty() => prev.min(global_seq),
-                _ => global_seq,
+            let last_poll_seq = if prepared.is_human_attach {
+                prepared
+                    .prior_poll_seq
+                    .unwrap_or(global_seq)
+                    .min(global_seq)
+            } else {
+                match prepared.prior_poll_seq {
+                    Some(prev) if recent.is_empty() => prev.min(global_seq),
+                    _ => global_seq,
+                }
             };
             let session = MemberSession {
+                session_uid: prepared.session_uid,
                 nick: nick.clone(),
                 role: params.role,
-                tags: tags.clone(),
-                token_hash: token_hash.clone(),
+                tags: effective_tags.clone(),
+                token_hash: prepared.primary_token_hash,
+                extra_token_hashes: prepared.extra_token_hashes,
                 rooms: joined.clone(),
                 last_seen_ms: now,
-                lease_until_ms: prior_lease_until_ms,
-                ttl_secs,
+                lease_until_ms: prepared.prior_lease_until_ms,
+                ttl_secs: effective_ttl_secs,
                 last_poll_seq,
-                active_polls: prior_active_polls,
-                active_tool_calls: prior_active_tool_calls,
-                active_tools: prior_active_tools,
-                client_key: prior_client_key,
-                pending_notices: prior_pending_notices,
+                active_polls: prepared.prior_active_polls,
+                active_tool_calls: prepared.prior_active_tool_calls,
+                active_tools: prepared.prior_active_tools,
+                client_key: prepared.prior_client_key,
+                pending_notices: prepared.prior_pending_notices,
             };
             let expires_at_ms = session.expires_at_ms();
-            guard.token_to_nick.insert(token_hash, nick.clone());
+            if let Some(evicted) = prepared.evicted_token_hash {
+                guard.token_to_nick.remove(&evicted);
+            }
+            if let Some(new_hash) = prepared.new_token_hash_to_insert {
+                guard.token_to_nick.insert(new_hash, nick.clone());
+            }
             guard.members.insert(nick.clone(), session);
 
             (
                 RegisterResult {
-                    guide: build_agent_guide(&nick, ttl_secs),
+                    guide: build_agent_guide(&nick, effective_ttl_secs),
                     next_action: (params.role == Role::Agent)
                         .then(|| AGENT_POLL_NEXT_ACTION.to_string()),
                     nick,
                     role: params.role,
                     assigned_role,
                     notice,
-                    tags,
-                    member_token: token,
+                    tags: effective_tags,
+                    member_token: prepared.token,
                     rooms: joined.into_iter().collect(),
-                    ttl_secs,
+                    ttl_secs: effective_ttl_secs,
                     expires_at_ms,
                     lease_expires_at_ms: expires_at_ms,
                     global_seq,
@@ -1051,7 +1236,7 @@ impl ExchangeHub {
     pub fn leave(&self, member_token: &str) -> Result<String, ExchangeError> {
         let now = now_ms();
         let hash = hash_member_token(member_token);
-        let nick = {
+        let (nick, session_removed) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
             let Some(nick) = guard.token_to_nick.remove(&hash) else {
@@ -1059,12 +1244,26 @@ impl ExchangeHub {
                     "invalid or expired member_token".to_string(),
                 ));
             };
-            guard.members.remove(&nick);
-            guard.mcp_session_to_nick.retain(|_, n| n != &nick);
-            nick
+            let session_removed = if let Some(session) = guard.members.get_mut(&nick) {
+                if session.revoke_token_hash(&hash) {
+                    false
+                } else {
+                    if let Some(removed) = guard.members.remove(&nick) {
+                        guard.remove_session_tokens(&removed);
+                    }
+                    guard.mcp_session_to_nick.retain(|_, n| n != &nick);
+                    true
+                }
+            } else {
+                guard.mcp_session_to_nick.retain(|_, n| n != &nick);
+                true
+            };
+            (nick, session_removed)
         };
         self.persist_sessions_latest();
-        let _ = self.events.send(HubEvent::PresenceChanged);
+        if session_removed {
+            let _ = self.events.send(HubEvent::PresenceChanged);
+        }
         Ok(nick)
     }
 
@@ -1095,7 +1294,7 @@ impl ExchangeHub {
                     "nick '{target}' is not currently online"
                 )));
             };
-            guard.token_to_nick.remove(&session.token_hash);
+            guard.remove_session_tokens(&session);
             guard.mcp_session_to_nick.retain(|_, n| n != &session.nick);
             session.nick
         };
@@ -2159,13 +2358,13 @@ impl ExchangeHub {
             effective_since,
             target_rooms,
             restrict_to_target_rooms,
-            token_hash,
+            poll_session,
         ) = {
             let now = now_ms();
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
-            let (viewer_nick, is_agent, member_rooms, member_last_seq, token_hash) = if let Some(
+            let (viewer_nick, is_agent, member_rooms, member_last_seq, poll_session) = if let Some(
                 tok,
             ) =
                 params.member_token.as_deref()
@@ -2181,13 +2380,13 @@ impl ExchangeHub {
                 let is_agent = s.role == Role::Agent;
                 let member_rooms = s.rooms.clone();
                 let last_poll_seq = s.last_poll_seq;
-                let token_hash = s.token_hash.clone();
+                let session_key = (nick.clone(), s.session_uid);
                 (
                     Some(nick),
                     is_agent,
                     Some(member_rooms),
                     last_poll_seq,
-                    Some(token_hash),
+                    Some(session_key),
                 )
             } else if is_admin {
                 (None, false, None, guard.global_seq, None)
@@ -2234,7 +2433,7 @@ impl ExchangeHub {
                 effective_since,
                 target_rooms,
                 restrict_to_target_rooms,
-                token_hash,
+                poll_session,
             )
         };
 
@@ -2298,7 +2497,7 @@ impl ExchangeHub {
             }
             PollLeaseGuard {
                 hub: self,
-                token_hash,
+                session: poll_session,
             }
         };
 
@@ -2898,19 +3097,19 @@ impl ExchangeHub {
 
 struct PollLeaseGuard<'a> {
     hub: &'a ExchangeHub,
-    token_hash: Option<String>,
+    session: Option<(String, u64)>,
 }
 
 impl Drop for PollLeaseGuard<'_> {
     fn drop(&mut self) {
-        let Some(hash) = self.token_hash.take() else {
+        let Some((nick, session_uid)) = self.session.take() else {
             return;
         };
         let now = now_ms();
         let mut emit_activity_role = None;
         if let Ok(mut guard) = self.hub.state.write()
-            && let Some(nick) = guard.token_to_nick.get(&hash).cloned()
             && let Some(session) = guard.members.get_mut(&nick)
+            && session.session_uid == session_uid
         {
             session.active_polls = session.active_polls.saturating_sub(1);
             if session.active_polls == 0 {
@@ -3002,7 +3201,7 @@ impl ExchangeHub {
             return None;
         }
         let now = now_ms();
-        let (token_hash, emit_activity_role) = {
+        let (work_session, emit_activity_role) = {
             let mut guard = self.state.write().ok()?;
             guard.prune_expired(now);
             let matched_nick = clean_sid
@@ -3042,14 +3241,17 @@ impl ExchangeHub {
             session.active_tool_calls = session.active_tool_calls.saturating_add(1);
             session.active_tools.push(tool_name.to_string());
             session.last_seen_ms = now;
-            (session.token_hash.clone(), was_idle.then_some(session.role))
+            (
+                (session.nick.clone(), session.session_uid),
+                was_idle.then_some(session.role),
+            )
         };
         if let Some(role) = emit_activity_role {
             let _ = self.events.send(HubEvent::ActivityChanged { role });
         }
         Some(WorkLeaseGuard {
             hub: self,
-            token_hash: Some(token_hash),
+            session: Some(work_session),
             tool_name: tool_name.to_string(),
         })
     }
@@ -3057,20 +3259,20 @@ impl ExchangeHub {
 
 pub struct WorkLeaseGuard<'a> {
     hub: &'a ExchangeHub,
-    token_hash: Option<String>,
+    session: Option<(String, u64)>,
     tool_name: String,
 }
 
 impl Drop for WorkLeaseGuard<'_> {
     fn drop(&mut self) {
-        let Some(hash) = self.token_hash.take() else {
+        let Some((nick, session_uid)) = self.session.take() else {
             return;
         };
         let now = now_ms();
         let mut emit_activity_role = None;
         if let Ok(mut guard) = self.hub.state.write()
-            && let Some(nick) = guard.token_to_nick.get(&hash).cloned()
             && let Some(session) = guard.members.get_mut(&nick)
+            && session.session_uid == session_uid
         {
             session.active_tool_calls = session.active_tool_calls.saturating_sub(1);
             if let Some(pos) = session

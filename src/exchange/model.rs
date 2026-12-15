@@ -33,6 +33,7 @@ pub const MAX_ROOMS: usize = 128;
 pub const MAX_DM_ROOMS: usize = 256;
 pub const MAX_MENTIONS: usize = 64;
 pub const MAX_MEMBERS: usize = 512;
+pub const MAX_HUMAN_DEVICE_TOKENS: usize = 5;
 pub const MAX_PROFILES: usize = 512;
 pub const MAX_ALLOWED_MEMBERS: usize = 256;
 pub const MAX_CONCURRENT_POLLERS: usize = 256;
@@ -133,6 +134,8 @@ pub struct PersistedSession {
     #[serde(default)]
     pub tags: Vec<String>,
     pub token_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_token_hashes: Vec<String>,
     pub rooms: BTreeSet<String>,
     pub last_seen_ms: u64,
     pub ttl_secs: u64,

@@ -1739,13 +1739,24 @@
       ...restOpts,
       headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
     });
+    const data = await res.json().catch(() => ({}));
     if (res.status === 401 && path !== "/auth") {
+      const errMsg = String(data.error || "");
+      if (errMsg.toLowerCase().includes("member_token")) {
+        const err = new Error(errMsg || "invalid or expired member_token");
+        err.status = 401;
+        err.code = "member_token_invalid";
+        throw err;
+      }
       stopLoops();
       location.reload();
       throw new Error("unauthorized");
     }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
@@ -2208,7 +2219,7 @@
 
       if (m.room === state.currentRoom) {
         rerenderCurrent = true;
-      } else {
+      } else if (m.from !== state.nick) {
         state.unread.set(m.room, (state.unread.get(m.room) || 0) + 1);
       }
 
@@ -2253,6 +2264,8 @@
     if (state.pollAbort) { state.pollAbort.abort(); state.pollAbort = null; }
     const gen = ++state.pollGen;
     state.polling = true;
+    let consecutiveTokenReauths = 0;
+    let lastTokenReauthAt = 0;
     while (state.polling && state.pollGen === gen) {
       const ac = new AbortController();
       state.pollAbort = ac;
@@ -2264,12 +2277,14 @@
             member_token: state.memberToken,
             since_seq: state.lastSeq,
             timeout_secs: 25,
+            include_self: true,
             include_state: true,
             wake_on_state: true,
             all_rooms: true,
           }),
         });
         if (!state.polling || state.pollGen !== gen) break;
+        consecutiveTokenReauths = 0;
         setStatus(true);
         if (res.rooms) {
           state.rooms = res.rooms;
@@ -2299,8 +2314,36 @@
         if (err.name === "AbortError") continue;
         if (err.message === "unauthorized") break;
         setStatus(false);
-        if (err.message && err.message.includes("member_token")) {
-          try { await registerHuman(); } catch (_) {}
+        const isTokenErr =
+          err &&
+          (err.code === "member_token_invalid" ||
+            (err.status === 401 && String(err.message || "").toLowerCase().includes("member_token")) ||
+            String(err.message || "").toLowerCase().includes("member_token"));
+        if (isTokenErr) {
+          const now = Date.now();
+          if (
+            consecutiveTokenReauths >= 1 ||
+            (lastTokenReauthAt > 0 && now - lastTokenReauthAt < 15000)
+          ) {
+            stopLoops();
+            setStatus(false);
+            showToast(
+              "Disconnected: too many active sessions or session expired. Reload to reconnect.",
+              "error",
+            );
+            break;
+          }
+          consecutiveTokenReauths += 1;
+          lastTokenReauthAt = now;
+          state.memberToken = null;
+          try {
+            await registerHuman();
+          } catch (_) {
+            stopLoops();
+            setStatus(false);
+            showToast("Session could not be renewed. Reload to reconnect.", "error");
+            break;
+          }
         }
         if (!state.polling || state.pollGen !== gen) break;
         await new Promise((r) => setTimeout(r, 1500));
@@ -2346,7 +2389,13 @@
           return;
         } catch (err) {
           lastErr = err;
-          if (attempt === 0 && err.message && err.message.includes("member_token")) {
+          if (
+            attempt === 0 &&
+            err &&
+            (err.code === "member_token_invalid" ||
+              (err.message && err.message.toLowerCase().includes("member_token")))
+          ) {
+            state.memberToken = null;
             await registerHuman();
             continue;
           }
@@ -2603,14 +2652,18 @@
   $("logout-btn").onclick = async () => {
     stopLoops();
     if (state.memberToken) {
-      await api("/leave", {
-        method: "POST",
-        body: JSON.stringify({ member_token: state.memberToken }),
-      }).catch(() => {});
+      try {
+        await api("/leave", {
+          method: "POST",
+          body: JSON.stringify({ member_token: state.memberToken }),
+        });
+      } catch (_) {}
     }
     localStorage.removeItem("exchange_member_token");
     state.memberToken = null;
-    await api("/logout", { method: "POST" }).catch(() => {});
+    try {
+      await api("/logout", { method: "POST" });
+    } catch (_) {}
     location.reload();
   };
 
