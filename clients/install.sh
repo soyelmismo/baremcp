@@ -86,7 +86,6 @@ need() {
     }
 }
 
-need install
 need mktemp
 need uname
 
@@ -170,7 +169,8 @@ CHECKSUMS_URL="${BAREMCP_SHA256SUMS_URL:-https://github.com/$REPO/releases/lates
 mkdir -p "$INSTALL_DIR"
 tmp_bin="$(mktemp)"
 tmp_sums="$(mktemp)"
-trap 'rm -f "$tmp_bin" "$tmp_sums"' EXIT INT TERM
+tmp_target="$INSTALL_DIR/.baremcp.new.$$"
+trap 'rm -f "$tmp_bin" "$tmp_sums" "$tmp_target"' EXIT INT TERM
 
 download "$DOWNLOAD_URL" "$tmp_bin"
 
@@ -219,10 +219,28 @@ else
     fi
 fi
 
-install -m 755 "$tmp_bin" "$INSTALL_DIR/baremcp"
+cp "$tmp_bin" "$tmp_target"
+chmod 755 "$tmp_target"
+mv -f "$tmp_target" "$INSTALL_DIR/baremcp"
 
 sh_quote() {
     printf '%s' "$1" | sed "s/'/'\\\\''/g"
+}
+
+is_env_key_line() {
+    line="$1"
+    key="$2"
+    trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+    case "$trimmed" in
+        "$key"=*) return 0 ;;
+        export[[:space:]]*)
+            rest="$(printf '%s' "$trimmed" | sed 's/^export[[:space:]]*//')"
+            case "$rest" in
+                "$key"=*) return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
 }
 
 if [ -n "${BAREMCP_URL:-}" ] || [ -n "${BAREMCP_TOKEN:-}" ]; then
@@ -231,11 +249,30 @@ if [ -n "${BAREMCP_URL:-}" ] || [ -n "${BAREMCP_TOKEN:-}" ]; then
     (
         umask 077
         tmp_env="$(mktemp "$env_dir/.client.env.XXXXXX")"
+        url_written=0
+        token_written=0
         {
-            if [ -n "${BAREMCP_URL:-}" ]; then
+            if [ -f "$ENV_FILE" ]; then
+                while IFS= read -r line || [ -n "$line" ]; do
+                    if [ -n "${BAREMCP_URL:-}" ] && is_env_key_line "$line" "BAREMCP_URL"; then
+                        if [ "$url_written" = "0" ]; then
+                            printf "BAREMCP_URL='%s'\n" "$(sh_quote "$BAREMCP_URL")"
+                            url_written=1
+                        fi
+                    elif [ -n "${BAREMCP_TOKEN:-}" ] && is_env_key_line "$line" "BAREMCP_TOKEN"; then
+                        if [ "$token_written" = "0" ]; then
+                            printf "BAREMCP_TOKEN='%s'\n" "$(sh_quote "$BAREMCP_TOKEN")"
+                            token_written=1
+                        fi
+                    else
+                        printf '%s\n' "$line"
+                    fi
+                done < "$ENV_FILE"
+            fi
+            if [ -n "${BAREMCP_URL:-}" ] && [ "$url_written" = "0" ]; then
                 printf "BAREMCP_URL='%s'\n" "$(sh_quote "$BAREMCP_URL")"
             fi
-            if [ -n "${BAREMCP_TOKEN:-}" ]; then
+            if [ -n "${BAREMCP_TOKEN:-}" ] && [ "$token_written" = "0" ]; then
                 printf "BAREMCP_TOKEN='%s'\n" "$(sh_quote "$BAREMCP_TOKEN")"
             fi
         } > "$tmp_env"
