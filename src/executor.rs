@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -60,11 +61,58 @@ fn exit_status_code(status: ExitStatus) -> i32 {
     }
 }
 
+static SSH_MASTER_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn ssh_master_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let map_mutex = SSH_MASTER_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+async fn remove_stale_ssh_socket(path: &Path) {
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.extension().and_then(|e| e.to_str()) != Some("sock")
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let is_socket = tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.file_type().is_socket());
+        if !is_socket {
+            return;
+        }
+    }
+    let _ = tokio::fs::remove_file(path).await;
+}
+
 pub(crate) async fn ensure_ssh_control_master(
     host_label: &str,
     control_path_opt: &str,
     deadline: Instant,
 ) {
+    let lock_key = control_path_opt
+        .strip_prefix("ControlPath=")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host_label);
+    let master_lock = ssh_master_lock_for(lock_key);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
+    let Ok(_master_guard) = tokio::time::timeout(remaining, master_lock.lock()).await else {
+        return;
+    };
+
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return;
@@ -87,16 +135,24 @@ pub(crate) async fn ensure_ssh_control_master(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    if let Ok(Ok(status)) =
-        tokio::time::timeout(Duration::from_secs(2).min(remaining), check_cmd.status()).await
-        && status.success()
-    {
-        return;
-    }
+    let check_failed_cleanly =
+        match tokio::time::timeout(Duration::from_secs(2).min(remaining), check_cmd.status()).await
+        {
+            Ok(Ok(status)) if status.success() => return,
+            Ok(Ok(_)) => true,
+            Ok(Err(_)) | Err(_) => false,
+        };
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return;
+    }
+
+    if check_failed_cleanly
+        && let Some(sock_path) = control_path_opt.strip_prefix("ControlPath=")
+        && !sock_path.is_empty()
+    {
+        remove_stale_ssh_socket(Path::new(sock_path)).await;
     }
 
     let mut master_cmd = Command::new("ssh");

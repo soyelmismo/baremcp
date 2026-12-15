@@ -11,7 +11,8 @@ use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
 
 use super::dispatch::{DispatchBody, dispatch_payload, is_pure_initialize, parse_jsonrpc_payload};
-use super::session::{SessionStore, is_allowed_origin};
+pub use super::session::SessionStore;
+use super::session::is_allowed_origin;
 use crate::exchange::{ExchangeHttpConfig, ExchangeHub, exchange_routes};
 use crate::mcp::McpServer;
 use crate::oauth::{
@@ -44,6 +45,14 @@ fn is_oauth_active(cfg: &HttpConfig) -> bool {
 }
 
 pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
+    build_router_with_sessions(server, cfg, SessionStore::new())
+}
+
+pub fn build_router_with_sessions(
+    server: Arc<McpServer>,
+    cfg: HttpConfig,
+    sessions: SessionStore,
+) -> Router {
     let oauth_active = is_oauth_active(&cfg);
     let oauth_router = if oauth_active {
         match (&cfg.token, &cfg.public_url) {
@@ -67,7 +76,7 @@ pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
 
     let state = Arc::new(HttpState {
         server,
-        sessions: SessionStore::new(),
+        sessions,
         token: cfg.token,
         public_url: cfg.public_url,
         oauth_enabled: oauth_active,
@@ -115,7 +124,11 @@ pub async fn run_http(
 
     let oauth_active = is_oauth_active(&cfg);
     let exchange = Arc::clone(&server.exchange);
-    let app = build_router(server, cfg);
+    let app = build_router_with_sessions(
+        server,
+        cfg,
+        SessionStore::with_path(SessionStore::default_sessions_path()),
+    );
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("failed to bind {bind}: {e}"))?;

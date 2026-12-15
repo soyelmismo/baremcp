@@ -370,3 +370,183 @@ async fn health_redacts_metadata_without_auth_and_returns_full_details_with_bear
 
     open_srv.abort();
 }
+
+#[tokio::test]
+async fn mcp_session_persists_across_restart_hashed_and_revoked_on_delete() {
+    use baremcp::transport::http::{SessionStore, build_router_with_sessions};
+
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp-mcp-sessions-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let sessions_path = dir.join("mcp_sessions.json");
+
+    // 1. Instance 1: initialize creates a persisted Mcp-Session-Id
+    let app1 = build_router_with_sessions(
+        test_server(),
+        HttpConfig::default(),
+        SessionStore::with_path(sessions_path.clone()),
+    );
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+    let addr1 = l1.local_addr().expect("addr1");
+    let srv1 = tokio::spawn(async move {
+        let _ = axum::serve(l1, app1).await;
+    });
+
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1.0" }
+        }
+    })
+    .to_string();
+    let init_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        init_body.len(),
+        init_body
+    );
+    let (status, head, _) = raw_http_request(addr1, &init_req).await;
+    assert_eq!(status, 200);
+    let sid = extract_header(&head, "mcp-session-id").expect("Mcp-Session-Id header");
+    assert!(!sid.is_empty());
+
+    // Verify on-disk file stores only SHA-256 hashes (never raw UUID) and has 0o600 permissions
+    let raw_disk = std::fs::read_to_string(&sessions_path).expect("read sessions file");
+    assert!(
+        !raw_disk.contains(&sid),
+        "raw Mcp-Session-Id must never be stored on disk"
+    );
+    let disk_json: Value = serde_json::from_str(&raw_disk).expect("parse sessions json");
+    let map = disk_json["sessions"].as_object().expect("sessions object");
+    assert_eq!(map.len(), 1);
+    let (stored_key, _) = map.iter().next().expect("one entry");
+    assert_eq!(
+        stored_key.len(),
+        64,
+        "stored key must be 64-char SHA-256 hex"
+    );
+    assert!(
+        stored_key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "stored key must be lowercase hex"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sessions_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "sessions file must be 0o600");
+    }
+
+    srv1.abort();
+
+    // 2. Instance 2 (restarted with same sessions file): session remains valid without 404
+    let app2 = build_router_with_sessions(
+        test_server(),
+        HttpConfig::default(),
+        SessionStore::with_path(sessions_path.clone()),
+    );
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let addr2 = l2.local_addr().expect("addr2");
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(l2, app2).await;
+    });
+
+    let list_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    })
+    .to_string();
+    let list_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        list_body.len(),
+        list_body
+    );
+    let (status2, _, body2) = raw_http_request(addr2, &list_req).await;
+    assert_eq!(
+        status2, 200,
+        "persisted session must survive restart, got {status2}: {body2}"
+    );
+
+    // 3. DELETE /mcp revokes the session both in memory and on disk
+    let del_req = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n"
+    );
+    let (del_status, _, _) = raw_http_request(addr2, &del_req).await;
+    assert_eq!(del_status, 204);
+    srv2.abort();
+
+    // 4. Instance 3 (restarted after DELETE): revoked session returns 404
+    let app3 = build_router_with_sessions(
+        test_server(),
+        HttpConfig::default(),
+        SessionStore::with_path(sessions_path.clone()),
+    );
+    let l3 = TcpListener::bind("127.0.0.1:0").await.expect("bind3");
+    let addr3 = l3.local_addr().expect("addr3");
+    let srv3 = tokio::spawn(async move {
+        let _ = axum::serve(l3, app3).await;
+    });
+
+    let (status3, _, body3) = raw_http_request(addr3, &list_req).await;
+    assert_eq!(
+        status3, 404,
+        "revoked session must return 404 after restart, got {status3}: {body3}"
+    );
+    srv3.abort();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_session_store_discards_expired_and_recovers_corrupt_file() {
+    use baremcp::transport::http::SessionStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp-mcp-sessions-edge-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("mcp_sessions.json");
+
+    // 1. Expired session on disk is discarded on load
+    std::fs::write(
+        &path,
+        json!({
+            "sessions": {
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1
+            }
+        })
+        .to_string(),
+    )
+    .expect("write expired");
+    let store_expired = SessionStore::with_path(path.clone());
+    assert_eq!(store_expired.active_count().await, 0);
+
+    // 2. Corrupt file recovers cleanly without panic and remains writable
+    std::fs::write(&path, "{not valid json!!!").expect("write corrupt");
+    let store_corrupt = SessionStore::with_path(path.clone());
+    assert_eq!(store_corrupt.active_count().await, 0);
+    let sid = store_corrupt
+        .insert_new()
+        .await
+        .expect("insert after corrupt recovery");
+    assert!(store_corrupt.validate_and_touch(&sid).await);
+    assert_eq!(store_corrupt.active_count().await, 1);
+
+    // Reloading confirms clean persisted state
+    let store_reloaded = SessionStore::with_path(path.clone());
+    assert!(store_reloaded.validate_and_touch(&sid).await);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

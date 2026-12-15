@@ -1,60 +1,260 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, header};
-use tokio::sync::RwLock;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 pub const MAX_SESSIONS: usize = 1024;
 pub const SESSION_TTL: Duration = Duration::from_secs(3600);
+const SESSION_TTL_MS: u64 = SESSION_TTL.as_secs() * 1000;
+const PERSIST_THROTTLE_MS: u64 = 60_000;
+const SESSION_HASH_PREFIX: &[u8] = b"baremcp-mcp-session-v1:";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedSessions {
+    #[serde(default)]
+    sessions: HashMap<String, u64>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn hash_session_id(sid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(SESSION_HASH_PREFIX);
+    hasher.update(sid.as_bytes());
+    let digest = hasher.finalize();
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest.iter() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn load_sessions_from_path(path: &Path) -> HashMap<String, u64> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<PersistedSessions>(&content) else {
+        return HashMap::new();
+    };
+    let now = now_ms();
+    let mut valid: Vec<(String, u64)> = parsed
+        .sessions
+        .into_iter()
+        .filter(|(k, ts)| !k.is_empty() && now.saturating_sub(*ts) < SESSION_TTL_MS)
+        .collect();
+    if valid.len() > MAX_SESSIONS {
+        valid.sort_by_key(|b| std::cmp::Reverse(b.1));
+        valid.truncate(MAX_SESSIONS);
+    }
+    valid.into_iter().collect()
+}
+
+fn write_sessions_atomic(path: &Path, snapshot: &HashMap<String, u64>) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create sessions dir '{}': {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let payload = serde_json::to_vec_pretty(&PersistedSessions {
+        sessions: snapshot.clone(),
+    })
+    .map_err(|e| format!("failed to serialize mcp sessions: {e}"))?;
+
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mcp_sessions.json"),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp sessions file: {e}"))?;
+
+    if let Err(e) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temp sessions file: {e}"));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to commit sessions file '{}': {e}", path.display())
+    })
+}
 
 pub struct SessionStore {
-    sessions: RwLock<HashMap<String, Instant>>,
+    sessions: RwLock<HashMap<String, u64>>,
+    store_path: Option<PathBuf>,
+    persist_lock: Mutex<()>,
+    last_persist_ms: AtomicU64,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionStore {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            store_path: None,
+            persist_lock: Mutex::new(()),
+            last_persist_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn default_sessions_path() -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg.trim())
+                .join("baremcp")
+                .join("mcp_sessions.json");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home.trim())
+                .join(".config")
+                .join("baremcp")
+                .join("mcp_sessions.json");
+        }
+        PathBuf::from(".baremcp-mcp-sessions.json")
+    }
+
+    pub fn with_path(path: PathBuf) -> Self {
+        let loaded = load_sessions_from_path(&path);
+        Self {
+            sessions: RwLock::new(loaded),
+            store_path: Some(path),
+            persist_lock: Mutex::new(()),
+            last_persist_ms: AtomicU64::new(0),
+        }
+    }
+
+    async fn persist_latest(&self) {
+        let Some(path) = self.store_path.clone() else {
+            return;
+        };
+        let _persist_guard = self.persist_lock.lock().await;
+        let snapshot = {
+            let now = now_ms();
+            let guard = self.sessions.read().await;
+            guard
+                .iter()
+                .filter(|(_, ts)| now.saturating_sub(**ts) < SESSION_TTL_MS)
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<HashMap<String, u64>>()
+        };
+        let _ = tokio::task::spawn_blocking(move || write_sessions_atomic(&path, &snapshot)).await;
+        self.last_persist_ms.store(now_ms(), Ordering::Relaxed);
     }
 
     pub async fn insert_new(&self) -> Option<String> {
         let sid = Uuid::new_v4().to_string();
-        let now = Instant::now();
-        let mut sessions = self.sessions.write().await;
-        sessions.retain(|_, ts| now.saturating_duration_since(*ts) < SESSION_TTL);
-        if sessions.len() >= MAX_SESSIONS {
-            return None;
+        let hash = hash_session_id(&sid);
+        let now = now_ms();
+        {
+            let mut sessions = self.sessions.write().await;
+            sessions.retain(|_, ts| now.saturating_sub(*ts) < SESSION_TTL_MS);
+            if sessions.len() >= MAX_SESSIONS {
+                return None;
+            }
+            sessions.insert(hash, now);
         }
-        sessions.insert(sid.clone(), now);
+        self.persist_latest().await;
         Some(sid)
     }
 
     pub async fn validate_and_touch(&self, sid: &str) -> bool {
-        let now = Instant::now();
-        let mut sessions = self.sessions.write().await;
-        if let Some(ts) = sessions.get_mut(sid) {
-            if now.saturating_duration_since(*ts) < SESSION_TTL {
-                *ts = now;
-                return true;
+        let hash = hash_session_id(sid);
+        let now = now_ms();
+        let mut valid = false;
+        let mut expired = false;
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(ts) = sessions.get_mut(&hash) {
+                if now.saturating_sub(*ts) < SESSION_TTL_MS {
+                    *ts = now;
+                    valid = true;
+                } else {
+                    sessions.remove(&hash);
+                    expired = true;
+                }
             }
-            sessions.remove(sid);
+        }
+        if expired {
+            self.persist_latest().await;
+            return false;
+        }
+        if valid {
+            let last = self.last_persist_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= PERSIST_THROTTLE_MS {
+                self.persist_latest().await;
+            }
+            return true;
         }
         false
     }
 
     pub async fn remove(&self, sid: &str) {
-        self.sessions.write().await.remove(sid);
+        let hash = hash_session_id(sid);
+        let removed = self.sessions.write().await.remove(&hash).is_some();
+        if removed {
+            self.persist_latest().await;
+        }
     }
 
     pub async fn active_count(&self) -> usize {
-        let now = Instant::now();
+        let now = now_ms();
         self.sessions
             .read()
             .await
             .values()
-            .filter(|ts| now.saturating_duration_since(**ts) < SESSION_TTL)
+            .filter(|ts| now.saturating_sub(**ts) < SESSION_TTL_MS)
             .count()
     }
 }
