@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const DEFAULT_ROOM: &str = "general";
+pub const DM_ROOM_PREFIX: &str = "dm_";
 pub const DEFAULT_TTL_SECS: u64 = 180;
 pub const MIN_TTL_SECS: u64 = 1;
 pub const MAX_TTL_SECS: u64 = 3600;
@@ -28,6 +30,8 @@ pub const MAX_ASSIGNED_ROLE_LEN: usize = 256;
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_LEN: usize = 24;
 pub const MAX_ROOMS: usize = 128;
+pub const MAX_DM_ROOMS: usize = 256;
+pub const MAX_MENTIONS: usize = 64;
 pub const MAX_MEMBERS: usize = 512;
 pub const MAX_PROFILES: usize = 512;
 pub const MAX_ALLOWED_MEMBERS: usize = 256;
@@ -53,6 +57,8 @@ pub struct Message {
     pub ts_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,14 +82,27 @@ pub struct RoomInfo {
     pub members: Vec<String>,
     pub message_count: usize,
     pub last_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_participants: Option<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_peer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedRoomMeta {
     pub name: String,
+    #[serde(default)]
     pub topic: String,
+    #[serde(default)]
     pub private: bool,
+    #[serde(default)]
     pub allowed_members: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_participants: Option<[String; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +167,35 @@ pub fn now_ms() -> u64 {
 
 fn is_valid_ident_char(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+}
+
+pub fn is_dm_room_name(room: &str) -> bool {
+    room.starts_with(DM_ROOM_PREFIX)
+}
+
+pub fn dm_room_name(nick_a: &str, nick_b: &str) -> Result<String, ExchangeError> {
+    let a = normalize_nick(nick_a)?;
+    let b = normalize_nick(nick_b)?;
+    if a == b {
+        return Err(ExchangeError::InvalidParams(
+            "DM participants must be two distinct nicks".to_string(),
+        ));
+    }
+    let (min, max) = if a < b { (a, b) } else { (b, a) };
+    let mut hasher = Sha256::new();
+    hasher.update(min.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(max.as_bytes());
+    let digest = hasher.finalize();
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(DM_ROOM_PREFIX.len() + 16);
+    out.push_str(DM_ROOM_PREFIX);
+    for &byte in digest.iter().take(8) {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 pub fn normalize_nick(raw: &str) -> Result<String, ExchangeError> {
@@ -260,7 +308,7 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
 
-    while i < len {
+    while i < len && out.len() < MAX_MENTIONS {
         if bytes[i] == b'@' {
             let valid_boundary = i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric()
@@ -279,6 +327,9 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
                     let lower = candidate.to_ascii_lowercase();
                     if !out.contains(&lower) {
                         out.push(lower);
+                        if out.len() >= MAX_MENTIONS {
+                            break;
+                        }
                     }
                 }
                 i = end;

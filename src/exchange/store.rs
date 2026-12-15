@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,22 @@ pub fn default_exchange_dir() -> PathBuf {
     PathBuf::from(".baremcp-exchange")
 }
 
+fn ensure_private_dir(path: &Path, label: &str) -> Result<(), String> {
+    fs::create_dir_all(path)
+        .map_err(|e| format!("failed to create {label} '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "failed to set permissions on {label} '{}': {e}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut tmp_name = path
         .file_name()
@@ -88,7 +104,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     })
 }
 
-pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> LoadedState {
+pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> Result<LoadedState, String> {
     let mut loaded = LoadedState {
         rooms: Vec::new(),
         profiles: BTreeMap::new(),
@@ -98,10 +114,23 @@ pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> LoadedState {
     };
 
     let meta_path = dir.join("rooms.json");
-    if let Ok(content) = fs::read_to_string(&meta_path)
-        && let Ok(parsed) = serde_json::from_str::<RoomsFile>(&content)
-    {
-        loaded.rooms = parsed.rooms;
+    match fs::read_to_string(&meta_path) {
+        Ok(content) => {
+            let parsed = serde_json::from_str::<RoomsFile>(&content).map_err(|e| {
+                format!(
+                    "failed to parse rooms metadata '{}': {e}",
+                    meta_path.display()
+                )
+            })?;
+            loaded.rooms = parsed.rooms;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to read rooms metadata '{}': {e}",
+                meta_path.display()
+            ));
+        }
     }
 
     let profiles_path = dir.join("profiles.json");
@@ -156,40 +185,56 @@ pub fn load_state(dir: &Path, retention_days: u64, now_ms: u64) -> LoadedState {
             let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
-            let reader = BufReader::new(file);
+            let mut reader = BufReader::new(file);
             let mut ring = VecDeque::new();
             let mut retained_lines = Vec::new();
             let mut dropped_any = false;
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(msg) = serde_json::from_str::<Message>(trimmed) {
-                    if msg.seq > loaded.max_seq {
-                        loaded.max_seq = msg.seq;
+            let mut io_error = false;
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let Ok(line) = std::str::from_utf8(&buf) else {
+                            dropped_any = true;
+                            continue;
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(msg) = serde_json::from_str::<Message>(trimmed) {
+                            if msg.seq > loaded.max_seq {
+                                loaded.max_seq = msg.seq;
+                            }
+                            if msg.ts_ms < cutoff_ms {
+                                dropped_any = true;
+                                continue;
+                            }
+                            retained_lines.push(trimmed.to_string());
+                            if ring.len() >= MAX_ROOM_HISTORY_IN_MEM {
+                                ring.pop_front();
+                            }
+                            ring.push_back(msg);
+                        } else {
+                            dropped_any = true;
+                        }
                     }
-                    if msg.ts_ms < cutoff_ms {
-                        dropped_any = true;
-                        continue;
+                    Err(_) => {
+                        io_error = true;
+                        break;
                     }
-                    retained_lines.push(trimmed.to_string());
-                    if ring.len() >= MAX_ROOM_HISTORY_IN_MEM {
-                        ring.pop_front();
-                    }
-                    ring.push_back(msg);
-                } else {
-                    dropped_any = true;
                 }
             }
-            if dropped_any {
+            if dropped_any && !io_error {
                 let _ = rewrite_jsonl(&path, &retained_lines);
             }
             loaded.messages.insert(room_name, ring);
         }
     }
 
-    loaded
+    Ok(loaded)
 }
 
 fn rewrite_jsonl(path: &Path, lines: &[String]) -> Result<(), String> {
@@ -202,8 +247,7 @@ fn rewrite_jsonl(path: &Path, lines: &[String]) -> Result<(), String> {
 }
 
 pub fn save_rooms_meta(dir: &Path, rooms: &[PersistedRoomMeta]) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create exchange dir '{}': {e}", dir.display()))?;
+    ensure_private_dir(dir, "exchange dir")?;
     let payload = serde_json::to_string_pretty(&RoomsFile {
         rooms: rooms.to_vec(),
     })
@@ -214,8 +258,7 @@ pub fn save_rooms_meta(dir: &Path, rooms: &[PersistedRoomMeta]) -> Result<(), St
 }
 
 pub fn save_profiles(dir: &Path, profiles: &BTreeMap<String, String>) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create exchange dir '{}': {e}", dir.display()))?;
+    ensure_private_dir(dir, "exchange dir")?;
     let list: Vec<NickProfile> = profiles
         .iter()
         .map(|(nick, assigned_role)| NickProfile {
@@ -231,8 +274,7 @@ pub fn save_profiles(dir: &Path, profiles: &BTreeMap<String, String>) -> Result<
 }
 
 pub fn save_sessions(dir: &Path, sessions: &[PersistedSession]) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create exchange dir '{}': {e}", dir.display()))?;
+    ensure_private_dir(dir, "exchange dir")?;
     let payload = serde_json::to_string_pretty(&SessionsFile {
         sessions: sessions.to_vec(),
     })
@@ -243,18 +285,16 @@ pub fn save_sessions(dir: &Path, sessions: &[PersistedSession]) -> Result<(), St
 }
 
 pub fn append_message(dir: &Path, msg: &Message) -> Result<(), String> {
+    let room_name =
+        normalize_room(&msg.room).map_err(|e| format!("invalid room name for message: {e}"))?;
+    ensure_private_dir(dir, "exchange dir")?;
     let rooms_dir = dir.join("rooms");
-    fs::create_dir_all(&rooms_dir).map_err(|e| {
-        format!(
-            "failed to create exchange rooms dir '{}': {e}",
-            rooms_dir.display()
-        )
-    })?;
+    ensure_private_dir(&rooms_dir, "exchange rooms dir")?;
     let mut line =
         serde_json::to_string(msg).map_err(|e| format!("failed to serialize message: {e}"))?;
     line.push('\n');
 
-    let path = rooms_dir.join(format!("{}.jsonl", msg.room));
+    let path = rooms_dir.join(format!("{room_name}.jsonl"));
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -299,8 +339,7 @@ pub fn save_cookie_sessions(
     dir: &Path,
     sessions: &std::collections::HashMap<String, u64>,
 ) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create exchange dir '{}': {e}", dir.display()))?;
+    ensure_private_dir(dir, "exchange dir")?;
     let payload = serde_json::to_string_pretty(&CookieSessionsFile {
         sessions: sessions.clone(),
     })

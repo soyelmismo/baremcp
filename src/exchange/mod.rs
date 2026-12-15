@@ -8,4 +8,7 @@ pub use hub::{
     CreateRoomParams, ExchangeActionRequest, ExchangeHub, HistoryParams, PollParams, PollResult,
     RegisterParams, RegisterResult, SearchParams, SendParams, StateSnapshot,
 };
-pub use model::{ExchangeError, MemberInfo, Message, Role, RoomInfo};
+pub use model::{
+    DM_ROOM_PREFIX, ExchangeError, MemberInfo, Message, Role, RoomInfo, dm_room_name,
+    is_dm_room_name,
+};

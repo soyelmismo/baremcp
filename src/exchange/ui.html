@@ -2,237 +2,1046 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>baremcp · Exchange</title>
+<script>
+(() => {
+  try {
+    const saved = localStorage.getItem("exchange_theme");
+    const theme = saved === "light" || saved === "dark"
+      ? saved
+      : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.dataset.theme = theme;
+  } catch (_) {
+    document.documentElement.dataset.theme = "dark";
+  }
+})();
+</script>
 <style>
-  :root {
+  :root,
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #f6f8fa;
+    --surface-hover: #eef1f4;
+    --surface-active: #e6f0fc;
+    --elevated: #ffffff;
+    --code-bg: #f3f5f7;
+    --border: #d8dee4;
+    --border-subtle: #e8ecf0;
+    --text: #1f2328;
+    --text-secondary: #57606a;
+    --accent: #0969da;
+    --accent-hover: #0550ae;
+    --accent-fg: #ffffff;
+    --accent-subtle: #ddf4ff;
+    --human: #1a7f37;
+    --human-bg: #dafbe1;
+    --agent: #0969da;
+    --agent-bg: #ddf4ff;
+    --warn: #9a6700;
+    --warn-bg: #fff8c5;
+    --warn-border: #d4a72c;
+    --danger: #cf222e;
+    --danger-bg: #ffebe9;
+    --shadow: 0 8px 24px rgba(31, 35, 40, 0.12);
+    --backdrop: rgba(31, 35, 40, 0.42);
+    --selection-bg: rgba(9, 105, 218, 0.18);
+  }
+
+  [data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0d1117;
-    --panel: #161b22;
-    --panel-2: #1c222b;
-    --border: #2b323c;
+    --surface: #161b22;
+    --surface-hover: #1f2630;
+    --surface-active: #1a2c42;
+    --elevated: #1c2128;
+    --code-bg: #161b22;
+    --border: #30363d;
+    --border-subtle: #21262d;
     --text: #e6edf3;
-    --muted: #8b949e;
+    --text-secondary: #8b949e;
     --accent: #58a6ff;
+    --accent-hover: #79c0ff;
+    --accent-fg: #0d1117;
+    --accent-subtle: rgba(88, 166, 255, 0.16);
     --human: #3fb950;
+    --human-bg: rgba(63, 185, 80, 0.16);
     --agent: #79c0ff;
-    --warn: #d29922;
+    --agent-bg: rgba(121, 192, 255, 0.16);
+    --warn: #e3b341;
+    --warn-bg: rgba(210, 153, 34, 0.16);
+    --warn-border: rgba(210, 153, 34, 0.45);
     --danger: #f85149;
-    --mention-bg: rgba(88, 166, 255, 0.16);
-    --mention-me-bg: rgba(210, 153, 34, 0.18);
+    --danger-bg: rgba(248, 81, 73, 0.16);
+    --shadow: 0 10px 28px rgba(1, 4, 9, 0.55);
+    --backdrop: rgba(1, 4, 9, 0.65);
+    --selection-bg: rgba(88, 166, 255, 0.28);
   }
-  * { box-sizing: border-box; }
+
+  * {
+    box-sizing: border-box;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+
+  ::selection {
+    background: var(--selection-bg);
+    color: var(--text);
+  }
+
   html, body {
-    margin: 0; height: 100%; background: var(--bg); color: var(--text);
-    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    margin: 0;
+    height: 100%;
+    height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font: 400 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
   }
-  button, input, textarea { font: inherit; color: inherit; }
+
+  button, input, textarea {
+    font: inherit;
+    color: inherit;
+    caret-color: var(--accent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   .hidden { display: none !important; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .icon {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .icon-sm { width: 14px; height: 14px; }
 
   /* Login screen */
   #login-view {
-    height: 100%; display: flex; align-items: center; justify-content: center; padding: 20px;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: max(20px, env(safe-area-inset-top)) 20px max(20px, env(safe-area-inset-bottom));
+    background: var(--surface);
   }
   .login-card {
-    width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border);
-    border-radius: 12px; padding: 24px;
+    width: 100%;
+    max-width: 380px;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 24px;
+    box-shadow: var(--shadow);
   }
-  .login-card h1 { margin: 0 0 6px; font-size: 18px; }
-  .login-card p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
-  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
-  .field label { font-size: 12px; color: var(--muted); }
-  .input {
-    width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 9px 11px; outline: none;
+  .login-card h1 {
+    margin: 0 0 6px;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
   }
-  .input:focus { border-color: var(--accent); }
-  .btn {
-    background: var(--accent); color: #09111a; border: 0; border-radius: 8px;
-    padding: 8px 14px; font-weight: 600; cursor: pointer;
+  .login-card p {
+    margin: 0 0 18px;
+    color: var(--text-secondary);
+    font-size: 13px;
   }
-  .btn:hover { filter: brightness(1.08); }
-  .btn-ghost {
-    background: transparent; color: var(--muted); border: 1px solid var(--border);
-    border-radius: 7px; padding: 5px 10px; cursor: pointer; font-size: 12px;
+  .login-card code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    background: var(--code-bg);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 5px;
+    border-radius: 4px;
   }
-  .btn-ghost:hover { color: var(--text); border-color: var(--muted); }
-  .error-text { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 16px; }
 
-  /* App layout */
+  /* Form controls */
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+  .input {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 11px;
+    min-height: 36px;
+    transition: border-color 150ms ease;
+  }
+  .input:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--selection-bg); }
+  .input::placeholder { color: var(--text-secondary); opacity: 0.85; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 7px 14px;
+    min-height: 36px;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background-color 150ms ease, opacity 150ms ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-danger { background: var(--danger); color: #ffffff; }
+  .btn-danger:hover:not(:disabled) { filter: brightness(0.92); background: var(--danger); }
+
+  .btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    min-height: 32px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface-hover);
+    border-color: var(--text-secondary);
+  }
+  .btn-ghost:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 6px;
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+  .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .icon-btn[aria-pressed="false"] { color: var(--text-secondary); opacity: 0.72; }
+
+  .error-text {
+    color: var(--danger);
+    font-size: 12px;
+    margin-top: 6px;
+    min-height: 16px;
+  }
+
+  /* App shell */
   #app-view {
-    height: 100%; display: grid; grid-template-columns: 260px 1fr;
+    height: 100%;
+    height: 100dvh;
+    display: grid;
+    grid-template-columns: 272px 1fr;
+    position: relative;
   }
+
+  #sidebar-backdrop {
+    display: none;
+  }
+
   aside {
-    background: var(--panel); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; min-height: 0;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
   }
+
   .brand {
-    padding: 14px 16px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 14px;
+    min-height: 54px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
-  .brand-title { font-weight: 700; letter-spacing: 0.2px; }
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .brand-title {
+    font-weight: 600;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
   .status-dot {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
   }
   .status-dot::before {
-    content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--human);
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--human);
   }
   .status-dot.offline::before { background: var(--warn); }
 
-  .side-scroll { flex: 1; overflow-y: auto; padding: 12px 10px; }
+  .side-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 8px 14px;
+  }
+
   .section-head {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 4px 8px; margin-top: 6px; font-size: 11px; font-weight: 700;
-    text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px 4px;
+    margin-top: 12px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
   }
-  .icon-btn {
-    background: transparent; border: 0; color: var(--muted); cursor: pointer;
-    padding: 2px 6px; border-radius: 5px; font-size: 15px; line-height: 1;
+  .section-head:first-child { margin-top: 0; }
+  .section-empty {
+    padding: 6px 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
   }
-  .icon-btn:hover { background: var(--panel-2); color: var(--text); }
 
-  .room-item, .member-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 6px 8px; border-radius: 7px; cursor: pointer; user-select: none;
+  .nav-item {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    min-height: 32px;
+    border-radius: 6px;
+    cursor: pointer;
+    color: var(--text-secondary);
+    transition: background-color 140ms ease, color 140ms ease;
   }
-  .room-item:hover, .member-item:hover { background: var(--panel-2); }
-  .room-item.active { background: rgba(88, 166, 255, 0.14); color: #fff; }
-  .room-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nav-item:hover { background: var(--surface-hover); color: var(--text); }
+  .nav-item.active {
+    background: var(--surface-active);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .nav-item-main {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+  .nav-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .presence-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--human);
+    flex-shrink: 0;
+  }
+  .presence-dot.away {
+    background: transparent;
+    border: 1.5px solid var(--border);
+  }
   .unread-badge {
-    background: var(--accent); color: #09111a; font-size: 11px; font-weight: 700;
-    padding: 1px 6px; border-radius: 99px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    line-height: 1.35;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
   }
 
-  .member-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .member-nick { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* Online member rows */
+  .member-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    border-radius: 6px;
+    padding: 2px 4px 2px 2px;
+    transition: background-color 140ms ease;
+  }
+  .member-row:hover,
+  .member-row:focus-within {
+    background: var(--surface-hover);
+  }
+  .member-trigger {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    padding: 5px 6px;
+    text-align: left;
+    cursor: pointer;
+    border-radius: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .member-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .member-nick {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .member-self-tag {
+    font-size: 11px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+  .member-role-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .member-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    opacity: 0.35;
+    transition: opacity 140ms ease;
+  }
+  .member-row:hover .member-actions,
+  .member-row:focus-within .member-actions {
+    opacity: 1;
+  }
+  .member-act-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .member-act-btn:hover { background: var(--bg); color: var(--text); }
+  .member-act-btn.danger:hover { background: var(--danger-bg); color: var(--danger); }
+
   .badge {
-    font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 1px 5px;
-    border-radius: 4px; letter-spacing: 0.3px; flex-shrink: 0;
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    padding: 1px 5px;
+    border-radius: 4px;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+    line-height: 1.4;
   }
-  .badge-human { background: rgba(63, 185, 80, 0.16); color: var(--human); }
-  .badge-agent { background: rgba(121, 192, 255, 0.16); color: var(--agent); }
+  .badge-human { background: var(--human-bg); color: var(--human); }
+  .badge-agent { background: var(--agent-bg); color: var(--agent); }
   .tag-pill {
-    font-size: 10px; color: var(--muted); background: var(--bg);
-    border: 1px solid var(--border); padding: 0 5px; border-radius: 4px;
+    font-size: 10px;
+    color: var(--text-secondary);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 0 5px;
+    border-radius: 4px;
+    flex-shrink: 0;
   }
-  .kick-btn {
-    opacity: 0; background: transparent; border: 0; color: var(--muted);
-    cursor: pointer; padding: 0 4px; border-radius: 4px; font-size: 13px;
-  }
-  .member-item:hover .kick-btn { opacity: 1; }
-  .kick-btn:hover { color: var(--danger); background: rgba(248, 81, 73, 0.12); }
 
   .side-footer {
-    border-top: 1px solid var(--border); padding: 10px 12px;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    border-top: 1px solid var(--border);
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
-  .me-box { display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }
-  .me-box:hover .me-nick { text-decoration: underline; }
-  .me-nick { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .me-box {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    padding: 4px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .me-box:hover { background: var(--surface-hover); }
+  .me-nick {
+    font-weight: 600;
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
-  /* Main chat area */
-  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  /* Main conversation pane */
+  main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
   .chat-header {
-    padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 18px;
+    min-height: 54px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
-  .chat-title-wrap { min-width: 0; }
-  .chat-title { font-weight: 700; font-size: 15px; }
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  #menu-toggle {
+    display: none;
+  }
+  .chat-title-wrap { min-width: 0; flex: 1; }
+  .chat-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .chat-title {
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .chat-title-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .chat-topic {
-    font-size: 12px; color: var(--muted); overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .chat-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .header-role-pill {
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 99px;
+    padding: 0 7px;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
+  .chat-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* Search */
+  .search-wrap { position: relative; }
+  .search-input-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .search-icon {
+    position: absolute;
+    left: 9px;
+    color: var(--text-secondary);
+    pointer-events: none;
+  }
+  #search-input {
+    width: 190px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 10px 5px 30px;
+    min-height: 32px;
+    font-size: 12px;
+    transition: border-color 150ms ease, width 180ms ease;
+  }
+  #search-input:focus {
+    border-color: var(--accent);
+    outline: none;
+    width: 240px;
+    box-shadow: 0 0 0 3px var(--selection-bg);
+  }
+  #search-results {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    width: min(360px, calc(100vw - 24px));
+    max-height: 340px;
+    overflow-y: auto;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    z-index: 30;
+  }
+  .search-item {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 9px 12px;
+    cursor: pointer;
+    display: block;
+    font-size: 12px;
+  }
+  .search-item:last-child { border-bottom: 0; }
+  .search-item:hover { background: var(--surface-hover); }
+  .search-meta {
+    color: var(--text-secondary);
+    font-size: 11px;
+    margin-bottom: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .search-snippet {
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .search-empty {
+    padding: 12px;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+
+  /* Messages */
   #messages {
-    flex: 1; overflow-y: auto; padding: 14px 18px; display: flex;
-    flex-direction: column; gap: 8px;
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
   .empty-state {
-    margin: auto; color: var(--muted); text-align: center; font-size: 13px;
+    margin: auto;
+    max-width: 38ch;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 13px;
+    padding: 24px 16px;
   }
+  .empty-state strong {
+    display: block;
+    color: var(--text);
+    font-size: 14px;
+    margin-bottom: 4px;
+  }
+
   .msg {
-    padding: 7px 10px; border-radius: 8px; background: rgba(255, 255, 255, 0.015);
+    padding: 8px 12px;
+    border-radius: 8px;
     border: 1px solid transparent;
+    transition: background-color 120ms ease;
   }
+  .msg:hover { background: var(--surface); }
   .msg.mentioned-me {
-    background: var(--mention-me-bg); border-color: rgba(210, 153, 34, 0.35);
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
   }
-  .msg-head { display: flex; align-items: baseline; gap: 7px; margin-bottom: 2px; }
-  .msg-from { font-weight: 700; }
-  .msg-time { font-size: 11px; color: var(--muted); }
-  .msg-seq { font-size: 10px; color: var(--muted); opacity: 0.65; margin-left: auto; }
-  .msg-body { white-space: pre-wrap; word-break: break-word; }
+  .msg-head {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    margin-bottom: 3px;
+    flex-wrap: wrap;
+  }
+  .msg-from { font-weight: 600; font-size: 13.5px; }
+  .msg-time {
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .msg-seq {
+    font-size: 11px;
+    color: var(--text-secondary);
+    opacity: 0.72;
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+  .msg-body {
+    max-width: 72ch;
+    word-break: break-word;
+    line-height: 1.55;
+    color: var(--text);
+  }
+
+  /* Markdown typography inside messages */
+  .md-p { margin: 0 0 6px; }
+  .md-p:last-child { margin-bottom: 0; }
+  .md-list { margin: 4px 0 6px; padding-left: 20px; }
+  .md-list:last-child { margin-bottom: 0; }
+  .md-list li { margin: 2px 0; }
+  .md-quote {
+    margin: 6px 0;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text-secondary);
+  }
+  .md-inline-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.88em;
+    background: var(--code-bg);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .code-block {
+    margin: 8px 0;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--code-bg);
+    overflow: hidden;
+  }
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .code-lang {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    text-transform: lowercase;
+  }
+  .copy-code-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: transparent;
+    border: 0;
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .copy-code-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .code-block pre {
+    margin: 0;
+    padding: 10px 12px;
+    overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.48;
+  }
+  .md-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .md-link:hover { color: var(--accent-hover); }
   .mention {
-    background: var(--mention-bg); color: var(--accent);
-    padding: 0 4px; border-radius: 4px; font-weight: 600;
+    background: var(--accent-subtle);
+    color: var(--accent);
+    padding: 0 4px;
+    border-radius: 4px;
+    font-weight: 600;
   }
 
   /* Composer */
   .composer-wrap {
-    position: relative; padding: 12px 18px 16px; border-top: 1px solid var(--border);
-    background: var(--panel);
+    position: relative;
+    padding: 12px 18px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
   }
-  .composer { display: flex; gap: 8px; align-items: flex-end; }
+  .composer {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+  }
   #msg-input {
-    flex: 1; resize: none; min-height: 40px; max-height: 150px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 9px 12px; outline: none; line-height: 1.4;
+    flex: 1;
+    resize: none;
+    min-height: 40px;
+    max-height: 160px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    line-height: 1.45;
+    transition: border-color 150ms ease;
   }
-  #msg-input:focus { border-color: var(--accent); }
+  #msg-input:focus {
+    border-color: var(--accent);
+    outline: none;
+    box-shadow: 0 0 0 3px var(--selection-bg);
+  }
+  #msg-input::placeholder { color: var(--text-secondary); opacity: 0.85; }
+  #send-btn { min-height: 40px; padding: 0 14px; flex-shrink: 0; }
+
   #mention-menu {
-    position: absolute; bottom: 72px; left: 18px; min-width: 200px; max-height: 180px;
-    overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border);
-    border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); z-index: 20;
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 18px;
+    min-width: 220px;
+    max-width: calc(100% - 36px);
+    max-height: 200px;
+    overflow-y: auto;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    z-index: 25;
   }
   .mention-opt {
-    padding: 6px 10px; cursor: pointer; display: flex; align-items: center;
-    justify-content: space-between; gap: 8px; font-size: 13px;
+    padding: 7px 10px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
   }
-  .mention-opt:hover, .mention-opt.selected { background: rgba(88, 166, 255, 0.18); }
+  .mention-opt:hover,
+  .mention-opt.selected { background: var(--surface-active); }
+  .mention-opt-role { font-size: 11px; color: var(--text-secondary); }
 
-  /* Modal */
-  .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6);
-    display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+  /* Native accessible dialogs */
+  dialog.app-dialog {
+    width: min(400px, calc(100vw - 24px));
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--elevated);
+    color: var(--text);
+    box-shadow: var(--shadow);
   }
-  .modal {
-    width: 100%; max-width: 380px; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 12px; padding: 20px;
+  dialog.app-dialog::backdrop {
+    background: var(--backdrop);
   }
-  .modal h2 { margin: 0 0 12px; font-size: 16px; }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-  .check-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
+  .dialog-form { padding: 20px; }
+  .dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .dialog-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  .dialog-desc {
+    margin: 0 0 14px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 16px;
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 12px;
+    font-size: 13px;
+    cursor: pointer;
+  }
 
+  /* Toast region */
+  #toast-region {
+    position: fixed;
+    right: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 60;
+    pointer-events: none;
+    max-width: min(360px, calc(100vw - 32px));
+  }
+  .toast {
+    pointer-events: auto;
+    background: var(--elevated);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .toast-error {
+    border-color: var(--danger);
+    background: var(--danger-bg);
+    color: var(--danger);
+  }
 
-  .member-col { display: flex; flex-direction: column; min-width: 0; }
-  .member-role-sub {
-    font-size: 11px; color: var(--muted); overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; max-width: 170px;
+  /* Touch devices: keep secondary member actions visible */
+  @media (hover: none) {
+    .member-actions { opacity: 1; }
   }
-  .member-btns { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-  .search-wrap { position: relative; }
-  #search-input {
-    width: 180px; background: var(--bg); border: 1px solid var(--border);
-    border-radius: 7px; padding: 5px 9px; font-size: 12px; outline: none;
-  }
-  #search-input:focus { border-color: var(--accent); width: 230px; }
-  #search-results {
-    position: absolute; top: 34px; right: 0; width: 340px; max-height: 320px;
-    overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border);
-    border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5); z-index: 30;
-  }
-  .search-item {
-    padding: 8px 10px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 12px;
-  }
-  .search-item:hover { background: rgba(88, 166, 255, 0.14); }
-  .search-meta { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
 
-  @media (max-width: 720px) {
+  /* Mobile responsive layout */
+  @media (max-width: 768px) {
     #app-view { grid-template-columns: 1fr; }
-    aside { display: none; }
-    aside.open {
-      display: flex; position: fixed; inset: 0 25% 0 0; z-index: 40;
-      box-shadow: 0 0 30px rgba(0, 0, 0, 0.7);
+    #menu-toggle {
+      display: inline-flex;
+      width: 44px;
+      height: 44px;
+      flex-shrink: 0;
+    }
+
+    #sidebar-backdrop {
+      display: block;
+      position: fixed;
+      inset: 0;
+      background: var(--backdrop);
+      z-index: 35;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease-out;
+    }
+    #sidebar-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    aside {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: min(300px, 86vw);
+      z-index: 40;
+      transform: translateX(-100%);
+      transition: transform 180ms ease-out;
+      box-shadow: var(--shadow);
+    }
+    aside.open { transform: translateX(0); }
+
+    .chat-header { padding: 8px 10px; gap: 8px; }
+    #messages { padding: 12px; }
+    .composer-wrap { padding: 10px 12px max(12px, env(safe-area-inset-bottom)); }
+    #mention-menu { left: 12px; max-width: calc(100% - 24px); }
+
+    /* Ensure >= 44px touch targets on mobile */
+    .icon-btn,
+    .btn-ghost,
+    .btn,
+    .nav-item,
+    .member-trigger,
+    .member-act-btn,
+    .me-box,
+    #send-btn {
+      min-height: 44px;
+    }
+    .icon-btn,
+    .member-act-btn {
+      min-width: 44px;
+      width: 44px;
+      height: 44px;
+    }
+    .member-actions { opacity: 1; gap: 0; }
+
+    /* Search adapts cleanly to 320px viewports */
+    #search-input {
+      width: 112px;
+      min-height: 44px;
+    }
+    #search-input:focus {
+      width: 150px;
+    }
+    #search-results {
+      position: fixed;
+      top: calc(58px + env(safe-area-inset-top));
+      left: 12px;
+      right: 12px;
+      width: auto;
+      max-height: 60dvh;
     }
   }
 </style>
@@ -247,69 +1056,103 @@
       <label for="token-input">Token</label>
       <input id="token-input" class="input" type="password" autocomplete="current-password" required placeholder="BAREMCP_TOKEN">
     </div>
-    <button class="btn" type="submit" style="width:100%">Connect</button>
-    <div id="login-error" class="error-text"></div>
+    <button id="login-submit" class="btn" type="submit" style="width:100%">Connect</button>
+    <div id="login-error" class="error-text" role="alert"></div>
   </form>
 </div>
 
 <div id="app-view" class="hidden">
-  <aside id="sidebar">
+  <div id="sidebar-backdrop" aria-hidden="true"></div>
+  <aside id="sidebar" aria-label="Workspace navigation">
     <div class="brand">
-      <span class="brand-title">Exchange</span>
+      <div class="brand-left">
+        <span class="brand-title">Exchange</span>
+      </div>
       <span id="conn-status" class="status-dot">Live</span>
     </div>
+
     <div class="side-scroll">
       <div class="section-head">
-        <span>Rooms</span>
-        <button id="new-room-btn" class="icon-btn" title="Create room">+</button>
+        <span>Channels</span>
+        <button id="new-room-btn" class="icon-btn" type="button" title="Create channel" aria-label="Create channel">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
       </div>
-      <div id="rooms-list"></div>
+      <div id="rooms-list" role="list"></div>
 
-      <div class="section-head" style="margin-top:16px">
-        <span>Online (<span id="online-count">0</span>)</span>
+      <div class="section-head">
+        <span>Direct Messages</span>
       </div>
-      <div id="members-list"></div>
+      <div id="dms-list" role="list"></div>
+
+      <div class="section-head">
+        <span>Online (<span id="online-count" class="tabular">0</span>)</span>
+      </div>
+      <div id="members-list" role="list"></div>
     </div>
+
     <div class="side-footer">
-      <div id="edit-nick-btn" class="me-box" title="Change your human nick">
+      <button id="edit-nick-btn" class="me-box" type="button" title="Change your nick">
         <span class="badge badge-human">human</span>
         <span id="me-nick" class="me-nick">miguel</span>
-      </div>
-      <button id="logout-btn" class="btn-ghost hidden">Logout</button>
+      </button>
+      <button id="logout-btn" class="btn-ghost hidden" type="button">Logout</button>
     </div>
   </aside>
 
   <main>
     <header class="chat-header">
-      <div class="chat-title-wrap">
-        <div id="room-title" class="chat-title">#general</div>
-        <div id="room-topic" class="chat-topic"></div>
+      <div class="header-left">
+        <button id="menu-toggle" class="icon-btn" type="button" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="chat-title-wrap">
+          <div class="chat-title-row">
+            <div id="room-title" class="chat-title"></div>
+            <span id="room-peer-meta" class="hidden"></span>
+          </div>
+          <div id="room-topic" class="chat-topic"></div>
+        </div>
       </div>
+
       <div class="chat-actions">
         <div class="search-wrap">
-          <input id="search-input" type="search" placeholder="Search history...">
-          <div id="search-results" class="hidden"></div>
+          <div class="search-input-box">
+            <svg class="icon icon-sm search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="search-input" type="search" placeholder="Search (⌘K)" aria-label="Search history">
+          </div>
+          <div id="search-results" class="hidden" role="listbox" aria-label="Search results"></div>
         </div>
-        <button id="invite-btn" class="btn-ghost hidden">+ Invite</button>
-        <button id="menu-toggle" class="btn-ghost" style="display:none">Rooms</button>
+        <button id="invite-btn" class="btn-ghost hidden" type="button">Invite</button>
+        <button id="sound-toggle" class="icon-btn" type="button" title="Toggle notification sound" aria-label="Toggle notification sound" aria-pressed="true"></button>
+        <button id="theme-toggle" class="icon-btn" type="button" title="Switch theme" aria-label="Switch color theme"></button>
       </div>
     </header>
 
-    <div id="messages"></div>
+    <div id="messages" role="log" aria-live="polite"></div>
 
     <div class="composer-wrap">
-      <div id="mention-menu" class="hidden"></div>
+      <div id="mention-menu" class="hidden" role="listbox" aria-label="Mention suggestions"></div>
       <div class="composer">
-        <textarea id="msg-input" rows="1" placeholder="Message #general — use @nick to mention"></textarea>
-        <button id="send-btn" class="btn" type="button">Send</button>
+        <textarea id="msg-input" rows="1" placeholder="Message #general... (@ to mention)"></textarea>
+        <button id="send-btn" class="btn" type="button">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4Z"/></svg>
+          <span>Send</span>
+        </button>
       </div>
     </div>
   </main>
 </div>
 
-<div id="room-modal" class="modal-backdrop hidden">
-  <form id="room-form" class="modal">
-    <h2>Create room</h2>
+<!-- Dialogs -->
+<dialog id="room-dialog" class="app-dialog" aria-labelledby="room-dialog-title">
+  <form id="room-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="room-dialog-title">Create channel</h2>
+      <button type="button" class="icon-btn" data-close-dialog="room-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
     <div class="field">
       <label for="room-name-in">Name (e.g. baremcp, openproxy)</label>
       <input id="room-name-in" class="input" required pattern="[a-zA-Z0-9._#-]+" placeholder="baremcp">
@@ -319,23 +1162,119 @@
       <input id="room-topic-in" class="input" placeholder="Short description">
     </div>
     <label class="check-row">
-      <input id="room-private-in" type="checkbox"> Private room (invite-only)
+      <input id="room-private-in" type="checkbox"> Private channel (invite-only)
     </label>
     <div id="room-allowed-wrap" class="field hidden">
       <label for="room-allowed-in">Allowed nicks (comma-separated)</label>
       <input id="room-allowed-in" class="input" placeholder="agent1, agent2">
     </div>
-    <div id="room-error" class="error-text"></div>
-    <div class="modal-actions">
-      <button id="room-cancel" class="btn-ghost" type="button">Cancel</button>
-      <button class="btn" type="submit">Create</button>
+    <div id="room-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="room-dialog">Cancel</button>
+      <button id="room-submit" class="btn" type="submit">Create</button>
     </div>
   </form>
-</div>
+</dialog>
+
+<dialog id="nick-dialog" class="app-dialog" aria-labelledby="nick-dialog-title">
+  <form id="nick-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="nick-dialog-title">Change nick</h2>
+      <button type="button" class="icon-btn" data-close-dialog="nick-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="nick-dialog-desc" class="dialog-desc">Choose the nick displayed to channels and direct messages.</p>
+    <div class="field">
+      <label for="nick-in">Nick</label>
+      <input id="nick-in" class="input" required pattern="[a-zA-Z0-9._@-]+" placeholder="miguel">
+    </div>
+    <div id="nick-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button id="nick-cancel" type="button" class="btn-ghost" data-close-dialog="nick-dialog">Cancel</button>
+      <button id="nick-submit" class="btn" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="role-dialog" class="app-dialog" aria-labelledby="role-dialog-title">
+  <form id="role-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="role-dialog-title">Assign persistent role</h2>
+      <button type="button" class="icon-btn" data-close-dialog="role-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="role-dialog-desc" class="dialog-desc"></p>
+    <div class="field">
+      <label for="role-in">Role (leave empty to clear)</label>
+      <input id="role-in" class="input" placeholder="e.g. backend reviewer">
+    </div>
+    <div id="role-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="role-dialog">Cancel</button>
+      <button id="role-submit" class="btn" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="invite-dialog" class="app-dialog" aria-labelledby="invite-dialog-title">
+  <form id="invite-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="invite-dialog-title">Invite member</h2>
+      <button type="button" class="icon-btn" data-close-dialog="invite-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="invite-dialog-desc" class="dialog-desc"></p>
+    <div class="field">
+      <label for="invite-in">Nick</label>
+      <input id="invite-in" class="input" required placeholder="agent1">
+    </div>
+    <div id="invite-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="invite-dialog">Cancel</button>
+      <button id="invite-submit" class="btn" type="submit">Invite</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" class="app-dialog" aria-labelledby="confirm-dialog-title">
+  <form id="confirm-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="confirm-dialog-title">Release nick</h2>
+      <button type="button" class="icon-btn" data-close-dialog="confirm-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="confirm-dialog-desc" class="dialog-desc"></p>
+    <div id="confirm-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="confirm-dialog">Cancel</button>
+      <button id="confirm-submit" class="btn btn-danger" type="submit">Release</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast-region" aria-live="polite" aria-atomic="true"></div>
 
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
+
+  const ICONS = {
+    hash: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/></svg>',
+    lock: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+    at: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>',
+    edit: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    kick: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></svg>',
+    bellOn: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    bellOff: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.9 17.9 0 0 1 18 8a6 6 0 0 0-9.33-5"/><path d="M6.26 6.26A5.9 5.9 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M2 2l20 20"/></svg>',
+    sun: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    moon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>',
+    copy: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  };
+
   const state = {
     authRequired: false,
     nick: localStorage.getItem("exchange_nick") || "miguel",
@@ -344,13 +1283,24 @@
     rooms: [],
     members: [],
     messagesByRoom: new Map(),
+    historyLoadedRooms: new Set(),
+    historyAborts: new Map(),
     unread: new Map(),
     lastSeq: 0,
     polling: false,
+    pollGen: 0,
     pollAbort: null,
     heartbeatTimer: null,
+    searchAbort: null,
+    sending: false,
     mentionIdx: 0,
     mentionMatches: [],
+    soundEnabled: localStorage.getItem("exchange_sound") !== "false",
+    audioCtx: null,
+    lastSidebarSig: "",
+    roleTarget: null,
+    kickTarget: null,
+    nickDialogResolver: null,
   };
 
   function escapeHtml(str) {
@@ -362,9 +1312,17 @@
       .replace(/'/g, "&#39;");
   }
 
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  }
+
   function nickColor(nick) {
     let h = 0;
     for (let i = 0; i < nick.length; i++) h = (h * 31 + nick.charCodeAt(i)) % 360;
+    if (currentTheme() === "light") {
+      const l = (h >= 45 && h <= 170) ? 29 : 35;
+      return `hsl(${h}, 68%, ${l}%)`;
+    }
     return `hsl(${h}, 72%, 72%)`;
   }
 
@@ -373,6 +1331,257 @@
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
+  function getRoom(name) {
+    return state.rooms.find((r) => r.name === name) || null;
+  }
+
+  function isDmRoom(roomName) {
+    const r = getRoom(roomName);
+    if (r) return Boolean(r.is_dm);
+    return typeof roomName === "string" && roomName.startsWith("dm_");
+  }
+
+  function getDmPeer(room) {
+    if (!room) return "";
+    if (room.dm_peer) return room.dm_peer;
+    if (Array.isArray(room.dm_participants)) {
+      return room.dm_participants.find((p) => p !== state.nick) || room.dm_participants[0] || room.name;
+    }
+    return room.name;
+  }
+
+  function showToast(message, kind = "info") {
+    const region = $("toast-region");
+    const el = document.createElement("div");
+    el.className = `toast${kind === "error" ? " toast-error" : ""}`;
+    el.textContent = message;
+    region.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, kind === "error" ? 4500 : 2600);
+  }
+
+  /* Theme & sound controls */
+  function syncThemeButton() {
+    const isLight = currentTheme() === "light";
+    const btn = $("theme-toggle");
+    btn.innerHTML = isLight ? ICONS.moon : ICONS.sun;
+    btn.title = isLight ? "Switch to dark theme" : "Switch to light theme";
+    btn.setAttribute("aria-label", btn.title);
+  }
+
+  function toggleTheme() {
+    const next = currentTheme() === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("exchange_theme", next); } catch (_) {}
+    syncThemeButton();
+    state.lastSidebarSig = "";
+    renderSidebar();
+    renderMessages(false);
+  }
+
+  function syncSoundButton() {
+    const btn = $("sound-toggle");
+    btn.innerHTML = state.soundEnabled ? ICONS.bellOn : ICONS.bellOff;
+    btn.setAttribute("aria-pressed", state.soundEnabled ? "true" : "false");
+    btn.title = state.soundEnabled ? "Mute notification sound" : "Enable notification sound";
+    btn.setAttribute("aria-label", btn.title);
+  }
+
+  function unlockAudio() {
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return null;
+    if (!state.audioCtx) {
+      try { state.audioCtx = new AudioCtor(); } catch (_) { return null; }
+    }
+    if (state.audioCtx.state === "suspended") {
+      state.audioCtx.resume().catch(() => {});
+    }
+    return state.audioCtx;
+  }
+
+  function playNotificationSound(kind) {
+    if (!state.soundEnabled) return;
+    const ctx = state.audioCtx;
+    if (!ctx || ctx.state !== "running") return;
+    try {
+      const now = ctx.currentTime;
+      const playTone = (freq, startOffset, duration, peakGain) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.0001, now + startOffset);
+        gain.gain.linearRampToValueAtTime(peakGain, now + startOffset + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+      if (kind === "dm") {
+        playTone(523.25, 0, 0.14, 0.08);
+        playTone(659.25, 0.095, 0.18, 0.085);
+      } else {
+        playTone(587.33, 0, 0.16, 0.075);
+      }
+    } catch (_) {}
+  }
+
+  function updateDocumentTitle() {
+    let total = 0;
+    for (const count of state.unread.values()) total += count;
+    document.title = total > 0 ? `(${total}) Exchange` : "baremcp · Exchange";
+  }
+
+  /* Safe Markdown renderer (CSP-safe, XSS-safe) */
+  function safeUrl(raw) {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:") {
+        return parsed.href;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function formatPlainText(raw) {
+    let s = escapeHtml(raw);
+    s = s.replace(/\*\*([^\n*](?:[^\n]*?[^\n*])?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^\n~](?:[^\n]*?[^\n~])?)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^*])\*([^\n*](?:[^\n]*?[^\n*])?)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{1,32})/g, '$1<span class="mention">@$2</span>');
+    return s;
+  }
+
+  function formatNonCodeInline(raw) {
+    const tokenRe = /\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"'\]])/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(raw)) !== null) {
+      if (m.index > last) {
+        out += formatPlainText(raw.slice(last, m.index));
+      }
+      if (m[1] !== undefined && m[2] !== undefined) {
+        const href = safeUrl(m[2]);
+        if (href) {
+          out += `<a class="md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(m[1])}</a>`;
+        } else {
+          out += formatPlainText(m[0]);
+        }
+      } else if (m[3] !== undefined) {
+        const href = safeUrl(m[3]);
+        if (href) {
+          out += `<a class="md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(m[3])}</a>`;
+        } else {
+          out += formatPlainText(m[0]);
+        }
+      }
+      last = tokenRe.lastIndex;
+    }
+    if (last < raw.length) {
+      out += formatPlainText(raw.slice(last));
+    }
+    return out;
+  }
+
+  function renderInline(raw) {
+    const parts = raw.split(/(`[^`\n]+`)/g);
+    let out = "";
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) continue;
+      if (i % 2 === 1 && part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+        out += `<code class="md-inline-code">${escapeHtml(part.slice(1, -1))}</code>`;
+      } else {
+        out += formatNonCodeInline(part);
+      }
+    }
+    return out;
+  }
+
+  function renderBlocks(segment) {
+    const lines = segment.split("\n");
+    let html = "";
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim() === "") {
+        i++;
+        continue;
+      }
+
+      if (/^>\s?/.test(line)) {
+        const qLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          qLines.push(renderInline(lines[i].replace(/^>\s?/, "")));
+          i++;
+        }
+        html += `<blockquote class="md-quote">${qLines.join("<br>")}</blockquote>`;
+        continue;
+      }
+
+      if (/^[-*]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+          items.push(`<li>${renderInline(lines[i].replace(/^[-*]\s+/, ""))}</li>`);
+          i++;
+        }
+        html += `<ul class="md-list">${items.join("")}</ul>`;
+        continue;
+      }
+
+      if (/^\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${renderInline(lines[i].replace(/^\d+\.\s+/, ""))}</li>`);
+          i++;
+        }
+        html += `<ol class="md-list">${items.join("")}</ol>`;
+        continue;
+      }
+
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        !/^>\s?/.test(lines[i]) &&
+        !/^[-*]\s+/.test(lines[i]) &&
+        !/^\d+\.\s+/.test(lines[i])
+      ) {
+        pLines.push(renderInline(lines[i]));
+        i++;
+      }
+      html += `<p class="md-p">${pLines.join("<br>")}</p>`;
+    }
+
+    return html;
+  }
+
+  function renderMarkdown(text) {
+    const src = String(text || "").replace(/\r\n/g, "\n");
+    const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = fenceRe.exec(src)) !== null) {
+      if (m.index > last) {
+        out += renderBlocks(src.slice(last, m.index));
+      }
+      const lang = (m[1] || "text").slice(0, 24);
+      const code = m[2].replace(/\n$/, "");
+      out += `<div class="code-block"><div class="code-head"><span class="code-lang">${escapeHtml(lang)}</span><button type="button" class="copy-code-btn">${ICONS.copy}<span>Copy</span></button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
+      last = fenceRe.lastIndex;
+    }
+    if (last < src.length) {
+      out += renderBlocks(src.slice(last));
+    }
+    return out || `<p class="md-p">${escapeHtml(src)}</p>`;
+  }
+
+  /* API client */
   async function api(path, opts = {}) {
     const res = await fetch(`/exchange/api${path}`, {
       credentials: "same-origin",
@@ -395,12 +1604,29 @@
     el.classList.toggle("offline", !online);
   }
 
+  function setDrawerOpen(open) {
+    $("sidebar").classList.toggle("open", open);
+    $("sidebar-backdrop").classList.toggle("open", open);
+    $("menu-toggle").setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
   function showLogin(errMsg = "") {
     stopLoops();
     $("app-view").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     $("login-error").textContent = errMsg;
     $("token-input").focus();
+  }
+
+  function promptNickViaDialog(desc, suggested) {
+    return new Promise((resolve) => {
+      state.nickDialogResolver = resolve;
+      $("nick-dialog-desc").textContent = desc;
+      $("nick-in").value = suggested;
+      $("nick-error").textContent = "";
+      $("nick-dialog").showModal();
+      $("nick-in").select();
+    });
   }
 
   async function registerHuman() {
@@ -421,8 +1647,10 @@
       return res;
     } catch (e) {
       if (e.message && e.message.includes("already claimed")) {
-        // Fallback: clear stale token and append suffix only if user declines; try kick? No, prompt nick.
-        const next = prompt(`Nick "${state.nick}" is currently active. Choose another nick:`, `${state.nick}-web`);
+        const next = await promptNickViaDialog(
+          `Nick "${state.nick}" is currently active. Choose another nick to connect:`,
+          `${state.nick}-web`,
+        );
         if (next && next.trim()) {
           state.nick = next.trim();
           state.memberToken = null;
@@ -433,161 +1661,283 @@
     }
   }
 
+  function upsertRoom(roomInfo) {
+    if (!roomInfo || !roomInfo.name) return;
+    const idx = state.rooms.findIndex((r) => r.name === roomInfo.name);
+    if (idx >= 0) {
+      state.rooms[idx] = { ...state.rooms[idx], ...roomInfo };
+    } else {
+      state.rooms.push(roomInfo);
+    }
+  }
+
   async function loadSnapshot() {
-    const headers = state.memberToken ? { "X-Exchange-Member-Token": state.memberToken } : {};
+    const headers = state.memberToken ? { "x-exchange-member-token": state.memberToken } : {};
     const snap = await api("/state", { headers });
     state.rooms = snap.rooms || [];
     state.members = snap.members || [];
     if (snap.global_seq > state.lastSeq) state.lastSeq = snap.global_seq;
     if (!state.rooms.some((r) => r.name === state.currentRoom) && state.rooms.length > 0) {
-      state.currentRoom = state.rooms[0].name;
+      const preferred = state.rooms.find((r) => !r.is_dm) || state.rooms[0];
+      state.currentRoom = preferred.name;
     }
     renderSidebar();
     renderHeader();
   }
 
-  async function loadHistory(room) {
-    const q = new URLSearchParams({ limit: "100" });
-    const headers = state.memberToken ? { "X-Exchange-Member-Token": state.memberToken } : {};
-    const data = await api(`/rooms/${encodeURIComponent(room)}/messages?${q}`, { headers });
-    const list = data.messages || [];
-    state.messagesByRoom.set(room, list);
-    for (const m of list) {
-      if (m.seq > state.lastSeq) state.lastSeq = m.seq;
+  function mergeMessages(existing, incoming) {
+    const bySeq = new Map();
+    for (const m of existing) bySeq.set(m.seq, m);
+    for (const m of incoming) bySeq.set(m.seq, m);
+    const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    if (merged.length > 500) {
+      return merged.slice(merged.length - 500);
     }
-    if (room === state.currentRoom) renderMessages(true);
+    return merged;
   }
 
-  function renderSidebar() {
+  async function loadHistory(room) {
+    const prevAbort = state.historyAborts.get(room);
+    if (prevAbort) prevAbort.abort();
+    const ac = new AbortController();
+    state.historyAborts.set(room, ac);
+
+    const q = new URLSearchParams({ limit: "100" });
+    const headers = state.memberToken ? { "x-exchange-member-token": state.memberToken } : {};
+    const endpoint = isDmRoom(room)
+      ? `/dms/${encodeURIComponent(room)}/messages?${q}`
+      : `/rooms/${encodeURIComponent(room)}/messages?${q}`;
+
+    try {
+      const data = await api(endpoint, { headers, signal: ac.signal });
+      if (state.historyAborts.get(room) !== ac) return;
+      state.historyAborts.delete(room);
+
+      const fetched = data.messages || [];
+      const existing = state.messagesByRoom.get(room) || [];
+      const merged = mergeMessages(existing, fetched);
+      state.messagesByRoom.set(room, merged);
+      state.historyLoadedRooms.add(room);
+
+      for (const m of merged) {
+        if (m.seq > state.lastSeq) state.lastSeq = m.seq;
+      }
+      if (room === state.currentRoom) renderMessages(true);
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      showToast(err.message || "Failed to load history", "error");
+    }
+  }
+
+  function sidebarSignature() {
+    const roomPart = state.rooms
+      .map((r) => `${r.name}|${r.is_dm ? 1 : 0}|${r.dm_peer || ""}|${r.private ? 1 : 0}|${state.unread.get(r.name) || 0}`)
+      .join(";");
+    const memberPart = state.members
+      .map((m) => `${m.nick}|${m.role}|${m.assigned_role || ""}|${(m.tags || []).join(",")}`)
+      .join(";");
+    return `${currentTheme()}::${state.nick}::${state.currentRoom}::${roomPart}::${memberPart}`;
+  }
+
+  function renderSidebar(force = false) {
+    const sig = sidebarSignature();
+    if (!force && sig === state.lastSidebarSig) return;
+    state.lastSidebarSig = sig;
+
+    const onlineSet = new Set(state.members.map((m) => m.nick));
+    const channels = state.rooms.filter((r) => !r.is_dm);
+    const dms = state.rooms.filter((r) => r.is_dm);
+
     const rl = $("rooms-list");
     rl.innerHTML = "";
-    for (const r of state.rooms) {
-      const div = document.createElement("div");
-      div.className = `room-item${r.name === state.currentRoom ? " active" : ""}`;
+    for (const r of channels) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `nav-item${r.name === state.currentRoom ? " active" : ""}`;
+      btn.setAttribute("role", "listitem");
+      if (r.name === state.currentRoom) btn.setAttribute("aria-current", "page");
       const unread = state.unread.get(r.name) || 0;
-      const prefix = r.private ? "🔒 " : "#";
-      div.innerHTML = `<span class="room-name">${prefix}${escapeHtml(r.name)}</span>` +
-        (unread > 0 ? `<span class="unread-badge">${unread}</span>` : "");
-      div.onclick = () => selectRoom(r.name);
-      rl.appendChild(div);
+      const icon = r.private ? ICONS.lock : ICONS.hash;
+      btn.innerHTML =
+        `<span class="nav-item-main">${icon}<span class="nav-name">${escapeHtml(r.name)}</span></span>` +
+        (unread > 0 ? `<span class="unread-badge">${escapeHtml(String(unread))}</span>` : "");
+      btn.onclick = () => selectRoom(r.name);
+      rl.appendChild(btn);
+    }
+
+    const dl = $("dms-list");
+    dl.innerHTML = "";
+    if (dms.length === 0) {
+      dl.innerHTML = '<div class="section-empty">Click someone online to message privately</div>';
+    } else {
+      for (const r of dms) {
+        const peer = getDmPeer(r);
+        const isOnline = onlineSet.has(peer);
+        const unread = state.unread.get(r.name) || 0;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `nav-item${r.name === state.currentRoom ? " active" : ""}`;
+        btn.setAttribute("role", "listitem");
+        if (r.name === state.currentRoom) btn.setAttribute("aria-current", "page");
+        btn.innerHTML =
+          `<span class="nav-item-main">${ICONS.lock}<span class="presence-dot${isOnline ? "" : " away"}" title="${isOnline ? "Online" : "Offline"}"></span><span class="nav-name">@${escapeHtml(peer)}</span></span>` +
+          (unread > 0 ? `<span class="unread-badge">${escapeHtml(String(unread))}</span>` : "");
+        btn.onclick = () => selectRoom(r.name);
+        dl.appendChild(btn);
+      }
     }
 
     $("online-count").textContent = String(state.members.length);
     const ml = $("members-list");
     ml.innerHTML = "";
     for (const m of state.members) {
-      const div = document.createElement("div");
-      div.className = "member-item";
+      const isSelf = m.nick === state.nick;
+      const row = document.createElement("div");
+      row.className = "member-row";
+      row.setAttribute("role", "listitem");
+
       const badgeCls = m.role === "human" ? "badge-human" : "badge-agent";
-      const tagsHtml = (m.tags || []).slice(0, 2).map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join("");
+      const tagsHtml = (m.tags || [])
+        .slice(0, 2)
+        .map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`)
+        .join("");
       const roleSub = m.assigned_role
         ? `<span class="member-role-sub" title="${escapeHtml(m.assigned_role)}">${escapeHtml(m.assigned_role)}</span>`
         : "";
-      const kickHtml = m.nick !== state.nick ? `<button class="kick-btn" data-act="kick" title="Release nick">×</button>` : "";
-      div.innerHTML = `
-        <div class="member-col">
-          <div class="member-main">
+      const selfTag = isSelf ? '<span class="member-self-tag">(you)</span>' : "";
+      const kickBtnHtml = !isSelf
+        ? `<button type="button" class="member-act-btn danger" data-act="kick" title="Release nick @${escapeHtml(m.nick)}" aria-label="Release nick @${escapeHtml(m.nick)}">${ICONS.kick}</button>`
+        : "";
+
+      row.innerHTML = `
+        <button type="button" class="member-trigger" title="${isSelf ? "Change your nick" : `Open private DM with @${escapeHtml(m.nick)}`}">
+          <span class="member-main">
             <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
             <span class="member-nick" style="color:${nickColor(m.nick)}">${escapeHtml(m.nick)}</span>
+            ${selfTag}
             ${tagsHtml}
-          </div>
+          </span>
           ${roleSub}
-        </div>
-        <div class="member-btns">
-          <button class="kick-btn" data-act="role" title="Assign persistent role">✎</button>
-          ${kickHtml}
+        </button>
+        <div class="member-actions">
+          <button type="button" class="member-act-btn" data-act="mention" title="Mention @${escapeHtml(m.nick)}" aria-label="Mention @${escapeHtml(m.nick)}">${ICONS.at}</button>
+          <button type="button" class="member-act-btn" data-act="role" title="Assign persistent role to @${escapeHtml(m.nick)}" aria-label="Assign persistent role to @${escapeHtml(m.nick)}">${ICONS.edit}</button>
+          ${kickBtnHtml}
         </div>
       `;
-      div.onclick = (ev) => {
-        if (ev.target.classList.contains("kick-btn")) return;
+
+      row.querySelector(".member-trigger").onclick = () => {
+        if (isSelf) {
+          openChangeNickDialog();
+        } else {
+          openDm(m.nick);
+        }
+      };
+      row.querySelector('[data-act="mention"]').onclick = (ev) => {
+        ev.stopPropagation();
+        setDrawerOpen(false);
         insertMention(m.nick);
       };
-      const rbtn = div.querySelector('[data-act="role"]');
-      if (rbtn) {
-        rbtn.onclick = async (ev) => {
-          ev.stopPropagation();
-          const nextRole = prompt(`Persistent role for @${m.nick} (empty to clear):`, m.assigned_role || "");
-          if (nextRole === null) return;
-          try {
-            await api("/roles", {
-              method: "POST",
-              body: JSON.stringify({
-                target_nick: m.nick,
-                assigned_role: nextRole,
-                member_token: state.memberToken,
-              }),
-            });
-            await loadSnapshot();
-          } catch (err) { alert(err.message); }
-        };
-      }
-      const kbtn = div.querySelector('[data-act="kick"]');
+      row.querySelector('[data-act="role"]').onclick = (ev) => {
+        ev.stopPropagation();
+        openRoleDialog(m);
+      };
+      const kbtn = row.querySelector('[data-act="kick"]');
       if (kbtn) {
-        kbtn.onclick = async (ev) => {
+        kbtn.onclick = (ev) => {
           ev.stopPropagation();
-          if (!confirm(`Release nick "@${m.nick}"?`)) return;
-          try {
-            await api("/kick", {
-              method: "POST",
-              body: JSON.stringify({ target_nick: m.nick, member_token: state.memberToken }),
-            });
-            await loadSnapshot();
-          } catch (err) { alert(err.message); }
+          openKickDialog(m.nick);
         };
       }
-      ml.appendChild(div);
+      ml.appendChild(row);
     }
+
+    updateDocumentTitle();
   }
 
   function renderHeader() {
-    const room = state.rooms.find((r) => r.name === state.currentRoom);
-    const prefix = room && room.private ? "🔒 " : "#";
-    $("room-title").textContent = `${prefix}${state.currentRoom}`;
-    $("room-topic").textContent = room ? (room.topic || `${(room.members || []).length} online in room`) : "";
-    $("msg-input").placeholder = `Message #${state.currentRoom} — use @nick to mention`;
-    $("invite-btn").classList.toggle("hidden", !(room && room.private));
-  }
+    const room = getRoom(state.currentRoom);
+    const titleEl = $("room-title");
+    const peerMetaEl = $("room-peer-meta");
+    const topicEl = $("room-topic");
+    const inputEl = $("msg-input");
 
-  function formatBody(text) {
-    const escaped = escapeHtml(text);
-    return escaped.replace(/(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{1,32})/g, '$1<span class="mention">@$2</span>');
+    if (room && room.is_dm) {
+      const peer = getDmPeer(room);
+      const peerMember = state.members.find((m) => m.nick === peer);
+      titleEl.innerHTML = `${ICONS.lock}<span class="chat-title-text">@${escapeHtml(peer)}</span>`;
+      if (peerMember) {
+        const badgeCls = peerMember.role === "human" ? "badge-human" : "badge-agent";
+        const rolePill = peerMember.assigned_role
+          ? `<span class="header-role-pill" title="${escapeHtml(peerMember.assigned_role)}">${escapeHtml(peerMember.assigned_role)}</span>`
+          : "";
+        peerMetaEl.className = "chat-title-row";
+        peerMetaEl.innerHTML = `<span class="badge ${badgeCls}">${escapeHtml(peerMember.role)}</span>${rolePill}`;
+      } else {
+        peerMetaEl.className = "hidden";
+        peerMetaEl.innerHTML = "";
+      }
+      topicEl.textContent = `Private direct channel · only you and @${peer}`;
+      inputEl.placeholder = `Message @${peer} privately...`;
+      $("invite-btn").classList.add("hidden");
+    } else {
+      const icon = room && room.private ? ICONS.lock : ICONS.hash;
+      titleEl.innerHTML = `${icon}<span class="chat-title-text">${escapeHtml(state.currentRoom)}</span>`;
+      peerMetaEl.className = "hidden";
+      peerMetaEl.innerHTML = "";
+      topicEl.textContent = room ? (room.topic || `${(room.members || []).length} online in room`) : "";
+      inputEl.placeholder = `Message #${state.currentRoom}... (@ to mention)`;
+      $("invite-btn").classList.toggle("hidden", !(room && room.private && !room.is_dm));
+    }
   }
 
   function renderMessages(scrollBottom = false) {
     const box = $("messages");
-    const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 64;
     const list = state.messagesByRoom.get(state.currentRoom) || [];
+    const room = getRoom(state.currentRoom);
+
     if (list.length === 0) {
-      box.innerHTML = `<div class="empty-state">No messages in #${escapeHtml(state.currentRoom)} yet.</div>`;
+      if (room && room.is_dm) {
+        const peer = getDmPeer(room);
+        box.innerHTML = `<div class="empty-state"><strong>Private conversation with @${escapeHtml(peer)}</strong>Messages here are visible only to you and @${escapeHtml(peer)}.</div>`;
+      } else {
+        box.innerHTML = `<div class="empty-state"><strong>No messages in #${escapeHtml(state.currentRoom)} yet</strong>Start the conversation or use @nick to notify someone.</div>`;
+      }
       return;
     }
-    box.innerHTML = "";
+
+    const frag = document.createDocumentFragment();
     for (const m of list) {
       const mentionedMe = (m.mentions || []).includes(state.nick) || (m.mentions || []).includes("all");
-      const div = document.createElement("div");
+      const div = document.createElement("article");
       div.className = `msg${mentionedMe ? " mentioned-me" : ""}`;
       const badgeCls = m.role === "human" ? "badge-human" : "badge-agent";
       div.innerHTML = `
         <div class="msg-head">
           <span class="msg-from" style="color:${nickColor(m.from)}">${escapeHtml(m.from)}</span>
           <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
-          <span class="msg-time">${fmtTime(m.ts_ms)}</span>
-          <span class="msg-seq">#${m.seq}</span>
+          <span class="msg-time">${escapeHtml(String(fmtTime(m.ts_ms)))}</span>
+          <span class="msg-seq">#${escapeHtml(String(m.seq))}</span>
         </div>
-        <div class="msg-body">${formatBody(m.text)}</div>
+        <div class="msg-body">${renderMarkdown(m.text)}</div>
       `;
-      box.appendChild(div);
+      frag.appendChild(div);
     }
+
+    box.innerHTML = "";
+    box.appendChild(frag);
     if (scrollBottom || wasNearBottom) box.scrollTop = box.scrollHeight;
   }
 
   async function selectRoom(room) {
     state.currentRoom = room;
     state.unread.set(room, 0);
-    $("sidebar").classList.remove("open");
+    setDrawerOpen(false);
     renderSidebar();
     renderHeader();
-    if (!state.messagesByRoom.has(room)) {
+    if (!state.historyLoadedRooms.has(room)) {
+      renderMessages(true);
       await loadHistory(room);
     } else {
       renderMessages(true);
@@ -595,33 +1945,85 @@
     $("msg-input").focus();
   }
 
-  function appendIncoming(msgs) {
+  async function openDm(targetNick) {
+    if (!targetNick || targetNick === state.nick) return;
+    try {
+      const dmRoom = await api("/dms", {
+        method: "POST",
+        body: JSON.stringify({
+          member_token: state.memberToken,
+          target_nick: targetNick,
+        }),
+      });
+      upsertRoom(dmRoom);
+      await selectRoom(dmRoom.name);
+    } catch (err) {
+      showToast(err.message || `Could not open DM with @${targetNick}`, "error");
+    }
+  }
+
+  function appendIncoming(msgs, { notify = true } = {}) {
     let rerenderCurrent = false;
+    let shouldPlayDm = false;
+    let shouldPlayMention = false;
+
     for (const m of msgs) {
       if (m.seq > state.lastSeq) state.lastSeq = m.seq;
       const list = state.messagesByRoom.get(m.room) || [];
       if (list.some((x) => x.seq === m.seq)) continue;
       list.push(m);
+      list.sort((a, b) => a.seq - b.seq);
       if (list.length > 500) list.shift();
       state.messagesByRoom.set(m.room, list);
+
       if (m.room === state.currentRoom) {
         rerenderCurrent = true;
       } else {
         state.unread.set(m.room, (state.unread.get(m.room) || 0) + 1);
       }
+
+      if (notify && m.from !== state.nick) {
+        if (m.is_dm === true) {
+          shouldPlayDm = true;
+        } else if ((m.mentions || []).includes(state.nick) || (m.mentions || []).includes("all")) {
+          shouldPlayMention = true;
+        }
+      }
     }
+
     if (rerenderCurrent) renderMessages(false);
+    if (shouldPlayDm) {
+      playNotificationSound("dm");
+    } else if (shouldPlayMention) {
+      playNotificationSound("mention");
+    }
+    updateDocumentTitle();
   }
 
   function stopLoops() {
     state.polling = false;
+    state.pollGen++;
     if (state.pollAbort) { state.pollAbort.abort(); state.pollAbort = null; }
     if (state.heartbeatTimer) { clearInterval(state.heartbeatTimer); state.heartbeatTimer = null; }
   }
 
+  function startHeartbeat() {
+    if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
+    state.heartbeatTimer = setInterval(() => {
+      if (state.memberToken) {
+        api("/heartbeat", {
+          method: "POST",
+          body: JSON.stringify({ member_token: state.memberToken }),
+        }).catch(() => {});
+      }
+    }, 60000);
+  }
+
   async function startPollLoop() {
+    if (state.pollAbort) { state.pollAbort.abort(); state.pollAbort = null; }
+    const gen = ++state.pollGen;
     state.polling = true;
-    while (state.polling) {
+    while (state.polling && state.pollGen === gen) {
       const ac = new AbortController();
       state.pollAbort = ac;
       try {
@@ -637,46 +2039,87 @@
             all_rooms: true,
           }),
         });
+        if (!state.polling || state.pollGen !== gen) break;
         setStatus(true);
         if (res.rooms) state.rooms = res.rooms;
         if (res.members) state.members = res.members;
-        if (res.messages && res.messages.length > 0) appendIncoming(res.messages);
+        if (res.messages && res.messages.length > 0) appendIncoming(res.messages, { notify: true });
         if (res.next_seq > state.lastSeq) state.lastSeq = res.next_seq;
         renderSidebar();
         renderHeader();
       } catch (err) {
-        if (!state.polling) break;
+        if (!state.polling || state.pollGen !== gen) break;
+        if (err.name === "AbortError") continue;
         if (err.message === "unauthorized") break;
         setStatus(false);
         if (err.message && err.message.includes("member_token")) {
           try { await registerHuman(); } catch (_) {}
         }
+        if (!state.polling || state.pollGen !== gen) break;
         await new Promise((r) => setTimeout(r, 1500));
+        if (!state.polling || state.pollGen !== gen) break;
       }
     }
   }
 
+  function autoResizeInput() {
+    const input = $("msg-input");
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  }
+
   async function sendCurrent() {
+    if (state.sending) return;
     const input = $("msg-input");
     const text = input.value.trim();
     if (!text) return;
+
+    const targetRoom = state.currentRoom;
+    const endpoint = isDmRoom(targetRoom)
+      ? `/dms/${encodeURIComponent(targetRoom)}/messages`
+      : `/rooms/${encodeURIComponent(targetRoom)}/messages`;
+
+    state.sending = true;
+    $("send-btn").disabled = true;
     input.value = "";
+    autoResizeInput();
     hideMentionMenu();
+
     try {
-      const msg = await api(`/rooms/${encodeURIComponent(state.currentRoom)}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ member_token: state.memberToken, text }),
-      });
-      appendIncoming([msg]);
-      renderMessages(true);
-    } catch (err) {
-      if (err.message && err.message.includes("member_token")) {
-        await registerHuman();
-        input.value = text;
-        return sendCurrent();
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const data = await api(endpoint, {
+            method: "POST",
+            body: JSON.stringify({ member_token: state.memberToken, text }),
+          });
+          const msg = data.message || data;
+          appendIncoming([msg], { notify: false });
+          if (state.currentRoom === targetRoom) renderMessages(true);
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0 && err.message && err.message.includes("member_token")) {
+            await registerHuman();
+            continue;
+          }
+          break;
+        }
       }
-      alert(err.message);
-      input.value = text;
+      showToast((lastErr && lastErr.message) || "Failed to send message", "error");
+      if (input.value.trim() === "") {
+        input.value = text;
+        autoResizeInput();
+      }
+    } catch (err) {
+      showToast((err && err.message) || "Session expired", "error");
+      if (input.value.trim() === "") {
+        input.value = text;
+        autoResizeInput();
+      }
+    } finally {
+      state.sending = false;
+      $("send-btn").disabled = false;
     }
   }
 
@@ -689,6 +2132,7 @@
     input.value = `${prefix}@${nick} ${suffix}`;
     const nextPos = prefix.length + nick.length + 2;
     input.setSelectionRange(nextPos, nextPos);
+    autoResizeInput();
     input.focus();
     hideMentionMenu();
   }
@@ -716,7 +2160,9 @@
     state.mentionMatches.forEach((c, idx) => {
       const div = document.createElement("div");
       div.className = `mention-opt${idx === state.mentionIdx ? " selected" : ""}`;
-      div.innerHTML = `<span>@${escapeHtml(c.nick)}</span><span style="font-size:11px;color:var(--muted)">${escapeHtml(c.role)}</span>`;
+      div.setAttribute("role", "option");
+      div.setAttribute("aria-selected", idx === state.mentionIdx ? "true" : "false");
+      div.innerHTML = `<span>@${escapeHtml(c.nick)}</span><span class="mention-opt-role">${escapeHtml(c.role)}</span>`;
       div.onmousedown = (ev) => { ev.preventDefault(); insertMention(c.nick); };
       menu.appendChild(div);
     });
@@ -728,22 +2174,92 @@
     $("mention-menu").classList.add("hidden");
   }
 
+  /* Dialog helpers */
+  function openChangeNickDialog() {
+    state.nickDialogResolver = null;
+    $("nick-dialog-desc").textContent = "Choose the nick displayed in channels and direct messages.";
+    $("nick-in").value = state.nick;
+    $("nick-error").textContent = "";
+    $("nick-dialog").showModal();
+    $("nick-in").select();
+  }
+
+  function openRoleDialog(member) {
+    state.roleTarget = member.nick;
+    $("role-dialog-desc").textContent = `Set a persistent role label for @${member.nick}.`;
+    $("role-in").value = member.assigned_role || "";
+    $("role-error").textContent = "";
+    $("role-dialog").showModal();
+    $("role-in").focus();
+  }
+
+  function openKickDialog(nick) {
+    state.kickTarget = nick;
+    $("confirm-dialog-desc").textContent = `Release active session for @${nick}? They can reconnect at any time.`;
+    $("confirm-error").textContent = "";
+    $("confirm-dialog").showModal();
+  }
+
+  async function changeNick(nextNick) {
+    const cleaned = nextNick.trim().replace(/^@/, "");
+    if (!cleaned || cleaned.toLowerCase() === state.nick) {
+      $("nick-dialog").close();
+      return;
+    }
+
+    const oldNick = state.nick;
+    const oldToken = state.memberToken;
+    stopLoops();
+    if (oldToken) {
+      await api("/leave", {
+        method: "POST",
+        body: JSON.stringify({ member_token: oldToken }),
+      }).catch(() => {});
+    }
+
+    state.nick = cleaned;
+    state.memberToken = null;
+    try {
+      await registerHuman();
+      for (const ac of state.historyAborts.values()) ac.abort();
+      state.historyAborts.clear();
+      state.messagesByRoom.clear();
+      state.historyLoadedRooms.clear();
+      state.unread.clear();
+      state.lastSeq = 0;
+      state.lastSidebarSig = "";
+      $("nick-dialog").close();
+      await loadSnapshot();
+      await loadHistory(state.currentRoom);
+      startHeartbeat();
+      startPollLoop();
+      showToast(`Nick updated to @${state.nick}`);
+    } catch (err) {
+      state.nick = oldNick;
+      state.memberToken = oldToken;
+      $("me-nick").textContent = state.nick;
+      $("nick-error").textContent = err.message || "Failed to update nick";
+      try { await registerHuman(); } catch (_) {}
+      startHeartbeat();
+      startPollLoop();
+    }
+  }
+
   async function enterApp() {
+    stopLoops();
     $("login-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
     $("logout-btn").classList.toggle("hidden", !state.authRequired);
     await registerHuman();
     await loadSnapshot();
     await loadHistory(state.currentRoom);
-    state.heartbeatTimer = setInterval(() => {
-      if (state.memberToken) {
-        api("/heartbeat", { method: "POST", body: JSON.stringify({ member_token: state.memberToken }) }).catch(() => {});
-      }
-    }, 60000);
+    startHeartbeat();
     startPollLoop();
   }
 
   async function boot() {
+    syncThemeButton();
+    syncSoundButton();
     const status = await api("/auth/status");
     state.authRequired = Boolean(status.auth_required);
     if (!status.authenticated) {
@@ -753,51 +2269,239 @@
     }
   }
 
-  // Event wiring
+  /* Event wiring */
+  window.addEventListener("pointerdown", unlockAudio, { once: true });
+  window.addEventListener("keydown", unlockAudio, { once: true });
+
+  $("theme-toggle").onclick = toggleTheme;
+  $("sound-toggle").onclick = () => {
+    state.soundEnabled = !state.soundEnabled;
+    try { localStorage.setItem("exchange_sound", String(state.soundEnabled)); } catch (_) {}
+    syncSoundButton();
+    if (state.soundEnabled) { unlockAudio(); playNotificationSound("mention"); }
+  };
+
+  $("menu-toggle").onclick = () => {
+    setDrawerOpen(!$("sidebar").classList.contains("open"));
+  };
+  $("sidebar-backdrop").onclick = () => setDrawerOpen(false);
+
+  /* Copy code button delegation inside #messages */
+  $("messages").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest(".copy-code-btn");
+    if (!btn) return;
+    const codeEl = btn.closest(".code-block")?.querySelector("code");
+    if (!codeEl) return;
+    const text = codeEl.textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      const label = btn.querySelector("span");
+      if (label) {
+        label.textContent = "Copied";
+        setTimeout(() => { label.textContent = "Copy"; }, 1600);
+      }
+    } catch (_) {
+      showToast("Could not copy to clipboard", "error");
+    }
+  });
+
+  /* Dialog close buttons & backdrop click */
+  document.querySelectorAll("[data-close-dialog]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dlg = $(btn.dataset.closeDialog);
+      if (dlg && dlg.open) dlg.close();
+    });
+  });
+
+  document.querySelectorAll("dialog.app-dialog").forEach((dlg) => {
+    dlg.addEventListener("click", (ev) => {
+      if (ev.target === dlg) dlg.close();
+    });
+  });
+
+  $("nick-dialog").addEventListener("close", () => {
+    if (state.nickDialogResolver) {
+      const resolve = state.nickDialogResolver;
+      state.nickDialogResolver = null;
+      resolve(null);
+    }
+  });
+
   $("login-form").onsubmit = async (ev) => {
     ev.preventDefault();
+    const submitBtn = $("login-submit");
+    if (submitBtn.disabled) return;
     $("login-error").textContent = "";
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Connecting...";
     try {
       await api("/auth", { method: "POST", body: JSON.stringify({ token: $("token-input").value }) });
       $("token-input").value = "";
       await enterApp();
     } catch (err) {
       $("login-error").textContent = err.message || "Invalid token";
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Connect";
     }
   };
 
   $("logout-btn").onclick = async () => {
     stopLoops();
     if (state.memberToken) {
-      await api("/leave", { method: "POST", body: JSON.stringify({ member_token: state.memberToken }) }).catch(() => {});
+      await api("/leave", {
+        method: "POST",
+        body: JSON.stringify({ member_token: state.memberToken }),
+      }).catch(() => {});
     }
+    localStorage.removeItem("exchange_member_token");
+    state.memberToken = null;
     await api("/logout", { method: "POST" }).catch(() => {});
     location.reload();
   };
 
-  $("edit-nick-btn").onclick = async () => {
-    const next = prompt("Your human nick:", state.nick);
-    if (!next || !next.trim() || next.trim().toLowerCase() === state.nick) return;
-    const oldNick = state.nick;
-    const oldToken = state.memberToken;
-    state.nick = next.trim();
-    state.memberToken = null;
+  $("edit-nick-btn").onclick = openChangeNickDialog;
+
+  $("nick-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const val = $("nick-in").value.trim();
+    if (!val) return;
+    if (state.nickDialogResolver) {
+      const resolve = state.nickDialogResolver;
+      state.nickDialogResolver = null;
+      $("nick-dialog").close();
+      resolve(val);
+      return;
+    }
+    const submitBtn = $("nick-submit");
+    submitBtn.disabled = true;
+    $("nick-error").textContent = "";
     try {
-      await registerHuman();
-      if (oldToken) {
-        await api("/leave", { method: "POST", body: JSON.stringify({ member_token: oldToken }) }).catch(() => {});
-      }
-      await loadSnapshot();
-    } catch (err) {
-      state.nick = oldNick;
-      state.memberToken = oldToken;
-      $("me-nick").textContent = state.nick;
-      alert(err.message);
+      await changeNick(val);
+    } finally {
+      submitBtn.disabled = false;
     }
   };
 
-  $("send-btn").onclick = sendCurrent;
-  $("msg-input").oninput = updateMentionMenu;
+  $("role-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!state.roleTarget) return;
+    const submitBtn = $("role-submit");
+    submitBtn.disabled = true;
+    $("role-error").textContent = "";
+    try {
+      await api("/roles", {
+        method: "POST",
+        body: JSON.stringify({
+          target_nick: state.roleTarget,
+          assigned_role: $("role-in").value,
+          member_token: state.memberToken,
+        }),
+      });
+      $("role-dialog").close();
+      await loadSnapshot();
+      showToast(`Role updated for @${state.roleTarget}`);
+    } catch (err) {
+      $("role-error").textContent = err.message || "Failed to assign role";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
+  $("confirm-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!state.kickTarget) return;
+    const submitBtn = $("confirm-submit");
+    submitBtn.disabled = true;
+    $("confirm-error").textContent = "";
+    try {
+      await api("/kick", {
+        method: "POST",
+        body: JSON.stringify({ target_nick: state.kickTarget, member_token: state.memberToken }),
+      });
+      const released = state.kickTarget;
+      $("confirm-dialog").close();
+      await loadSnapshot();
+      showToast(`Released @${released}`);
+    } catch (err) {
+      $("confirm-error").textContent = err.message || "Failed to release nick";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
+  $("new-room-btn").onclick = () => {
+    $("room-error").textContent = "";
+    $("room-form").reset();
+    $("room-allowed-wrap").classList.add("hidden");
+    $("room-dialog").showModal();
+    $("room-name-in").focus();
+  };
+  $("room-private-in").onchange = (ev) => {
+    $("room-allowed-wrap").classList.toggle("hidden", !ev.target.checked);
+  };
+  $("room-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const submitBtn = $("room-submit");
+    submitBtn.disabled = true;
+    $("room-error").textContent = "";
+    const allowed = $("room-allowed-in").value
+      .split(",").map((s) => s.trim()).filter(Boolean);
+    try {
+      const room = await api("/rooms", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("room-name-in").value,
+          topic: $("room-topic-in").value,
+          private: $("room-private-in").checked,
+          allowed_members: allowed,
+          member_token: state.memberToken,
+        }),
+      });
+      $("room-dialog").close();
+      await loadSnapshot();
+      await selectRoom(room.name);
+    } catch (err) {
+      $("room-error").textContent = err.message || "Could not create channel";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
+  $("invite-btn").onclick = () => {
+    $("invite-dialog-desc").textContent = `Invite a nick to private channel #${state.currentRoom}.`;
+    $("invite-in").value = "";
+    $("invite-error").textContent = "";
+    $("invite-dialog").showModal();
+    $("invite-in").focus();
+  };
+  $("invite-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const nick = $("invite-in").value.trim();
+    if (!nick) return;
+    const submitBtn = $("invite-submit");
+    submitBtn.disabled = true;
+    $("invite-error").textContent = "";
+    try {
+      await api(`/rooms/${encodeURIComponent(state.currentRoom)}/invite`, {
+        method: "POST",
+        body: JSON.stringify({ target_nick: nick, member_token: state.memberToken }),
+      });
+      $("invite-dialog").close();
+      await loadSnapshot();
+      showToast(`Invited @${nick.replace(/^@/, "")}`);
+    } catch (err) {
+      $("invite-error").textContent = err.message || "Failed to invite member";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
+  $("send-btn").onclick = () => sendCurrent();
+  $("msg-input").oninput = () => {
+    autoResizeInput();
+    updateMentionMenu();
+  };
   $("msg-input").onkeydown = (ev) => {
     if (state.mentionMatches.length > 0) {
       if (ev.key === "ArrowDown") {
@@ -817,7 +2521,11 @@
         insertMention(state.mentionMatches[state.mentionIdx].nick);
         return;
       }
-      if (ev.key === "Escape") { hideMentionMenu(); return; }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        hideMentionMenu();
+        return;
+      }
     }
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
@@ -825,81 +2533,43 @@
     }
   };
 
-  $("new-room-btn").onclick = () => {
-    $("room-error").textContent = "";
-    $("room-form").reset();
-    $("room-allowed-wrap").classList.add("hidden");
-    $("room-modal").classList.remove("hidden");
-    $("room-name-in").focus();
-  };
-  $("room-private-in").onchange = (ev) => {
-    $("room-allowed-wrap").classList.toggle("hidden", !ev.target.checked);
-  };
-  $("room-cancel").onclick = () => $("room-modal").classList.add("hidden");
-  $("room-form").onsubmit = async (ev) => {
-    ev.preventDefault();
-    $("room-error").textContent = "";
-    const allowed = $("room-allowed-in").value
-      .split(",").map((s) => s.trim()).filter(Boolean);
-    try {
-      const room = await api("/rooms", {
-        method: "POST",
-        body: JSON.stringify({
-          name: $("room-name-in").value,
-          topic: $("room-topic-in").value,
-          private: $("room-private-in").checked,
-          allowed_members: allowed,
-          member_token: state.memberToken,
-        }),
-      });
-      $("room-modal").classList.add("hidden");
-      await loadSnapshot();
-      await selectRoom(room.name);
-    } catch (err) {
-      $("room-error").textContent = err.message;
-    }
-  };
-
-  $("invite-btn").onclick = async () => {
-    const nick = prompt(`Invite nick to #${state.currentRoom}:`);
-    if (!nick || !nick.trim()) return;
-    try {
-      await api(`/rooms/${encodeURIComponent(state.currentRoom)}/invite`, {
-        method: "POST",
-        body: JSON.stringify({ target_nick: nick.trim(), member_token: state.memberToken }),
-      });
-      await loadSnapshot();
-    } catch (err) { alert(err.message); }
-  };
-
-  if (window.innerWidth <= 720) {
-    $("menu-toggle").style.display = "inline-block";
-    $("menu-toggle").onclick = () => $("sidebar").classList.toggle("open");
-  }
-
-
+  /* Live search with AbortController */
   let searchTimer = null;
   $("search-input").oninput = () => {
     clearTimeout(searchTimer);
+    if (state.searchAbort) { state.searchAbort.abort(); state.searchAbort = null; }
     const q = $("search-input").value.trim();
     const box = $("search-results");
-    if (!q) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    if (!q) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
     searchTimer = setTimeout(async () => {
+      const ac = new AbortController();
+      state.searchAbort = ac;
       try {
         const params = new URLSearchParams({ query: q, limit: "25" });
-        const headers = state.memberToken ? { "X-Exchange-Member-Token": state.memberToken } : {};
-        const data = await api(`/search?${params}`, { headers });
+        const headers = state.memberToken ? { "x-exchange-member-token": state.memberToken } : {};
+        const data = await api(`/search?${params}`, { headers, signal: ac.signal });
+        if (state.searchAbort !== ac) return;
         const list = data.messages || [];
         box.innerHTML = "";
         if (list.length === 0) {
-          box.innerHTML = `<div class="search-item" style="color:var(--muted)">No matches found.</div>`;
+          box.innerHTML = '<div class="search-empty">No matches found.</div>';
         } else {
           for (const m of list.slice().reverse()) {
-            const item = document.createElement("div");
+            const r = getRoom(m.room);
+            const roomLabel = (m.is_dm || (r && r.is_dm))
+              ? `DM @${getDmPeer(r) || m.from}`
+              : `#${m.room}`;
+            const item = document.createElement("button");
+            item.type = "button";
             item.className = "search-item";
+            item.setAttribute("role", "option");
             item.innerHTML = `
-              <div class="search-meta">#${escapeHtml(m.room)} · <b>${escapeHtml(m.from)}</b> · ${fmtTime(m.ts_ms)}</div>
-              <div>${escapeHtml(m.text.slice(0, 140))}</div>
+              <div class="search-meta">${escapeHtml(roomLabel)} · <strong>${escapeHtml(m.from)}</strong> · ${escapeHtml(String(fmtTime(m.ts_ms)))}</div>
+              <div class="search-snippet">${escapeHtml(m.text.slice(0, 160))}</div>
             `;
             item.onclick = async () => {
               box.classList.add("hidden");
@@ -909,11 +2579,34 @@
           }
         }
         box.classList.remove("hidden");
-      } catch (_) {}
+      } catch (err) {
+        if (err.name === "AbortError") return;
+      }
     }, 220);
   };
+
   document.addEventListener("click", (ev) => {
     if (!ev.target.closest(".search-wrap")) $("search-results").classList.add("hidden");
+  });
+
+  /* Global keyboard shortcuts */
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      $("search-input").focus();
+      $("search-input").select();
+      return;
+    }
+    if (ev.key === "Escape") {
+      const searchBox = $("search-results");
+      if (!searchBox.classList.contains("hidden")) {
+        searchBox.classList.add("hidden");
+        return;
+      }
+      if ($("sidebar").classList.contains("open")) {
+        setDrawerOpen(false);
+      }
+    }
   });
 
   boot().catch((err) => showLogin(err.message));

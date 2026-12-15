@@ -12,7 +12,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use super::dispatch::{DispatchBody, dispatch_payload, is_pure_initialize, parse_jsonrpc_payload};
 use super::session::{SessionStore, is_allowed_origin};
-use crate::exchange::{ExchangeHttpConfig, exchange_routes};
+use crate::exchange::{ExchangeHttpConfig, ExchangeHub, exchange_routes};
 use crate::mcp::McpServer;
 use crate::oauth::{
     OAuthConfig, constant_time_eq, extract_request_token, oauth_routes, www_authenticate_header,
@@ -114,6 +114,7 @@ pub async fn run_http(
     }
 
     let oauth_active = is_oauth_active(&cfg);
+    let exchange = Arc::clone(&server.exchange);
     let app = build_router(server, cfg);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -122,12 +123,12 @@ pub async fn run_http(
     eprintln!("baremcp listening on http://{bind}/mcp (health: /health, oauth: {oauth_active})");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(exchange))
         .await
         .map_err(|e| format!("http server error: {e}"))
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(exchange: Arc<ExchangeHub>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -148,6 +149,7 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    exchange.notify_shutdown();
 }
 
 fn check_auth(state: &HttpState, headers: &HeaderMap) -> bool {

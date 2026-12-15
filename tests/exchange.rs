@@ -811,6 +811,7 @@ fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
         mentions: vec![],
         ts_ms: old_ts,
         reply_to: None,
+        is_dm: false,
     })
     .expect("ser old");
     let fresh_line = serde_json::to_string(&baremcp::exchange::Message {
@@ -822,6 +823,7 @@ fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
         mentions: vec![],
         ts_ms: now,
         reply_to: None,
+        is_dm: false,
     })
     .expect("ser fresh");
     std::fs::write(
@@ -1472,6 +1474,7 @@ fn adversarial_validation_and_corrupt_jsonl_compaction() {
         mentions: vec![],
         ts_ms: now,
         reply_to: None,
+        is_dm: false,
     })
     .expect("ser");
     std::fs::write(
@@ -3111,4 +3114,774 @@ async fn cookie_sessions_persist_across_restart_and_auth_rate_limits() {
     h3.abort();
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dm_canonical_naming_and_mention_cap() {
+    use baremcp::exchange::model::{DM_ROOM_PREFIX, MAX_MENTIONS, dm_room_name, is_dm_room_name};
+
+    let ab = dm_room_name("Alice", "@bob").expect("dm_room_name Alice/bob");
+    let ba = dm_room_name("bob", "alice").expect("dm_room_name bob/alice");
+    assert_eq!(
+        ab, ba,
+        "DM room name must be symmetric and case-insensitive"
+    );
+    assert!(is_dm_room_name(&ab));
+    assert!(ab.starts_with(DM_ROOM_PREFIX));
+    assert!(ab.len() <= 32);
+    assert_eq!(normalize_room(&ab).expect("valid room"), ab);
+    assert!(!is_dm_room_name("general"));
+
+    assert!(matches!(
+        dm_room_name("alice", "@ALICE"),
+        Err(ExchangeError::InvalidParams(_))
+    ));
+
+    let payload = (0..200)
+        .map(|i| format!("@user{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mentions = extract_mentions(&payload);
+    assert_eq!(mentions.len(), MAX_MENTIONS);
+    assert_eq!(mentions[0], "user0");
+    assert_eq!(
+        mentions[MAX_MENTIONS - 1],
+        format!("user{}", MAX_MENTIONS - 1)
+    );
+}
+
+#[tokio::test]
+async fn dm_strict_privacy_isolation_and_instant_poll_wakeup() {
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+
+    let miguel = hub
+        .register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register miguel");
+    let agent_a = hub
+        .register(RegisterParams {
+            nick: "agent_a".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register agent_a");
+    let agent_b = hub
+        .register(RegisterParams {
+            nick: "agent_b".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register agent_b");
+
+    // agent_a starts polling with mentions_only=true and rooms=[] BEFORE the DM exists
+    let hub_poll = Arc::clone(&hub);
+    let tok_a = agent_a.member_token.clone();
+    let poll_start = Instant::now();
+    let poll_task = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(tok_a),
+                    since_seq: Some(0),
+                    rooms: vec![],
+                    timeout_secs: Some(10),
+                    mentions_only: true,
+                    limit: Some(50),
+                    include_state: false,
+                    wake_on_state: false,
+                    all_rooms: false,
+                    include_self: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                false,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // miguel opens DM and sends a secret payload mentioning @agent_b and @all (without @agent_a)
+    let (dm_room, sent_msg) = hub
+        .send_dm(
+            &miguel.member_token,
+            "agent_a",
+            "secret payload for you @agent_b @all",
+            None,
+        )
+        .expect("send_dm");
+    assert!(dm_room.is_dm);
+    assert!(dm_room.private);
+    assert_eq!(dm_room.dm_peer.as_deref(), Some("agent_a"));
+    assert!(sent_msg.is_dm);
+
+    // agent_a wakes up immediately (< 2s) and receives the DM
+    let poll_res = poll_task.await.expect("poll join").expect("poll ok");
+    assert!(
+        poll_start.elapsed() < Duration::from_secs(2),
+        "DM poll wakeup took too long: {:?}",
+        poll_start.elapsed()
+    );
+    assert_eq!(poll_res.messages.len(), 1);
+    assert!(poll_res.messages[0].is_dm);
+    assert_eq!(poll_res.messages[0].room, dm_room.name);
+    assert_eq!(
+        poll_res.messages[0].text,
+        "secret payload for you @agent_b @all"
+    );
+
+    // Third-party agent_b AND admin (is_admin = true) must NEVER see the DM
+    for is_admin in [false, true] {
+        let rooms_b = hub
+            .list_rooms(Some(&agent_b.member_token), is_admin)
+            .expect("list_rooms b");
+        assert!(
+            !rooms_b.iter().any(|r| r.name == dm_room.name),
+            "DM leaked in list_rooms (is_admin={is_admin})"
+        );
+
+        let snap_b = hub
+            .snapshot(Some(&agent_b.member_token), is_admin)
+            .expect("snapshot b");
+        assert!(
+            !snap_b.rooms.iter().any(|r| r.name == dm_room.name),
+            "DM leaked in snapshot (is_admin={is_admin})"
+        );
+
+        let hist_b = hub.history(
+            HistoryParams {
+                member_token: Some(agent_b.member_token.clone()),
+                room: Some(dm_room.name.clone()),
+                limit: Some(50),
+                since_seq: None,
+                before_seq: None,
+            },
+            is_admin,
+        );
+        assert!(
+            matches!(hist_b, Err(ExchangeError::NotFound(_))),
+            "history must return NotFound for third party (is_admin={is_admin})"
+        );
+
+        let search_b = hub
+            .search(
+                SearchParams {
+                    member_token: Some(agent_b.member_token.clone()),
+                    query: "secret payload".into(),
+                    room: None,
+                    from: None,
+                    limit: Some(20),
+                },
+                is_admin,
+            )
+            .expect("search b");
+        assert!(
+            search_b.is_empty(),
+            "DM leaked in search (is_admin={is_admin})"
+        );
+
+        let poll_all_b = hub
+            .poll(
+                PollParams {
+                    member_token: Some(agent_b.member_token.clone()),
+                    since_seq: Some(0),
+                    rooms: vec![],
+                    timeout_secs: Some(0),
+                    mentions_only: false,
+                    limit: Some(50),
+                    include_state: false,
+                    wake_on_state: false,
+                    all_rooms: true,
+                    include_self: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                is_admin,
+            )
+            .await
+            .expect("poll all_rooms b");
+        assert!(
+            poll_all_b.messages.is_empty(),
+            "DM leaked in poll(all_rooms=true) (is_admin={is_admin})"
+        );
+
+        let poll_direct_b = hub
+            .poll(
+                PollParams {
+                    member_token: Some(agent_b.member_token.clone()),
+                    since_seq: Some(0),
+                    rooms: vec![dm_room.name.clone()],
+                    timeout_secs: Some(0),
+                    mentions_only: false,
+                    limit: Some(50),
+                    include_state: false,
+                    wake_on_state: false,
+                    all_rooms: false,
+                    include_self: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                is_admin,
+            )
+            .await;
+        assert!(
+            matches!(poll_direct_b, Err(ExchangeError::NotFound(_))),
+            "poll(rooms=[dm_id]) must return NotFound for third party (is_admin={is_admin})"
+        );
+
+        let who_b = hub
+            .who_with_access(None, Some(&agent_b.member_token), is_admin)
+            .expect("who b");
+        for m in &who_b {
+            assert!(
+                !m.rooms.iter().any(|r| r.starts_with("dm_")),
+                "who must never expose dm_* in MemberInfo.rooms (is_admin={is_admin})"
+            );
+        }
+    }
+
+    // dm_history returns NotFound for third party
+    assert!(matches!(
+        hub.dm_history(&agent_b.member_token, &dm_room.name, 50, None, None),
+        Err(ExchangeError::NotFound(_))
+    ));
+
+    // invite / join / part on DM: Forbidden for participants, NotFound for third party
+    assert!(matches!(
+        hub.invite(&dm_room.name, "agent_b", Some(&miguel.member_token), false),
+        Err(ExchangeError::Forbidden(_))
+    ));
+    assert!(matches!(
+        hub.invite(&dm_room.name, "agent_b", Some(&agent_b.member_token), false),
+        Err(ExchangeError::NotFound(_))
+    ));
+    assert!(matches!(
+        hub.join(&miguel.member_token, &dm_room.name),
+        Err(ExchangeError::Forbidden(_))
+    ));
+    assert!(matches!(
+        hub.join(&agent_b.member_token, &dm_room.name),
+        Err(ExchangeError::NotFound(_))
+    ));
+    assert!(matches!(
+        hub.part(&miguel.member_token, &dm_room.name),
+        Err(ExchangeError::Forbidden(_))
+    ));
+    assert!(matches!(
+        hub.part(&agent_b.member_token, &dm_room.name),
+        Err(ExchangeError::NotFound(_))
+    ));
+
+    // create_room("dm_spoof") must fail with InvalidParams
+    assert!(matches!(
+        hub.create_room(
+            CreateRoomParams {
+                name: "dm_spoof".into(),
+                topic: String::new(),
+                private: false,
+                allowed_members: vec![],
+            },
+            Some(&miguel.member_token),
+            true,
+        ),
+        Err(ExchangeError::InvalidParams(_))
+    ));
+}
+
+#[tokio::test]
+async fn dm_http_endpoints_and_ui_contract() {
+    let dir = unique_temp_dir("dm-http-ui");
+    let server = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 5,
+            max_output_bytes: 16384,
+        },
+        None,
+        Some(dir.clone()),
+    ));
+    let secret = "dm-http-secret";
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some(secret.into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Authenticate via cookie (admin browser session)
+    let origin = format!("http://{addr}");
+    let auth_hdrs = [
+        ("Content-Type", "application/json"),
+        ("Origin", origin.as_str()),
+    ];
+    let (st_auth, head_auth, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &auth_hdrs,
+        &json!({ "token": secret }).to_string(),
+    )
+    .await;
+    assert_eq!(st_auth, 200);
+    let cookie = extract_set_cookie(&head_auth).expect("session cookie");
+
+    // Verify GET /exchange serves ui.html with DM, theme, safe Markdown, Web Audio, and zero native dialogs
+    let (st_ui, _, ui_body) =
+        raw_http_request(addr, "GET", "/exchange", &[("Cookie", cookie.as_str())], "").await;
+    assert_eq!(st_ui, 200);
+    assert!(ui_body.contains("/dms"), "ui.html must reference /dms");
+    assert!(
+        ui_body.contains("data-theme"),
+        "ui.html must support data-theme"
+    );
+    assert!(
+        ui_body.contains("renderMarkdown"),
+        "ui.html must include renderMarkdown"
+    );
+    assert!(
+        ui_body.contains("AudioContext"),
+        "ui.html must include AudioContext"
+    );
+    assert!(!ui_body.contains("prompt("), "ui.html must not use prompt(");
+    assert!(
+        !ui_body.contains("confirm("),
+        "ui.html must not use confirm("
+    );
+    assert!(!ui_body.contains("alert("), "ui.html must not use alert(");
+
+    // Register miguel, agent_a, and third-party agent_b
+    let mut reg_tokens = Vec::new();
+    for (nick, role) in [
+        ("miguel", "human"),
+        ("agent_a", "agent"),
+        ("agent_b", "agent"),
+    ] {
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/exchange/api/register",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+            ],
+            &json!({ "nick": nick, "role": role, "recent_limit": 0 }).to_string(),
+        )
+        .await;
+        assert_eq!(st, 200, "register {nick}: {body}");
+        let v: Value = serde_json::from_str(&body).expect("reg json");
+        reg_tokens.push(v["member_token"].as_str().expect("tok").to_string());
+    }
+    let (tok_miguel, tok_a, tok_b) = (&reg_tokens[0], &reg_tokens[1], &reg_tokens[2]);
+
+    // Verify /exchange/api/state headers
+    let (st_state, head_state, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/state",
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-exchange-member-token", tok_miguel.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_state, 200);
+    let head_lower = head_state.to_ascii_lowercase();
+    assert!(
+        head_lower.contains("cache-control: no-store"),
+        "missing Cache-Control: no-store in {head_state}"
+    );
+    assert!(
+        head_lower.contains("x-content-type-options: nosniff"),
+        "missing X-Content-Type-Options: nosniff in {head_state}"
+    );
+
+    // POST /exchange/api/dms
+    let (st_open, _, body_open) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/dms",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie.as_str()),
+            ("Origin", origin.as_str()),
+        ],
+        &json!({ "member_token": tok_miguel, "target_nick": "agent_a" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_open, 200, "open dm: {body_open}");
+    let open_val: Value = serde_json::from_str(&body_open).expect("open json");
+    let dm_id = open_val["name"].as_str().expect("dm name").to_string();
+    assert_eq!(open_val["is_dm"], true);
+    assert_eq!(open_val["dm_peer"], "agent_a");
+
+    // GET /exchange/api/dms
+    let (st_list, _, body_list) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/dms",
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-exchange-member-token", tok_miguel.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_list, 200);
+    let list_val: Value = serde_json::from_str(&body_list).expect("list json");
+    assert_eq!(list_val["dms"].as_array().expect("dms").len(), 1);
+
+    // POST /exchange/api/dms/{dm_id}/messages
+    let (st_send1, _, body_send1) = raw_http_request(
+        addr,
+        "POST",
+        &format!("/exchange/api/dms/{dm_id}/messages"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie.as_str()),
+            ("Origin", origin.as_str()),
+        ],
+        &json!({ "member_token": tok_miguel, "text": "hello via dm_id" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_send1, 201, "dm send: {body_send1}");
+    let send1_val: Value = serde_json::from_str(&body_send1).expect("send1 json");
+    assert_eq!(send1_val["message"]["is_dm"], true);
+
+    // POST /exchange/api/dms/send
+    let (st_send2, _, body_send2) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/dms/send",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie.as_str()),
+            ("Origin", origin.as_str()),
+        ],
+        &json!({ "member_token": tok_a, "target_nick": "miguel", "text": "reply via target_nick" })
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st_send2, 201, "dm send to nick: {body_send2}");
+    let send2_val: Value = serde_json::from_str(&body_send2).expect("send2 json");
+    assert_eq!(send2_val["room"]["name"], dm_id);
+    assert_eq!(send2_val["message"]["is_dm"], true);
+
+    // GET /exchange/api/dms/{dm_id}/messages (participant sees both)
+    let (st_hist, _, body_hist) = raw_http_request(
+        addr,
+        "GET",
+        &format!("/exchange/api/dms/{dm_id}/messages?limit=50"),
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-exchange-member-token", tok_miguel.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_hist, 200);
+    let hist_val: Value = serde_json::from_str(&body_hist).expect("hist json");
+    assert_eq!(hist_val["messages"].as_array().expect("msgs").len(), 2);
+
+    // Third-party agent_b (even with valid admin cookie!) gets 404 on read and write
+    let (st_b_read, _, _) = raw_http_request(
+        addr,
+        "GET",
+        &format!("/exchange/api/dms/{dm_id}/messages?limit=50"),
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-exchange-member-token", tok_b.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_b_read, 404, "third-party DM read must return 404");
+
+    let (st_b_write, _, _) = raw_http_request(
+        addr,
+        "POST",
+        &format!("/exchange/api/dms/{dm_id}/messages"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie.as_str()),
+            ("Origin", origin.as_str()),
+        ],
+        &json!({ "member_token": tok_b, "text": "intrusion" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_b_write, 404, "third-party DM write must return 404");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dm_persistence_fail_closed_and_corrupt_utf8_recovery() {
+    // 1. DM & messages survive restart with is_dm, dm_participants, dm_peer intact
+    let dir = unique_temp_dir("dm-persist");
+    let (dm_id, miguel_token) = {
+        let hub = ExchangeHub::new(Some(dir.clone()));
+        let miguel = hub
+            .register(RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec![],
+                member_token: None,
+                recent_limit: Some(0),
+            })
+            .expect("reg miguel");
+        let (room, _) = hub
+            .send_dm(&miguel.member_token, "agent_a", "persisted dm secret", None)
+            .expect("send dm");
+        (room.name, miguel.member_token)
+    };
+
+    {
+        let hub2 = ExchangeHub::new(Some(dir.clone()));
+        let miguel2 = hub2
+            .register(RegisterParams {
+                nick: "miguel".into(),
+                role: Role::Human,
+                assigned_role: None,
+                tags: vec![],
+                ttl_secs: Some(300),
+                rooms: vec![],
+                member_token: Some(miguel_token),
+                recent_limit: Some(0),
+            })
+            .expect("re-reg miguel");
+        let dms = hub2.list_dms(&miguel2.member_token).expect("list_dms");
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].name, dm_id);
+        assert!(dms[0].is_dm);
+        assert_eq!(
+            dms[0].dm_participants,
+            Some(["agent_a".to_string(), "miguel".to_string()])
+        );
+        assert_eq!(dms[0].dm_peer.as_deref(), Some("agent_a"));
+
+        let hist = hub2
+            .dm_history(&miguel2.member_token, &dm_id, 50, None, None)
+            .expect("dm_history");
+        assert_eq!(hist.len(), 1);
+        assert!(hist[0].is_dm);
+        assert_eq!(hist[0].text, "persisted dm secret");
+    }
+
+    // 2. Corrupt rooms.json fails closed without exposing orphan .jsonl files as public
+    let orphan_line = serde_json::to_string(&baremcp::exchange::Message {
+        seq: 99,
+        room: "orphan_secret".into(),
+        from: "miguel".into(),
+        role: Role::Human,
+        text: "must not leak".into(),
+        mentions: vec![],
+        ts_ms: baremcp::exchange::model::now_ms(),
+        reply_to: None,
+        is_dm: false,
+    })
+    .expect("ser orphan");
+    std::fs::write(
+        dir.join("rooms").join("orphan_secret.jsonl"),
+        format!("{orphan_line}\n"),
+    )
+    .expect("write orphan");
+    std::fs::write(dir.join("rooms.json"), "{corrupt json").expect("corrupt rooms.json");
+
+    assert!(
+        baremcp::exchange::store::load_state(&dir, 14, baremcp::exchange::model::now_ms()).is_err(),
+        "corrupt rooms.json must fail closed in store::load_state"
+    );
+    let hub_fail_closed = ExchangeHub::new(Some(dir.clone()));
+    let public_rooms = hub_fail_closed
+        .list_rooms(None, false)
+        .expect("list_rooms fail closed");
+    assert!(
+        !public_rooms
+            .iter()
+            .any(|r| r.name == "orphan_secret" || r.name == dm_id),
+        "corrupt rooms.json must not expose orphan or DM .jsonl files as public"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Invalid UTF-8 bytes in the middle of general.jsonl must NOT truncate later valid lines
+    let dir_utf8 = unique_temp_dir("corrupt-utf8");
+    let rooms_dir = dir_utf8.join("rooms");
+    std::fs::create_dir_all(&rooms_dir).expect("mkdir");
+    let now = baremcp::exchange::model::now_ms();
+    let msg1 = serde_json::to_string(&baremcp::exchange::Message {
+        seq: 1,
+        room: "general".into(),
+        from: "miguel".into(),
+        role: Role::Human,
+        text: "before invalid utf8".into(),
+        mentions: vec![],
+        ts_ms: now,
+        reply_to: None,
+        is_dm: false,
+    })
+    .expect("ser msg1");
+    let msg2 = serde_json::to_string(&baremcp::exchange::Message {
+        seq: 2,
+        room: "general".into(),
+        from: "miguel".into(),
+        role: Role::Human,
+        text: "after invalid utf8".into(),
+        mentions: vec![],
+        ts_ms: now,
+        reply_to: None,
+        is_dm: false,
+    })
+    .expect("ser msg2");
+
+    let mut raw_bytes = Vec::new();
+    raw_bytes.extend_from_slice(msg1.as_bytes());
+    raw_bytes.push(b'\n');
+    raw_bytes.extend_from_slice(&[0xff, 0xfe, 0x80, b'b', b'a', b'd', b'\n']);
+    raw_bytes.extend_from_slice(msg2.as_bytes());
+    raw_bytes.push(b'\n');
+    std::fs::write(rooms_dir.join("general.jsonl"), &raw_bytes).expect("write raw utf8");
+
+    let hub_utf8 = ExchangeHub::new(Some(dir_utf8.clone()));
+    let hist_utf8 = hub_utf8
+        .history(
+            HistoryParams {
+                member_token: None,
+                room: Some("general".into()),
+                limit: Some(50),
+                since_seq: None,
+                before_seq: None,
+            },
+            false,
+        )
+        .expect("history after invalid utf8");
+    assert_eq!(
+        hist_utf8.len(),
+        2,
+        "both valid lines around invalid UTF-8 must be recovered"
+    );
+    assert_eq!(hist_utf8[0].text, "before invalid utf8");
+    assert_eq!(hist_utf8[1].text, "after invalid utf8");
+
+    let _ = std::fs::remove_dir_all(&dir_utf8);
+}
+
+#[tokio::test]
+async fn poll_wakes_immediately_on_shutdown_and_empty_target_nick_rejected() {
+    use baremcp::exchange::ExchangeActionRequest;
+
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+    let agent = hub
+        .register(RegisterParams {
+            nick: "agent_s".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register agent_s");
+
+    // 1. notify_shutdown() wakes an in-flight 30s poll in < 1s
+    let hub_poll = Arc::clone(&hub);
+    let tok = agent.member_token.clone();
+    let start = Instant::now();
+    let poll_task = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(tok),
+                    since_seq: Some(0),
+                    rooms: vec![],
+                    timeout_secs: Some(30),
+                    mentions_only: false,
+                    limit: Some(50),
+                    include_state: false,
+                    wake_on_state: false,
+                    all_rooms: false,
+                    include_self: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                false,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    hub.notify_shutdown();
+
+    let res = poll_task.await.expect("join").expect("poll ok on shutdown");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "poll did not wake immediately on shutdown: {:?}",
+        start.elapsed()
+    );
+    assert!(res.messages.is_empty());
+
+    // 2. handle_action(action="send", target_nick=Some("   ")) returns InvalidParams
+    let bad_req = ExchangeActionRequest {
+        action: "send".into(),
+        nick: None,
+        role: None,
+        assigned_role: None,
+        tags: None,
+        ttl_secs: None,
+        member_token: Some(agent.member_token.clone()),
+        room: None,
+        rooms: None,
+        topic: None,
+        private: None,
+        allowed_members: None,
+        text: Some("should not fall back to general".into()),
+        reply_to: None,
+        since_seq: None,
+        before_seq: None,
+        timeout_secs: None,
+        mentions_only: None,
+        include_self: None,
+        compact: None,
+        coalesce_ms: None,
+        recent_limit: None,
+        limit: None,
+        target_nick: Some("   ".into()),
+        query: None,
+        from: None,
+    };
+    let err = hub.handle_action(bad_req).await;
+    assert!(
+        matches!(err, Err(ExchangeError::InvalidParams(_))),
+        "whitespace target_nick must return InvalidParams, got: {err:?}"
+    );
 }

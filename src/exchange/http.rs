@@ -2,8 +2,9 @@ use super::model::now_ms;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,7 +16,7 @@ use super::hub::{
     CreateRoomParams, ExchangeHub, HistoryParams, PollParams, RegisterParams, SearchParams,
     SendParams,
 };
-use super::model::ExchangeError;
+use super::model::{DEFAULT_HISTORY_LIMIT, ExchangeError, is_dm_room_name, normalize_room};
 use super::store;
 use crate::oauth::{
     FixedWindowRateLimiter, constant_time_eq, extract_request_token, rate_limit_bucket_key,
@@ -55,7 +56,7 @@ document.getElementById("f").onsubmit=async(ev)=>{
   ev.preventDefault();
   const e=document.getElementById("e");e.textContent="";
   const r=await fetch("/exchange/api/auth",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:document.getElementById("t").value})});
-  if(r.ok){location.reload();}else{e.textContent="Unauthorized";}
+  if(r.ok){location.reload();}else if(r.status===429){e.textContent="Too many attempts. Wait a minute and try again.";}else{e.textContent="Unauthorized";}
 };
 </script>
 </body>
@@ -85,7 +86,7 @@ enum AuthKind {
     Open,
 }
 
-fn origin_matches_host(origin: &str, headers: &HeaderMap) -> bool {
+fn origin_matches_host(origin: &str, headers: &HeaderMap, require_https: bool) -> bool {
     let Some(host) = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -98,7 +99,12 @@ fn origin_matches_host(origin: &str, headers: &HeaderMap) -> bool {
         return false;
     };
     let lower_host = host.to_ascii_lowercase();
-    norm_origin == format!("https://{lower_host}") || norm_origin == format!("http://{lower_host}")
+    if require_https {
+        norm_origin == format!("https://{lower_host}")
+    } else {
+        norm_origin == format!("https://{lower_host}")
+            || norm_origin == format!("http://{lower_host}")
+    }
 }
 
 fn is_https_request(state: &ExchangeHttpState, headers: &HeaderMap) -> bool {
@@ -143,7 +149,7 @@ fn is_allowed_exchange_origin(
     {
         return true;
     }
-    origin_matches_host(trimmed, headers)
+    origin_matches_host(trimmed, headers, state.secure_cookie)
 }
 
 pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router {
@@ -191,6 +197,15 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
             get(history_handler).post(send_message_handler),
         )
         .route(
+            "/exchange/api/dms",
+            get(list_dms_handler).post(open_dm_handler),
+        )
+        .route("/exchange/api/dms/send", post(dm_send_to_nick_handler))
+        .route(
+            "/exchange/api/dms/{dm_id}/messages",
+            get(dm_history_handler).post(dm_send_handler),
+        )
+        .route(
             "/exchange/api/poll",
             get(poll_get_handler).post(poll_post_handler),
         )
@@ -199,6 +214,7 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .route("/exchange/api/kick", post(kick_handler))
         .route("/exchange/api/roles", post(set_role_handler))
         .route("/exchange/api/search", get(search_handler))
+        .layer(middleware::from_fn(with_api_security_headers))
         .layer(DefaultBodyLimit::max(MAX_EXCHANGE_BODY_BYTES))
         .with_state(state)
 }
@@ -288,7 +304,20 @@ fn revoke_session_cookie(state: &ExchangeHttpState, raw_cookie: &str) {
     }
 }
 
-fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+async fn with_api_security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    resp
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else {
             continue;
@@ -299,11 +328,11 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
                 && k.trim() == name
                 && !v.trim().is_empty()
             {
-                return Some(v.trim().to_string());
+                values.push(v.trim().to_string());
             }
         }
     }
-    None
+    values
 }
 
 fn extract_member_token(headers: &HeaderMap) -> Option<String> {
@@ -313,6 +342,13 @@ fn extract_member_token(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn resolve_member_token(body_token: Option<String>, headers: &HeaderMap) -> Option<String> {
+    body_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| extract_member_token(headers))
 }
 
 fn authenticate(state: &ExchangeHttpState, headers: &HeaderMap, _uri: &Uri) -> Option<AuthKind> {
@@ -327,8 +363,9 @@ fn authenticate(state: &ExchangeHttpState, headers: &HeaderMap, _uri: &Uri) -> O
     {
         return Some(AuthKind::Token);
     }
-    if let Some(cookie) = extract_cookie(headers, SESSION_COOKIE_NAME)
-        && verify_session_cookie(state, &cookie)
+    if extract_cookie(headers, SESSION_COOKIE_NAME)
+        .into_iter()
+        .any(|cookie| verify_session_cookie(state, &cookie))
     {
         return Some(AuthKind::Cookie);
     }
@@ -555,7 +592,7 @@ async fn auth_logout_handler(
     if !is_allowed_exchange_origin(&state, &headers, None) {
         return forbidden_origin();
     }
-    if let Some(cookie) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+    for cookie in extract_cookie(&headers, SESSION_COOKIE_NAME) {
         revoke_session_cookie(&state, &cookie);
     }
     let secure = if is_https_request(&state, &headers) {
@@ -797,7 +834,8 @@ async fn history_handler(
 
 #[derive(Deserialize)]
 struct SendMessageBody {
-    member_token: String,
+    #[serde(default)]
+    member_token: Option<String>,
     text: String,
     #[serde(default)]
     reply_to: Option<u64>,
@@ -814,10 +852,13 @@ async fn send_message_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
+    let Some(member_token) = resolve_member_token(body.member_token, &headers) else {
+        return unauthorized();
+    };
     let is_admin = is_admin_caller(auth);
     match state.hub.send_with_access(
         SendParams {
-            member_token: body.member_token,
+            member_token,
             room: Some(room),
             text: body.text,
             reply_to: body.reply_to,
@@ -826,6 +867,163 @@ async fn send_message_handler(
     ) {
         Ok(msg) => {
             let mut val = serde_json::to_value(&msg).unwrap_or_else(|_| json!(msg));
+            if msg.role == super::model::Role::Agent
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert(
+                    "next_action".to_string(),
+                    json!(super::hub::AGENT_POLL_NEXT_ACTION),
+                );
+            }
+            (StatusCode::CREATED, Json(val)).into_response()
+        }
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenDmBody {
+    #[serde(default)]
+    member_token: Option<String>,
+    target_nick: String,
+}
+
+async fn open_dm_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<OpenDmBody>,
+) -> Response {
+    if let Err(rej) = check_api_access(&state, &headers, &uri) {
+        return rej.into_response();
+    }
+    let Some(token) = resolve_member_token(body.member_token, &headers) else {
+        return unauthorized();
+    };
+    match state.hub.open_dm(&token, &body.target_nick) {
+        Ok(room) => Json(room).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn list_dms_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(rej) = check_api_access(&state, &headers, &uri) {
+        return rej.into_response();
+    }
+    let Some(token) = extract_member_token(&headers) else {
+        return unauthorized();
+    };
+    match state.hub.list_dms(&token) {
+        Ok(dms) => Json(json!({ "dms": dms })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn dm_history_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(dm_id): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    if let Err(rej) = check_api_access(&state, &headers, &uri) {
+        return rej.into_response();
+    }
+    let Some(token) = extract_member_token(&headers) else {
+        return unauthorized();
+    };
+    let limit = q.limit.unwrap_or(DEFAULT_HISTORY_LIMIT);
+    match state
+        .hub
+        .dm_history(&token, &dm_id, limit, q.since_seq, q.before_seq)
+    {
+        Ok(messages) => Json(json!({ "room": dm_id, "messages": messages })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn dm_send_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(dm_id): Path<String>,
+    Json(body): Json<SendMessageBody>,
+) -> Response {
+    if let Err(rej) = check_api_access(&state, &headers, &uri) {
+        return rej.into_response();
+    }
+    let Some(member_token) = resolve_member_token(body.member_token, &headers) else {
+        return unauthorized();
+    };
+    let norm_dm = match normalize_room(&dm_id) {
+        Ok(r) if is_dm_room_name(&r) => r,
+        Ok(_) => {
+            return err_response(ExchangeError::InvalidParams(format!(
+                "'{dm_id}' is not a direct message channel"
+            )));
+        }
+        Err(e) => return err_response(e),
+    };
+    match state.hub.send_with_access(
+        SendParams {
+            member_token,
+            room: Some(norm_dm),
+            text: body.text,
+            reply_to: body.reply_to,
+        },
+        false,
+    ) {
+        Ok(msg) => {
+            let mut val = json!({ "message": msg });
+            if msg.role == super::model::Role::Agent
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert(
+                    "next_action".to_string(),
+                    json!(super::hub::AGENT_POLL_NEXT_ACTION),
+                );
+            }
+            (StatusCode::CREATED, Json(val)).into_response()
+        }
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendDmBody {
+    #[serde(default)]
+    member_token: Option<String>,
+    target_nick: String,
+    text: String,
+    #[serde(default)]
+    reply_to: Option<u64>,
+}
+
+async fn dm_send_to_nick_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<SendDmBody>,
+) -> Response {
+    if let Err(rej) = check_api_access(&state, &headers, &uri) {
+        return rej.into_response();
+    }
+    let Some(token) = resolve_member_token(body.member_token, &headers) else {
+        return unauthorized();
+    };
+    match state
+        .hub
+        .send_dm(&token, &body.target_nick, &body.text, body.reply_to)
+    {
+        Ok((room, msg)) => {
+            let mut val = json!({
+                "room": room,
+                "message": msg,
+            });
             if msg.role == super::model::Role::Agent
                 && let Some(obj) = val.as_object_mut()
             {
@@ -906,12 +1104,19 @@ async fn poll_post_handler(
     State(state): State<Arc<ExchangeHttpState>>,
     headers: HeaderMap,
     uri: Uri,
-    Json(params): Json<PollParams>,
+    Json(mut params): Json<PollParams>,
 ) -> Response {
     let auth = match check_api_access(&state, &headers, &uri) {
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
+    if params
+        .member_token
+        .as_deref()
+        .is_none_or(|t| t.trim().is_empty())
+    {
+        params.member_token = extract_member_token(&headers);
+    }
     let compact = params.compact;
     let is_admin = is_admin_caller(auth);
     match state.hub.poll(params, is_admin).await {

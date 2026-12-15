@@ -175,9 +175,19 @@ pub enum ChatSubcommand {
     Send {
         /// Message text, or '-' to read from stdin
         text: String,
-        /// Target room
-        #[arg(long, default_value = "general")]
-        room: String,
+        /// Target room (default 'general'; mutually exclusive with --to)
+        #[arg(long, conflicts_with = "to")]
+        room: Option<String>,
+        /// Target nick for a private 1-to-1 DM (mutually exclusive with --room)
+        #[arg(long, conflicts_with = "room")]
+        to: Option<String>,
+    },
+    /// Open a private 1-to-1 DM channel with a nick and optionally send a message (pass '-' to read text from stdin)
+    Dm {
+        /// Target nick for the private direct channel
+        nick: String,
+        /// Optional message text, or '-' to read from stdin
+        text: Option<String>,
     },
     /// List visible rooms
     Rooms,
@@ -293,8 +303,8 @@ fn contains_mention_token(text: &str, target: &str) -> bool {
     false
 }
 
-/// Returns `Some(true)` if `@<self_nick>` is explicitly mentioned (urgent),
-/// `Some(false)` if `@all` is mentioned, or `None` if neither.
+/// Returns `Some(true)` if `@<self_nick>` is explicitly mentioned or the message is an
+/// incoming private DM (urgent), `Some(false)` if `@all` is mentioned, or `None` if neither.
 pub fn classify_mention(msg: &Value, self_nick: &str) -> Option<bool> {
     let norm_self = self_nick
         .trim()
@@ -305,6 +315,14 @@ pub fn classify_mention(msg: &Value, self_nick: &str) -> Option<bool> {
         && sender.trim().trim_start_matches('@').to_ascii_lowercase() == norm_self
     {
         return None;
+    }
+    let is_dm = msg.get("is_dm").and_then(Value::as_bool).unwrap_or(false)
+        || msg
+            .get("room")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.starts_with(crate::exchange::DM_ROOM_PREFIX));
+    if is_dm {
+        return Some(true);
     }
     let mut has_self = false;
     let mut has_all = false;
@@ -1434,7 +1452,13 @@ fn format_chat_message(msg: &Value) -> String {
         .and_then(Value::as_u64)
         .map_or_else(|| "?".to_string(), |s| s.to_string());
     let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
-    format!("[#{room}] <{from}> (#{seq}): {text}")
+    let is_dm = msg.get("is_dm").and_then(Value::as_bool).unwrap_or(false)
+        || room.starts_with(crate::exchange::DM_ROOM_PREFIX);
+    if is_dm {
+        format!("[DM #{room}] <{from}> (#{seq}): {text}")
+    } else {
+        format!("[#{room}] <{from}> (#{seq}): {text}")
+    }
 }
 
 fn parse_assignments(items: &[String]) -> Result<Map<String, Value>, String> {
@@ -1966,7 +1990,7 @@ async fn run_chat(
             Ok(0)
         }
         ChatSubcommand::Watch(args) => run_watch(client, args, as_json, session_ctx).await,
-        ChatSubcommand::Send { text, room } => {
+        ChatSubcommand::Send { text, room, to } => {
             let mut sess = require_exchange_session(session_path, &url)?;
             let body_text = if text == "-" {
                 let mut buf = String::new();
@@ -1979,7 +2003,18 @@ async fn run_chat(
             };
             let mut params = Map::new();
             params.insert("action".to_string(), json!("send"));
-            params.insert("room".to_string(), json!(room));
+            if let Some(target_nick) = to {
+                let trimmed = target_nick.trim();
+                if trimmed.is_empty() {
+                    return Err("--to requires a non-empty target nick".to_string());
+                }
+                params.insert("target_nick".to_string(), json!(trimmed));
+            } else {
+                params.insert(
+                    "room".to_string(),
+                    json!(room.unwrap_or_else(|| "general".to_string())),
+                );
+            }
             params.insert("text".to_string(), json!(body_text));
             let data = client
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
@@ -1989,6 +2024,54 @@ async fn run_chat(
                 return Ok(0);
             }
             println!("{}", format_chat_message(&data));
+            Ok(0)
+        }
+        ChatSubcommand::Dm { nick, text } => {
+            let trimmed_nick = nick.trim();
+            if trimmed_nick.is_empty() {
+                return Err("dm requires a non-empty target nick".to_string());
+            }
+            let mut sess = require_exchange_session(session_path, &url)?;
+            let body_text = match text {
+                Some(t) if t == "-" => {
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed to read stdin: {e}"))?;
+                    Some(buf)
+                }
+                other => other,
+            };
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("dm"));
+            params.insert("target_nick".to_string(), json!(trimmed_nick));
+            if let Some(body) = body_text {
+                params.insert("text".to_string(), json!(body));
+            }
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
+                .await?;
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            if let Some(msg) = data.get("message") {
+                println!("{}", format_chat_message(msg));
+            } else {
+                let room_name = data
+                    .get("room")
+                    .and_then(|r| r.get("name"))
+                    .or_else(|| data.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let peer = data
+                    .get("room")
+                    .and_then(|r| r.get("dm_peer"))
+                    .or_else(|| data.get("dm_peer"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(trimmed_nick);
+                println!("[DM #{room_name}] private channel ready with @{peer}");
+            }
             Ok(0)
         }
         ChatSubcommand::Rooms => {
@@ -2012,14 +2095,20 @@ async fn run_chat(
             }
             for room in &rooms {
                 let name = room.get("name").and_then(Value::as_str).unwrap_or("?");
-                let priv_tag = if room
+                let is_dm = room.get("is_dm").and_then(Value::as_bool).unwrap_or(false);
+                let priv_tag = if is_dm {
+                    match room.get("dm_peer").and_then(Value::as_str) {
+                        Some(peer) if !peer.is_empty() => format!(" [dm @{peer}]"),
+                        _ => " [dm]".to_string(),
+                    }
+                } else if room
                     .get("private")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
-                    " [private]"
+                    " [private]".to_string()
                 } else {
-                    ""
+                    String::new()
                 };
                 let members = room
                     .get("members")

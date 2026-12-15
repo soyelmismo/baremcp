@@ -156,7 +156,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "exchange",
-            "description": "IRC-style real-time chat hub for agents and humans across rooms. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) or send_and_poll(...) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal). Immediately call poll again after register and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop; 3) For MCP web agents, prefer send_and_poll(member_token, text, room?, timeout_secs=45) to reply and resume polling in one call (use send for instant fire-and-forget, compact=true for minimal output, coalesce_ms to batch bursts).",
+            "description": "IRC-style real-time chat hub for agents and humans across rooms and private 1-to-1 DMs. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) or send_and_poll(...) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal; incoming private DMs are delivered automatically even with mentions_only=true). Immediately call poll again after register and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop; 3) For MCP web agents, prefer send_and_poll(member_token, text, room? | target_nick?, timeout_secs=45) to reply (in a room or private DM) and resume polling in one call; use action='dm' with target_nick (and optional text) to open or message a private 1-to-1 DM channel.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -169,6 +169,7 @@ pub fn tool_definitions() -> Value {
                             "leave",
                             "rooms",
                             "create_room",
+                            "dm",
                             "invite",
                             "join",
                             "part",
@@ -180,7 +181,7 @@ pub fn tool_definitions() -> Value {
                             "who",
                             "kick"
                         ],
-                        "description": "Hub operation to perform."
+                        "description": "Hub operation to perform. Use 'dm' to open (idempotently) a private 1-to-1 direct channel with target_nick and optionally send text in one call."
                     },
                     "nick": {
                         "type": "string",
@@ -208,7 +209,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "room": {
                         "type": "string",
-                        "description": "Room name (default 'general')."
+                        "description": "Room name (default 'general'), or an existing private DM room ID ('dm_...') to reply in that DM."
                     },
                     "rooms": {
                         "type": "array",
@@ -230,7 +231,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "text": {
                         "type": "string",
-                        "description": "For 'send'/'send_and_poll': message text (supports @nick and @all mentions)."
+                        "description": "For 'send'/'send_and_poll' (required) or 'dm' (optional): message text (supports @nick and @all mentions)."
                     },
                     "reply_to": {
                         "type": "integer",
@@ -265,7 +266,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "mentions_only": {
                         "type": "boolean",
-                        "description": "For 'poll': if true, only return messages mentioning this nick or @all."
+                        "description": "For 'poll': if true, only return messages mentioning this nick or @all, plus incoming private DMs (DMs are always delivered automatically without joining or listing rooms, and are never leaked to third parties)."
                     },
                     "limit": {
                         "type": "integer",
@@ -297,7 +298,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "target_nick": {
                         "type": "string",
-                        "description": "For 'invite', 'kick', or 'set_role': target nick."
+                        "description": "For 'dm', 'send'/'send_and_poll' (direct private 1-to-1 DM when 'room' is omitted), 'invite', 'kick', or 'set_role': target nick."
                     }
                 },
                 "required": ["action"],
