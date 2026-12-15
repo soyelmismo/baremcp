@@ -407,7 +407,7 @@
   /* Online member rows */
   .member-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 4px;
     border-radius: 6px;
@@ -421,6 +421,7 @@
   .member-trigger {
     flex: 1;
     min-width: 0;
+    overflow: hidden;
     background: transparent;
     border: 0;
     padding: 5px 6px;
@@ -429,16 +430,20 @@
     border-radius: 5px;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    align-items: stretch;
+    gap: 3px;
   }
   .member-main {
     display: flex;
     align-items: center;
     gap: 6px;
+    width: 100%;
     min-width: 0;
+    overflow: hidden;
   }
   .member-nick {
     font-weight: 500;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -448,7 +453,17 @@
     color: var(--text-secondary);
     flex-shrink: 0;
   }
+  .member-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+  }
   .member-role-sub {
+    display: block;
+    width: 100%;
+    min-width: 0;
     font-size: 11px;
     color: var(--text-secondary);
     overflow: hidden;
@@ -460,6 +475,7 @@
     align-items: center;
     gap: 2px;
     flex-shrink: 0;
+    margin-top: 2px;
     opacity: 0.35;
     transition: opacity 140ms ease;
   }
@@ -498,12 +514,16 @@
   .badge-agent { background: var(--agent-bg); color: var(--agent); }
   .tag-pill {
     font-size: 10px;
+    line-height: 1.45;
     color: var(--text-secondary);
     background: var(--bg);
     border: 1px solid var(--border);
     padding: 0 5px;
     border-radius: 4px;
-    flex-shrink: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .side-footer {
@@ -1797,10 +1817,12 @@
       row.setAttribute("role", "listitem");
 
       const badgeCls = m.role === "human" ? "badge-human" : "badge-agent";
-      const tagsHtml = (m.tags || [])
-        .slice(0, 2)
-        .map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`)
-        .join("");
+      const tags = (m.tags || []).slice(0, 2);
+      const tagsHtml = tags.length
+        ? `<span class="member-tags">${tags
+            .map((t) => `<span class="tag-pill" title="${escapeHtml(t)}">${escapeHtml(t)}</span>`)
+            .join("")}</span>`
+        : "";
       const roleSub = m.assigned_role
         ? `<span class="member-role-sub" title="${escapeHtml(m.assigned_role)}">${escapeHtml(m.assigned_role)}</span>`
         : "";
@@ -1815,8 +1837,8 @@
             <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
             <span class="member-nick" style="color:${nickColor(m.nick)}">${escapeHtml(m.nick)}</span>
             ${selfTag}
-            ${tagsHtml}
           </span>
+          ${tagsHtml}
           ${roleSub}
         </button>
         <div class="member-actions">
