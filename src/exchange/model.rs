@@ -61,6 +61,15 @@ pub struct Message {
     pub is_dm: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberActivity {
+    Working,
+    Listening,
+    #[default]
+    Idle,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberInfo {
     pub nick: String,
@@ -71,6 +80,10 @@ pub struct MemberInfo {
     pub rooms: Vec<String>,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
+    #[serde(default)]
+    pub activity: MemberActivity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +144,7 @@ pub enum HubEvent {
     Message(Message),
     RoomChanged,
     PresenceChanged,
+    ActivityChanged { role: Role },
     Notice { target_nicks: Vec<String> },
 }
 

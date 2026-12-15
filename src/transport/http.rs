@@ -10,7 +10,9 @@ use axum::{Json, Router};
 use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
 
-use super::dispatch::{DispatchBody, dispatch_payload, is_pure_initialize, parse_jsonrpc_payload};
+use super::dispatch::{
+    DispatchBody, dispatch_payload_with_session, is_pure_initialize, parse_jsonrpc_payload,
+};
 pub use super::session::SessionStore;
 use super::session::is_allowed_origin;
 use crate::exchange::{ExchangeHttpConfig, ExchangeHub, exchange_routes};
@@ -257,6 +259,7 @@ async fn mcp_delete_handler(State(state): State<Arc<HttpState>>, headers: Header
     }
     if let Some(sid) = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
         state.sessions.remove(sid).await;
+        state.server.exchange.unbind_mcp_session(sid);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -275,6 +278,23 @@ async fn mcp_post_handler(
         Err(err_resp) => return (StatusCode::BAD_REQUEST, Json(err_resp)).into_response(),
     };
 
+    if let serde_json::Value::Array(ref items) = payload
+        && items.len() > 1
+        && items
+            .iter()
+            .any(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("initialize"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32600, "message": "initialize cannot be batched with other requests" },
+                "id": null
+            })),
+        )
+            .into_response();
+    }
+
     let incoming_sid = headers
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -290,7 +310,8 @@ async fn mcp_post_handler(
         validated_sid = true;
     }
 
-    let outcome = dispatch_payload(&state.server, payload).await;
+    let active_sid = validated_sid.then_some(incoming_sid.as_deref()).flatten();
+    let outcome = dispatch_payload_with_session(&state.server, payload, active_sid).await;
 
     let session_id = if outcome.init_succeeded {
         let Some(sid) = state.sessions.insert_new().await else {

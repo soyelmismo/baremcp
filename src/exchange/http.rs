@@ -757,20 +757,14 @@ async fn rename_room_handler(
         Err(rej) => return rej.into_response(),
     };
     let is_admin = is_admin_caller(auth);
-    match state.hub.rename_room(
-        &room,
-        &body.new_name,
-        body.member_token.as_deref(),
-        is_admin,
-    ) {
+    let member_token = resolve_member_token(body.member_token, &headers);
+    match state
+        .hub
+        .rename_room(&room, &body.new_name, member_token.as_deref(), is_admin)
+    {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_response(e),
     }
-}
-
-#[derive(Deserialize)]
-struct DeleteRoomQuery {
-    member_token: Option<String>,
 }
 
 async fn delete_room_handler(
@@ -778,16 +772,16 @@ async fn delete_room_handler(
     headers: HeaderMap,
     uri: Uri,
     Path(room): Path<String>,
-    Query(query): Query<DeleteRoomQuery>,
 ) -> Response {
     let auth = match check_api_access(&state, &headers, &uri) {
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
     let is_admin = is_admin_caller(auth);
+    let member_token = extract_member_token(&headers);
     match state
         .hub
-        .delete_room(&room, query.member_token.as_deref(), is_admin)
+        .delete_room(&room, member_token.as_deref(), is_admin)
     {
         Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => err_response(e),

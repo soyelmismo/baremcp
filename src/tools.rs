@@ -29,6 +29,7 @@ const ALLOWED_EXCHANGE_KEYS: &[&str] = &[
     "ttl_secs",
     "member_token",
     "room",
+    "new_name",
     "rooms",
     "topic",
     "private",

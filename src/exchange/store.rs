@@ -287,6 +287,9 @@ pub fn save_sessions(dir: &Path, sessions: &[PersistedSession]) -> Result<(), St
 pub fn rename_room_log(dir: &Path, old_name: &str, new_name: &str) -> Result<(), String> {
     let old_norm = normalize_room(old_name).map_err(|e| format!("invalid old room name: {e}"))?;
     let new_norm = normalize_room(new_name).map_err(|e| format!("invalid new room name: {e}"))?;
+    if old_norm == new_norm {
+        return Ok(());
+    }
     let rooms_dir = dir.join("rooms");
     let old_path = rooms_dir.join(format!("{old_norm}.jsonl"));
     let new_path = rooms_dir.join(format!("{new_norm}.jsonl"));

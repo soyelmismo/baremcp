@@ -17,10 +17,10 @@ use super::model::{
     MAX_ALLOWED_MEMBERS, MAX_COALESCE_MS, MAX_CONCURRENT_POLLERS, MAX_DM_ROOMS, MAX_HISTORY_LIMIT,
     MAX_MEMBERS, MAX_MESSAGE_LEN, MAX_POLL_TIMEOUT_ENV_CAP_SECS, MAX_POLL_TIMEOUT_SECS,
     MAX_PROFILES, MAX_RECENT_LIMIT, MAX_RETENTION_DAYS, MAX_ROOM_HISTORY_IN_MEM, MAX_ROOMS,
-    MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MIN_RETENTION_DAYS, MS_PER_DAY, MemberInfo, Message,
-    PersistedRoomMeta, PersistedSession, Role, RoomInfo, dm_room_name, extract_mentions,
-    is_dm_room_name, normalize_assigned_role, normalize_nick, normalize_room, normalize_tags,
-    normalize_topic, normalize_ttl, now_ms,
+    MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MIN_RETENTION_DAYS, MS_PER_DAY, MemberActivity,
+    MemberInfo, Message, PersistedRoomMeta, PersistedSession, Role, RoomInfo, dm_room_name,
+    extract_mentions, is_dm_room_name, normalize_assigned_role, normalize_nick, normalize_room,
+    normalize_tags, normalize_topic, normalize_ttl, now_ms,
 };
 use super::store;
 use crate::oauth::constant_time_eq;
@@ -65,6 +65,8 @@ struct MemberSession {
     ttl_secs: u64,
     last_poll_seq: u64,
     active_polls: usize,
+    active_tool_calls: usize,
+    active_tools: Vec<String>,
     pending_notices: VecDeque<Message>,
 }
 
@@ -90,6 +92,9 @@ impl MemberSession {
     }
 
     fn is_expired(&self, now: u64) -> bool {
+        if self.active_tool_calls > 0 {
+            return false;
+        }
         now >= self.expires_at_ms()
     }
 
@@ -110,6 +115,13 @@ impl MemberSession {
             })
             .cloned()
             .collect();
+        let activity = if self.active_tool_calls > 0 {
+            MemberActivity::Working
+        } else if self.active_polls > 0 {
+            MemberActivity::Listening
+        } else {
+            MemberActivity::Idle
+        };
         MemberInfo {
             nick: self.nick.clone(),
             role: self.role,
@@ -118,6 +130,12 @@ impl MemberSession {
             rooms: visible_rooms,
             last_seen_ms: self.last_seen_ms,
             expires_at_ms: self.expires_at_ms(),
+            activity,
+            active_tool: if self.active_tool_calls > 0 {
+                self.active_tools.last().cloned()
+            } else {
+                None
+            },
         }
     }
 }
@@ -237,6 +255,7 @@ struct HubState {
     profiles: BTreeMap<String, String>,
     members: BTreeMap<String, MemberSession>,
     token_to_nick: BTreeMap<String, String>,
+    mcp_session_to_nick: BTreeMap<String, String>,
 }
 
 impl HubState {
@@ -258,6 +277,7 @@ impl HubState {
         for nick in expired {
             if let Some(removed) = self.members.remove(&nick) {
                 self.token_to_nick.remove(&removed.token_hash);
+                self.mcp_session_to_nick.retain(|_, n| n != &removed.nick);
             }
         }
         true
@@ -645,6 +665,8 @@ impl ExchangeHub {
                     ttl_secs: ps.ttl_secs,
                     last_poll_seq: ps.last_poll_seq.min(global_seq),
                     active_polls: 0,
+                    active_tool_calls: 0,
+                    active_tools: Vec::new(),
                     pending_notices: VecDeque::new(),
                 },
             );
@@ -660,6 +682,7 @@ impl ExchangeHub {
                 profiles,
                 members,
                 token_to_nick,
+                mcp_session_to_nick: BTreeMap::new(),
             }),
             events,
             shutdown,
@@ -789,41 +812,52 @@ impl ExchangeHub {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
-            let (token, token_hash, prior_poll_seq, prior_lease_until_ms, prior_active_polls) =
-                if let Some(existing) = guard.members.get(&nick) {
-                    let provided = params.member_token.as_deref();
-                    let provided_hash = provided.map(hash_member_token);
-                    let matches_existing = provided_hash.as_deref().is_some_and(|h| {
-                        constant_time_eq(h.as_bytes(), existing.token_hash.as_bytes())
-                    });
-                    if !matches_existing {
-                        return Err(ExchangeError::Conflict(format!(
-                            "nick '{nick}' is already claimed by an active session (expires in {}s)",
-                            existing.expires_at_ms().saturating_sub(now) / 1000
-                        )));
-                    }
-                    if existing.role == Role::Agent && params.role == Role::Human {
-                        return Err(ExchangeError::Forbidden(
-                            "cannot escalate an active agent session to human".to_string(),
-                        ));
-                    }
-                    (
-                        provided.unwrap_or_default().to_string(),
-                        existing.token_hash.clone(),
-                        Some(existing.last_poll_seq),
-                        existing.lease_until_ms,
-                        existing.active_polls,
-                    )
-                } else {
-                    if guard.members.len() >= MAX_MEMBERS {
-                        return Err(ExchangeError::Conflict(format!(
-                            "active member limit reached ({MAX_MEMBERS})"
-                        )));
-                    }
-                    let tok = Uuid::new_v4().simple().to_string();
-                    let hash = hash_member_token(&tok);
-                    (tok, hash, None, 0, 0)
-                };
+            let (
+                token,
+                token_hash,
+                prior_poll_seq,
+                prior_lease_until_ms,
+                prior_active_polls,
+                prior_active_tool_calls,
+                prior_active_tools,
+                prior_pending_notices,
+            ) = if let Some(existing) = guard.members.get(&nick) {
+                let provided = params.member_token.as_deref();
+                let provided_hash = provided.map(hash_member_token);
+                let matches_existing = provided_hash.as_deref().is_some_and(|h| {
+                    constant_time_eq(h.as_bytes(), existing.token_hash.as_bytes())
+                });
+                if !matches_existing {
+                    return Err(ExchangeError::Conflict(format!(
+                        "nick '{nick}' is already claimed by an active session (expires in {}s)",
+                        existing.expires_at_ms().saturating_sub(now) / 1000
+                    )));
+                }
+                if existing.role == Role::Agent && params.role == Role::Human {
+                    return Err(ExchangeError::Forbidden(
+                        "cannot escalate an active agent session to human".to_string(),
+                    ));
+                }
+                (
+                    provided.unwrap_or_default().to_string(),
+                    existing.token_hash.clone(),
+                    Some(existing.last_poll_seq),
+                    existing.lease_until_ms,
+                    existing.active_polls,
+                    existing.active_tool_calls,
+                    existing.active_tools.clone(),
+                    existing.pending_notices.clone(),
+                )
+            } else {
+                if guard.members.len() >= MAX_MEMBERS {
+                    return Err(ExchangeError::Conflict(format!(
+                        "active member limit reached ({MAX_MEMBERS})"
+                    )));
+                }
+                let tok = Uuid::new_v4().simple().to_string();
+                let hash = hash_member_token(&tok);
+                (tok, hash, None, 0, 0, 0, Vec::new(), VecDeque::new())
+            };
 
             let mut profiles_changed = false;
             if let Some(opt_role) = requested_assigned_role {
@@ -882,7 +916,9 @@ impl ExchangeHub {
                 ttl_secs,
                 last_poll_seq,
                 active_polls: prior_active_polls,
-                pending_notices: VecDeque::new(),
+                active_tool_calls: prior_active_tool_calls,
+                active_tools: prior_active_tools,
+                pending_notices: prior_pending_notices,
             };
             let expires_at_ms = session.expires_at_ms();
             guard.token_to_nick.insert(token_hash, nick.clone());
@@ -1019,6 +1055,7 @@ impl ExchangeHub {
                 ));
             };
             guard.members.remove(&nick);
+            guard.mcp_session_to_nick.retain(|_, n| n != &nick);
             nick
         };
         self.persist_sessions_latest();
@@ -1054,6 +1091,7 @@ impl ExchangeHub {
                 )));
             };
             guard.token_to_nick.remove(&session.token_hash);
+            guard.mcp_session_to_nick.retain(|_, n| n != &session.nick);
             session.nick
         };
         self.persist_sessions_latest();
@@ -1200,7 +1238,8 @@ impl ExchangeHub {
         }
 
         let now = now_ms();
-        let (room_info, notice_msg, sessions_changed) = {
+        let _io_guard = self.disk_lock.lock();
+        let (room_info, notice_msg, rooms_meta, sessions, sessions_changed) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
@@ -1226,12 +1265,18 @@ impl ExchangeHub {
                         "cannot rename a private DM channel".to_string(),
                     ));
                 }
+                Some(r) => {
+                    if !is_admin && !r.can_access(Some(&actor_nick), is_admin) {
+                        return Err(ExchangeError::Forbidden(
+                            "not authorized to modify this private room".to_string(),
+                        ));
+                    }
+                }
                 None => {
                     return Err(ExchangeError::NotFound(format!(
                         "room '{old_name}' not found"
                     )));
                 }
-                Some(_) => {}
             }
             if guard.rooms.contains_key(&new_name) {
                 return Err(ExchangeError::Conflict(format!(
@@ -1249,19 +1294,16 @@ impl ExchangeHub {
                 m.room = new_name.clone();
             }
 
-            let mut joined_nicks = Vec::new();
+            let mut sessions_changed = false;
             for session in guard.members.values_mut() {
                 if session.rooms.remove(&old_name) {
                     session.rooms.insert(new_name.clone());
-                    joined_nicks.push(session.nick.clone());
+                    sessions_changed = true;
                 }
             }
-            let sessions_changed = !joined_nicks.is_empty();
 
             guard.global_seq = guard.global_seq.saturating_add(1);
             let seq = guard.global_seq;
-            let mut mentions = joined_nicks.clone();
-            mentions.truncate(super::model::MAX_MENTIONS);
             let notice_msg = Message {
                 seq,
                 room: new_name.clone(),
@@ -1270,7 +1312,7 @@ impl ExchangeHub {
                 text: format!(
                     "[channel renamed] #{old_name} was renamed to #{new_name} by @{actor_nick}"
                 ),
-                mentions,
+                mentions: vec!["all".to_string()],
                 ts_ms: now,
                 reply_to: None,
                 is_dm: false,
@@ -1295,22 +1337,31 @@ impl ExchangeHub {
                     ));
                 }
             };
-            (info, notice_msg, sessions_changed)
+            let rooms_meta = guard.persisted_rooms();
+            let sessions = if sessions_changed {
+                guard.persisted_sessions()
+            } else {
+                Vec::new()
+            };
+            (info, notice_msg, rooms_meta, sessions, sessions_changed)
         };
 
         if let Some(dir) = &self.store_dir {
-            let _io_guard = self.disk_lock.lock();
             if let Err(e) = store::rename_room_log(dir, &old_name, &new_name) {
                 eprintln!("[baremcp:exchange] failed to rename room log: {e}");
             }
             if let Err(e) = store::append_message(dir, &notice_msg) {
                 eprintln!("[baremcp:exchange] failed to persist rename notice: {e}");
             }
+            if let Err(e) = store::save_rooms_meta(dir, &rooms_meta) {
+                eprintln!("[baremcp:exchange] failed to persist rooms meta: {e}");
+            }
+            if sessions_changed && store::save_sessions(dir, &sessions).is_ok() {
+                self.last_sessions_persist_ms
+                    .store(now_ms(), Ordering::Relaxed);
+            }
         }
-        self.persist_rooms_latest();
-        if sessions_changed {
-            self.persist_sessions_latest();
-        }
+        drop(_io_guard);
         let _ = self.events.send(HubEvent::RoomChanged);
         let _ = self.events.send(HubEvent::Message(notice_msg));
         Ok(room_info)
@@ -1335,7 +1386,8 @@ impl ExchangeHub {
         }
 
         let now = now_ms();
-        let affected_nicks = {
+        let _io_guard = self.disk_lock.lock();
+        let (affected_nicks, rooms_meta, sessions) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
 
@@ -1361,12 +1413,18 @@ impl ExchangeHub {
                         "cannot delete a private DM channel".to_string(),
                     ));
                 }
+                Some(r) => {
+                    if !is_admin && !r.can_access(Some(&actor_nick), is_admin) {
+                        return Err(ExchangeError::Forbidden(
+                            "not authorized to modify this private room".to_string(),
+                        ));
+                    }
+                }
                 None => {
                     return Err(ExchangeError::NotFound(format!(
                         "room '{room_name}' not found"
                     )));
                 }
-                Some(_) => {}
             }
 
             guard.rooms.remove(&room_name);
@@ -1396,19 +1454,28 @@ impl ExchangeHub {
                     affected.push(session.nick.clone());
                 }
             }
-            affected
+            let rooms_meta = guard.persisted_rooms();
+            let sessions = if affected.is_empty() {
+                Vec::new()
+            } else {
+                guard.persisted_sessions()
+            };
+            (affected, rooms_meta, sessions)
         };
 
         if let Some(dir) = &self.store_dir {
-            let _io_guard = self.disk_lock.lock();
+            if let Err(e) = store::save_rooms_meta(dir, &rooms_meta) {
+                eprintln!("[baremcp:exchange] failed to persist rooms meta: {e}");
+            }
             if let Err(e) = store::delete_room_log(dir, &room_name) {
                 eprintln!("[baremcp:exchange] failed to delete room log: {e}");
             }
+            if !affected_nicks.is_empty() && store::save_sessions(dir, &sessions).is_ok() {
+                self.last_sessions_persist_ms
+                    .store(now_ms(), Ordering::Relaxed);
+            }
         }
-        self.persist_rooms_latest();
-        if !affected_nicks.is_empty() {
-            self.persist_sessions_latest();
-        }
+        drop(_io_guard);
         let _ = self.events.send(HubEvent::RoomChanged);
         if !affected_nicks.is_empty() {
             let _ = self.events.send(HubEvent::Notice {
@@ -2087,7 +2154,7 @@ impl ExchangeHub {
             effective_since,
             target_rooms,
             restrict_to_target_rooms,
-            lease_guard,
+            token_hash,
         ) = {
             let now = now_ms();
             let mut guard = self.lock_write()?;
@@ -2156,33 +2223,13 @@ impl ExchangeHub {
                 (BTreeSet::new(), false)
             };
 
-            if let Some(tok) = params.member_token.as_deref()
-                && let Ok(s) = guard.resolve_token_mut(tok)
-            {
-                s.last_seen_ms = now;
-                s.active_polls = s.active_polls.saturating_add(1);
-                let poll_lease = now.saturating_add(
-                    timeout_secs
-                        .saturating_add(POLL_LEASE_MARGIN_SECS)
-                        .saturating_mul(1000),
-                );
-                if poll_lease > s.lease_until_ms {
-                    s.lease_until_ms = poll_lease;
-                }
-            }
-
-            let lease_guard = PollLeaseGuard {
-                hub: self,
-                token_hash,
-            };
-
             (
                 viewer_nick,
                 is_agent,
                 effective_since,
                 target_rooms,
                 restrict_to_target_rooms,
-                lease_guard,
+                token_hash,
             )
         };
 
@@ -2204,16 +2251,51 @@ impl ExchangeHub {
             is_admin,
         })?;
         if !initial.messages.is_empty() || timeout_secs == 0 {
-            drop(lease_guard);
             initial.lease_expires_at_ms =
                 self.touch_after_poll(params.member_token.as_deref(), initial.next_seq)?;
             return Ok(initial);
         }
 
         if *shutdown_rx.borrow() {
-            drop(lease_guard);
             return Ok(empty_poll_result(effective_since));
         }
+
+        let lease_guard = {
+            let now = now_ms();
+            let mut guard = self.lock_write()?;
+            let mut emit_activity_role = None;
+            if let Some(tok) = params.member_token.as_deref() {
+                let s = guard.resolve_token_mut(tok)?;
+                if s.active_polls >= MAX_POLLERS_PER_MEMBER {
+                    return Err(ExchangeError::TooManyRequests(format!(
+                        "too many concurrent polls for nick '{}' (max {MAX_POLLERS_PER_MEMBER})",
+                        s.nick
+                    )));
+                }
+                s.last_seen_ms = now;
+                let was_zero = s.active_polls == 0;
+                s.active_polls = s.active_polls.saturating_add(1);
+                if was_zero && s.active_tool_calls == 0 {
+                    emit_activity_role = Some(s.role);
+                }
+                let poll_lease = now.saturating_add(
+                    timeout_secs
+                        .saturating_add(POLL_LEASE_MARGIN_SECS)
+                        .saturating_mul(1000),
+                );
+                if poll_lease > s.lease_until_ms {
+                    s.lease_until_ms = poll_lease;
+                }
+            }
+            drop(guard);
+            if let Some(role) = emit_activity_role {
+                let _ = self.events.send(HubEvent::ActivityChanged { role });
+            }
+            PollLeaseGuard {
+                hub: self,
+                token_hash,
+            }
+        };
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         loop {
@@ -2319,7 +2401,20 @@ impl ExchangeHub {
                             }
                         }
                         Ok(HubEvent::PresenceChanged) => {
+                            if !has_explicit_room_filter
+                                && restrict_to_target_rooms
+                                && let Some(tok) = params.member_token.as_deref()
+                                && let Ok(guard) = self.lock_read()
+                                && let Ok(s) = guard.resolve_token(tok)
+                            {
+                                target_rooms = s.rooms.clone();
+                            }
                             if params.wake_on_state {
+                                break;
+                            }
+                        }
+                        Ok(HubEvent::ActivityChanged { role }) => {
+                            if params.wake_on_state && !is_agent && role == Role::Agent {
                                 break;
                             }
                         }
@@ -2806,14 +2901,124 @@ impl Drop for PollLeaseGuard<'_> {
         let Some(hash) = self.token_hash.take() else {
             return;
         };
+        let now = now_ms();
+        let mut emit_activity_role = None;
         if let Ok(mut guard) = self.hub.state.write()
             && let Some(nick) = guard.token_to_nick.get(&hash).cloned()
             && let Some(session) = guard.members.get_mut(&nick)
         {
             session.active_polls = session.active_polls.saturating_sub(1);
             if session.active_polls == 0 {
+                session.last_seen_ms = now;
                 session.lease_until_ms = 0;
+                if session.active_tool_calls == 0 {
+                    emit_activity_role = Some(session.role);
+                }
             }
+        }
+        if let Some(role) = emit_activity_role {
+            let _ = self.hub.events.send(HubEvent::ActivityChanged { role });
+        }
+    }
+}
+
+impl ExchangeHub {
+    pub fn bind_mcp_session_by_token(&self, mcp_session_id: &str, member_token: &str) {
+        if mcp_session_id.trim().is_empty() || member_token.trim().is_empty() {
+            return;
+        }
+        let sid_hash = hash_member_token(mcp_session_id);
+        let tok_hash = hash_member_token(member_token);
+        if let Ok(mut guard) = self.state.write() {
+            guard.prune_expired(now_ms());
+            let Some(nick) = guard.token_to_nick.get(&tok_hash).cloned() else {
+                return;
+            };
+            guard
+                .mcp_session_to_nick
+                .retain(|k, n| n != &nick || k == &sid_hash);
+            if guard.mcp_session_to_nick.len() >= 1024
+                && !guard.mcp_session_to_nick.contains_key(&sid_hash)
+            {
+                let _ = guard.mcp_session_to_nick.pop_first();
+            }
+            guard.mcp_session_to_nick.insert(sid_hash, nick);
+        }
+    }
+
+    pub fn unbind_mcp_session(&self, mcp_session_id: &str) {
+        if mcp_session_id.trim().is_empty() {
+            return;
+        }
+        let sid_hash = hash_member_token(mcp_session_id);
+        if let Ok(mut guard) = self.state.write() {
+            guard.mcp_session_to_nick.remove(&sid_hash);
+        }
+    }
+
+    pub fn begin_mcp_tool_call<'a>(
+        &'a self,
+        mcp_session_id: &str,
+        tool_name: &str,
+    ) -> Option<WorkLeaseGuard<'a>> {
+        if mcp_session_id.trim().is_empty() {
+            return None;
+        }
+        let sid_hash = hash_member_token(mcp_session_id);
+        let now = now_ms();
+        let (token_hash, emit_activity_role) = {
+            let mut guard = self.state.write().ok()?;
+            let nick = guard.mcp_session_to_nick.get(&sid_hash)?.clone();
+            let session = guard.members.get_mut(&nick)?;
+            let was_idle = session.active_tool_calls == 0;
+            session.active_tool_calls = session.active_tool_calls.saturating_add(1);
+            session.active_tools.push(tool_name.to_string());
+            session.last_seen_ms = now;
+            (session.token_hash.clone(), was_idle.then_some(session.role))
+        };
+        if let Some(role) = emit_activity_role {
+            let _ = self.events.send(HubEvent::ActivityChanged { role });
+        }
+        Some(WorkLeaseGuard {
+            hub: self,
+            token_hash: Some(token_hash),
+            tool_name: tool_name.to_string(),
+        })
+    }
+}
+
+pub struct WorkLeaseGuard<'a> {
+    hub: &'a ExchangeHub,
+    token_hash: Option<String>,
+    tool_name: String,
+}
+
+impl Drop for WorkLeaseGuard<'_> {
+    fn drop(&mut self) {
+        let Some(hash) = self.token_hash.take() else {
+            return;
+        };
+        let now = now_ms();
+        let mut emit_activity_role = None;
+        if let Ok(mut guard) = self.hub.state.write()
+            && let Some(nick) = guard.token_to_nick.get(&hash).cloned()
+            && let Some(session) = guard.members.get_mut(&nick)
+        {
+            session.active_tool_calls = session.active_tool_calls.saturating_sub(1);
+            if let Some(pos) = session
+                .active_tools
+                .iter()
+                .rposition(|t| t == &self.tool_name)
+            {
+                session.active_tools.remove(pos);
+            }
+            session.last_seen_ms = now;
+            if session.active_tool_calls == 0 {
+                emit_activity_role = Some(session.role);
+            }
+        }
+        if let Some(role) = emit_activity_role {
+            let _ = self.hub.events.send(HubEvent::ActivityChanged { role });
         }
     }
 }

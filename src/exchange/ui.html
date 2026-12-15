@@ -614,6 +614,65 @@
     justify-content: space-between;
     gap: 12px;
   }
+  .channel-status-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+    overflow-x: auto;
+    scrollbar-width: thin;
+    min-height: 32px;
+    flex-shrink: 0;
+  }
+  .channel-status-bar.hidden { display: none; }
+  .status-bar-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    flex-shrink: 0;
+    margin-right: 2px;
+  }
+  .agent-status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11px;
+    color: var(--text);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .agent-status-chip .status-state {
+    color: var(--text-secondary);
+    font-size: 10.5px;
+  }
+  .activity-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 99px;
+    flex-shrink: 0;
+    display: inline-block;
+  }
+  .activity-dot.listening { background: #16a34a; }
+  .activity-dot.working {
+    background: #d97706;
+    animation: pulse-working 1.4s ease-in-out infinite;
+  }
+  .activity-dot.idle { background: var(--text-secondary); opacity: 0.75; }
+  @keyframes pulse-working {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.85); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .activity-dot.working { animation: none; }
+  }
   .header-left {
     display: flex;
     align-items: center;
@@ -1062,6 +1121,7 @@
     aside.open { transform: translateX(0); }
 
     .chat-header { padding: 8px 10px; gap: 8px; }
+    .channel-status-bar { padding: 6px 12px; }
     #messages { padding: 12px; }
     .composer-wrap { padding: 10px 12px max(12px, env(safe-area-inset-bottom)); }
     #mention-menu { left: 12px; max-width: calc(100% - 24px); }
@@ -1083,6 +1143,8 @@
       width: 44px;
       height: 44px;
     }
+    .nav-actions { opacity: 0.75; }
+    .member-row { flex-direction: column; align-items: stretch; }
     .member-actions { opacity: 1; gap: 0; }
 
     /* Search adapts cleanly to 320px viewports */
@@ -1186,6 +1248,8 @@
         <button id="theme-toggle" class="icon-btn" type="button" title="Switch theme" aria-label="Switch color theme"></button>
       </div>
     </header>
+
+    <div id="channel-status-bar" class="channel-status-bar hidden" aria-label="Channel agent status"></div>
 
     <div id="messages" role="log" aria-live="polite"></div>
 
@@ -1378,6 +1442,8 @@
     soundEnabled: localStorage.getItem("exchange_sound") !== "false",
     audioCtx: null,
     lastSidebarSig: "",
+    lastStatusBarSig: "",
+    dialogOpId: 0,
     roleTarget: null,
     kickTarget: null,
     renameRoomTarget: null,
@@ -1458,7 +1524,9 @@
     try { localStorage.setItem("exchange_theme", next); } catch (_) {}
     syncThemeButton();
     state.lastSidebarSig = "";
+    state.lastStatusBarSig = "";
     renderSidebar();
+    renderChannelStatusBar();
     renderMessages(false);
   }
 
@@ -1665,10 +1733,11 @@
 
   /* API client */
   async function api(path, opts = {}) {
+    const { headers: extraHeaders, ...restOpts } = opts;
     const res = await fetch(`/exchange/api${path}`, {
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-      ...opts,
+      ...restOpts,
+      headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
     });
     if (res.status === 401 && path !== "/auth") {
       stopLoops();
@@ -1816,7 +1885,7 @@
       .map((r) => `${r.name}|${r.is_dm ? 1 : 0}|${r.dm_peer || ""}|${r.private ? 1 : 0}|${state.unread.get(r.name) || 0}`)
       .join(";");
     const memberPart = state.members
-      .map((m) => `${m.nick}|${m.role}|${m.assigned_role || ""}|${(m.tags || []).join(",")}`)
+      .map((m) => `${m.nick}|${m.role}|${m.activity || "idle"}|${m.active_tool || ""}|${m.assigned_role || ""}|${(m.tags || []).join(",")}`)
       .join(";");
     return `${currentTheme()}::${state.nick}::${state.currentRoom}::${roomPart}::${memberPart}`;
   }
@@ -1914,9 +1983,11 @@
         ? `<button type="button" class="member-act-btn danger" data-act="kick" title="Release nick @${escapeHtml(m.nick)}" aria-label="Release nick @${escapeHtml(m.nick)}">${ICONS.kick}</button>`
         : "";
 
+      const act = (m.activity === "working" || m.activity === "listening") ? m.activity : "idle";
       row.innerHTML = `
         <button type="button" class="member-trigger" title="${isSelf ? "Change your nick" : `Open private DM with @${escapeHtml(m.nick)}`}">
           <span class="member-main">
+            ${m.role === "agent" ? `<span class="activity-dot ${act}" title="${escapeHtml(formatActivityLabel(m))}"></span>` : ""}
             <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
             <span class="member-nick" style="color:${nickColor(m.nick)}">${escapeHtml(m.nick)}</span>
             ${selfTag}
@@ -1960,7 +2031,61 @@
     updateDocumentTitle();
   }
 
+  function formatActivityLabel(m) {
+    const act = (m.activity === "working" || m.activity === "listening") ? m.activity : "idle";
+    if (act === "working") {
+      return m.active_tool ? `working (${m.active_tool})` : "working";
+    }
+    return act;
+  }
+
+  function renderChannelStatusBar() {
+    const bar = $("channel-status-bar");
+    if (!bar) return;
+    const roomObj = state.rooms.find((r) => r.name === state.currentRoom);
+    const agents = state.members.filter((m) => {
+      if (m.role !== "agent") return false;
+      if (roomObj && roomObj.is_dm) {
+        return getDmPeer(roomObj) === m.nick;
+      }
+      return Array.isArray(m.rooms) && m.rooms.includes(state.currentRoom);
+    });
+    const order = { working: 0, listening: 1, idle: 2 };
+    agents.sort((a, b) => {
+      const aAct = (a.activity === "working" || a.activity === "listening") ? a.activity : "idle";
+      const bAct = (b.activity === "working" || b.activity === "listening") ? b.activity : "idle";
+      return (order[aAct] ?? 2) - (order[bAct] ?? 2) || a.nick.localeCompare(b.nick);
+    });
+    const sig = JSON.stringify([
+      currentTheme(),
+      state.currentRoom,
+      agents.map((m) => [
+        m.nick,
+        (m.activity === "working" || m.activity === "listening") ? m.activity : "idle",
+        m.active_tool || "",
+      ]),
+    ]);
+    if (sig === state.lastStatusBarSig) return;
+    state.lastStatusBarSig = sig;
+    if (agents.length === 0) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML =
+      '<span class="status-bar-label">Agents</span>' +
+      agents
+        .map((m) => {
+          const act = (m.activity === "working" || m.activity === "listening") ? m.activity : "idle";
+          const label = formatActivityLabel(m);
+          return `<span class="agent-status-chip" title="@${escapeHtml(m.nick)}: ${escapeHtml(label)}"><span class="activity-dot ${act}"></span><span style="color:${nickColor(m.nick)};font-weight:500">@${escapeHtml(m.nick)}</span><span class="status-state">${escapeHtml(label)}</span></span>`;
+        })
+        .join("");
+  }
+
   function renderHeader() {
+    renderChannelStatusBar();
     const room = getRoom(state.currentRoom);
     const titleEl = $("room-title");
     const peerMetaEl = $("room-peer-meta");
@@ -2148,10 +2273,19 @@
         setStatus(true);
         if (res.rooms) {
           state.rooms = res.rooms;
-          if (!state.rooms.some((r) => r.name === state.currentRoom) && state.rooms.length > 0) {
+          const validRoomNames = new Set(state.rooms.map((r) => r.name));
+          for (const key of Array.from(state.unread.keys())) {
+            if (!validRoomNames.has(key)) state.unread.delete(key);
+          }
+          if (!validRoomNames.has(state.currentRoom) && state.rooms.length > 0) {
             const fallback = state.rooms.find((r) => !r.is_dm) || state.rooms[0];
             state.currentRoom = fallback.name;
+            state.unread.set(fallback.name, 0);
             state.lastSidebarSig = "";
+            state.lastStatusBarSig = "";
+            if (!state.historyLoadedRooms.has(fallback.name)) {
+              loadHistory(fallback.name).catch(() => {});
+            }
             renderMessages(true);
           }
         }
@@ -2298,7 +2432,9 @@
   }
 
   function openRoleDialog(member) {
+    state.dialogOpId += 1;
     state.roleTarget = member.nick;
+    $("role-submit").disabled = false;
     $("role-dialog-desc").textContent = `Set a persistent role label for @${member.nick}.`;
     $("role-in").value = member.assigned_role || "";
     $("role-error").textContent = "";
@@ -2307,8 +2443,10 @@
   }
 
   function openKickDialog(nick) {
+    state.dialogOpId += 1;
     state.deleteRoomTarget = null;
     state.kickTarget = nick;
+    $("confirm-submit").disabled = false;
     $("confirm-dialog-title").textContent = "Release nick";
     $("confirm-dialog-desc").textContent = `Release active session for @${nick}? They can reconnect at any time.`;
     $("confirm-submit").textContent = "Release";
@@ -2499,33 +2637,59 @@
     }
   };
 
+  $("confirm-dialog").addEventListener("close", () => {
+    state.dialogOpId += 1;
+    state.deleteRoomTarget = null;
+    state.kickTarget = null;
+  });
+  $("rename-room-dialog").addEventListener("close", () => {
+    state.dialogOpId += 1;
+    state.renameRoomTarget = null;
+  });
+  $("role-dialog").addEventListener("close", () => {
+    state.dialogOpId += 1;
+    state.roleTarget = null;
+  });
+
   $("role-form").onsubmit = async (ev) => {
     ev.preventDefault();
-    if (!state.roleTarget) return;
     const submitBtn = $("role-submit");
+    if (submitBtn.disabled) return;
+    const targetNick = state.roleTarget;
+    if (!targetNick) return;
+    const opId = ++state.dialogOpId;
     submitBtn.disabled = true;
     $("role-error").textContent = "";
     try {
       await api("/roles", {
         method: "POST",
         body: JSON.stringify({
-          target_nick: state.roleTarget,
+          target_nick: targetNick,
           assigned_role: $("role-in").value,
           member_token: state.memberToken,
         }),
       });
-      $("role-dialog").close();
+      if (state.dialogOpId === opId) {
+        state.roleTarget = null;
+        $("role-dialog").close();
+      }
       await loadSnapshot();
-      showToast(`Role updated for @${state.roleTarget}`);
+      showToast(`Role updated for @${targetNick}`);
     } catch (err) {
-      $("role-error").textContent = err.message || "Failed to assign role";
+      if (state.dialogOpId === opId) {
+        $("role-error").textContent = err.message || "Failed to assign role";
+      }
     } finally {
-      submitBtn.disabled = false;
+      if (state.dialogOpId === opId) {
+        submitBtn.disabled = false;
+      }
     }
   };
 
   function openRenameRoomDialog(roomName) {
+    state.dialogOpId += 1;
     state.renameRoomTarget = roomName;
+    $("rename-room-submit").disabled = false;
     $("rename-room-desc").textContent = `Rename #${roomName}. Joined agents will be migrated and notified automatically.`;
     $("rename-room-in").value = roomName;
     $("rename-room-error").textContent = "";
@@ -2535,8 +2699,10 @@
   }
 
   function openDeleteRoomDialog(roomName) {
+    state.dialogOpId += 1;
     state.kickTarget = null;
     state.deleteRoomTarget = roomName;
+    $("confirm-submit").disabled = false;
     $("confirm-dialog-title").textContent = "Delete channel";
     $("confirm-dialog-desc").textContent = `Delete #${roomName} and its message history? Joined agents will be notified.`;
     $("confirm-submit").textContent = "Delete";
@@ -2546,14 +2712,16 @@
 
   $("rename-room-form").onsubmit = async (ev) => {
     ev.preventDefault();
-    if (!state.renameRoomTarget) return;
+    const submitBtn = $("rename-room-submit");
+    if (submitBtn.disabled) return;
     const oldName = state.renameRoomTarget;
+    if (!oldName) return;
     const newName = $("rename-room-in").value.trim().toLowerCase().replace(/^#/, "");
     if (!newName || newName === oldName) {
       $("rename-room-error").textContent = "Enter a different valid channel name.";
       return;
     }
-    const submitBtn = $("rename-room-submit");
+    const opId = ++state.dialogOpId;
     submitBtn.disabled = true;
     $("rename-room-error").textContent = "";
     try {
@@ -2575,55 +2743,76 @@
         state.unread.delete(oldName);
       }
       if (state.currentRoom === oldName) state.currentRoom = newName;
-      state.renameRoomTarget = null;
       state.lastSidebarSig = "";
-      $("rename-room-dialog").close();
+      state.lastStatusBarSig = "";
+      if (state.dialogOpId === opId) {
+        state.renameRoomTarget = null;
+        $("rename-room-dialog").close();
+      }
       await loadSnapshot();
       renderMessages(true);
       showToast(`Renamed #${oldName} to #${newName}`);
     } catch (err) {
-      $("rename-room-error").textContent = err.message || "Failed to rename channel";
+      if (state.dialogOpId === opId) {
+        $("rename-room-error").textContent = err.message || "Failed to rename channel";
+      }
     } finally {
-      submitBtn.disabled = false;
+      if (state.dialogOpId === opId) {
+        submitBtn.disabled = false;
+      }
     }
   };
 
   $("confirm-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const submitBtn = $("confirm-submit");
+    if (submitBtn.disabled) return;
+    const deleteTarget = state.deleteRoomTarget;
+    const kickTarget = state.kickTarget;
+    if (!deleteTarget && !kickTarget) return;
+    const opId = ++state.dialogOpId;
     submitBtn.disabled = true;
     $("confirm-error").textContent = "";
     try {
-      if (state.deleteRoomTarget) {
-        const target = state.deleteRoomTarget;
-        const qs = state.memberToken ? `?member_token=${encodeURIComponent(state.memberToken)}` : "";
-        await api(`/rooms/${encodeURIComponent(target)}${qs}`, { method: "DELETE" });
-        state.deleteRoomTarget = null;
-        state.messagesByRoom.delete(target);
-        state.historyLoadedRooms.delete(target);
-        state.unread.delete(target);
-        if (state.currentRoom === target) state.currentRoom = "general";
+      if (deleteTarget) {
+        await api(`/rooms/${encodeURIComponent(deleteTarget)}`, {
+          method: "DELETE",
+          headers: state.memberToken ? { "x-exchange-member-token": state.memberToken } : {},
+        });
+        state.messagesByRoom.delete(deleteTarget);
+        state.historyLoadedRooms.delete(deleteTarget);
+        state.unread.delete(deleteTarget);
+        if (state.currentRoom === deleteTarget) state.currentRoom = "general";
         state.lastSidebarSig = "";
-        $("confirm-dialog").close();
+        state.lastStatusBarSig = "";
+        if (state.dialogOpId === opId) {
+          state.deleteRoomTarget = null;
+          $("confirm-dialog").close();
+        }
         await loadSnapshot();
         await loadHistory(state.currentRoom);
         renderMessages(true);
-        showToast(`Deleted #${target}`);
-      } else if (state.kickTarget) {
+        showToast(`Deleted #${deleteTarget}`);
+      } else if (kickTarget) {
         await api("/kick", {
           method: "POST",
-          body: JSON.stringify({ target_nick: state.kickTarget, member_token: state.memberToken }),
+          body: JSON.stringify({ target_nick: kickTarget, member_token: state.memberToken }),
         });
-        const released = state.kickTarget;
-        state.kickTarget = null;
-        $("confirm-dialog").close();
+        if (state.dialogOpId === opId) {
+          state.kickTarget = null;
+          $("confirm-dialog").close();
+        }
         await loadSnapshot();
-        showToast(`Released @${released}`);
+        showToast(`Released @${kickTarget}`);
       }
     } catch (err) {
-      $("confirm-error").textContent = err.message || "Action failed";
+      if (state.dialogOpId === opId) {
+        $("confirm-error").textContent = err.message || "Action failed";
+      }
     } finally {
-      submitBtn.disabled = false;
+      if (state.dialogOpId === opId) {
+        submitBtn.disabled = false;
+      }
     }
   };
 

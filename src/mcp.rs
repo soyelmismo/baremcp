@@ -122,6 +122,14 @@ impl McpServer {
     }
 
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        self.handle_request_with_session(req, None).await
+    }
+
+    pub async fn handle_request_with_session(
+        &self,
+        req: JsonRpcRequest,
+        mcp_session_id: Option<&str>,
+    ) -> Option<JsonRpcResponse> {
         let id = match req.id {
             RequestIdField::Absent => return None,
             RequestIdField::Present(id) => id,
@@ -194,9 +202,40 @@ impl McpServer {
                         ));
                     }
                 };
+                let is_exchange_register = name == "exchange"
+                    && args.get("action").and_then(Value::as_str) == Some("register");
+                if name == "exchange"
+                    && let Some(sid) = mcp_session_id
+                    && let Some(tok) = args.get("member_token").and_then(Value::as_str)
+                {
+                    self.exchange.bind_mcp_session_by_token(sid, tok);
+                }
+                let _work_guard = if name != "exchange"
+                    && let Some(sid) = mcp_session_id
+                {
+                    self.exchange.begin_mcp_tool_call(sid, name)
+                } else {
+                    None
+                };
                 match tools::call_tool(&self.cfg, &self.upstream, &self.exchange, name, args).await
                 {
-                    Ok(result) => JsonRpcResponse::ok(id, result),
+                    Ok(result) => {
+                        if is_exchange_register
+                            && let Some(sid) = mcp_session_id
+                            && result.get("isError").and_then(Value::as_bool) != Some(true)
+                            && let Some(text) = result
+                                .get("content")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(|item| item.get("text"))
+                                .and_then(Value::as_str)
+                            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                            && let Some(tok) = parsed.get("member_token").and_then(Value::as_str)
+                        {
+                            self.exchange.bind_mcp_session_by_token(sid, tok);
+                        }
+                        JsonRpcResponse::ok(id, result)
+                    }
                     Err(msg) => JsonRpcResponse::err(id, -32602, msg),
                 }
             }

@@ -4320,3 +4320,202 @@ async fn cross_channel_explicit_nick_mention_wakes_unjoined_agent_safely() {
     assert_eq!(alice_res.messages.len(), 1);
     assert_eq!(alice_res.messages[0].room, "secret");
 }
+
+#[tokio::test]
+async fn member_activity_tracks_idle_listening_and_working_via_mcp_session() {
+    use baremcp::exchange::MemberActivity;
+
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+    let agent = hub
+        .register(RegisterParams {
+            nick: "worker-1".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .unwrap();
+
+    // Initially idle.
+    let who0 = hub.who(None).unwrap();
+    let m0 = who0.iter().find(|m| m.nick == "worker-1").unwrap();
+    assert_eq!(m0.activity, MemberActivity::Idle);
+    assert_eq!(m0.active_tool, None);
+
+    // While long-polling -> listening.
+    let hub_poll = Arc::clone(&hub);
+    let tok = agent.member_token.clone();
+    let poller = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(tok),
+                    rooms: vec![],
+                    all_rooms: false,
+                    since_seq: None,
+                    timeout_secs: Some(2),
+                    mentions_only: false,
+                    include_self: false,
+                    limit: Some(10),
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                },
+                false,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let who1 = hub.who(None).unwrap();
+    let m1 = who1.iter().find(|m| m.nick == "worker-1").unwrap();
+    assert_eq!(m1.activity, MemberActivity::Listening);
+    assert_eq!(m1.active_tool, None);
+
+    // Bind MCP session and hold a tool-call guard -> working (exec).
+    let mcp_sid = "mcp-session-test-123";
+    hub.bind_mcp_session_by_token(mcp_sid, &agent.member_token);
+    {
+        let _guard = hub
+            .begin_mcp_tool_call(mcp_sid, "exec")
+            .expect("bound session should yield work guard");
+        let who2 = hub.who(None).unwrap();
+        let m2 = who2.iter().find(|m| m.nick == "worker-1").unwrap();
+        assert_eq!(m2.activity, MemberActivity::Working);
+        assert_eq!(m2.active_tool.as_deref(), Some("exec"));
+    }
+
+    // After guard drops while poll still active -> back to listening.
+    let who3 = hub.who(None).unwrap();
+    let m3 = who3.iter().find(|m| m.nick == "worker-1").unwrap();
+    assert_eq!(m3.activity, MemberActivity::Listening);
+    assert_eq!(m3.active_tool, None);
+
+    // Clean shutdown of poll.
+    hub.notify_shutdown();
+    let _ = poller.await;
+    let who4 = hub.who(None).unwrap();
+    let m4 = who4.iter().find(|m| m.nick == "worker-1").unwrap();
+    assert_eq!(m4.activity, MemberActivity::Idle);
+
+    // Leaving cleans up MCP session binding.
+    hub.leave(&agent.member_token).unwrap();
+    assert!(hub.begin_mcp_tool_call(mcp_sid, "exec").is_none());
+}
+
+#[tokio::test]
+async fn human_wake_on_state_poll_does_not_spin_on_own_activity_transition() {
+    let hub = ExchangeHub::new_in_memory();
+    let human = hub
+        .register(RegisterParams {
+            nick: "ui-user".to_string(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register human");
+
+    let start = Instant::now();
+    let res = hub
+        .poll(
+            PollParams {
+                member_token: Some(human.member_token),
+                since_seq: Some(human.global_seq),
+                rooms: vec![],
+                timeout_secs: Some(2),
+                mentions_only: false,
+                limit: Some(50),
+                include_state: true,
+                wake_on_state: true,
+                all_rooms: true,
+                include_self: false,
+                compact: false,
+                coalesce_ms: 0,
+            },
+            true,
+        )
+        .await
+        .expect("poll succeeds");
+    let elapsed = start.elapsed();
+
+    assert!(
+        res.messages.is_empty(),
+        "no messages should arrive during idle poll"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "human wake_on_state poll must not spin-return on its own active_polls transition (elapsed: {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn mcp_tool_call_rename_room_accepts_new_name_end_to_end() {
+    use baremcp::tools;
+    use baremcp::upstream::UpstreamManager;
+
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+    let human = hub
+        .register(RegisterParams {
+            nick: "lead".to_string(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register human");
+    hub.create_room(
+        CreateRoomParams {
+            name: "old-chan".to_string(),
+            topic: "before".to_string(),
+            private: false,
+            allowed_members: vec![],
+        },
+        Some(&human.member_token),
+        false,
+    )
+    .expect("create room");
+
+    let cfg = Arc::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 65536,
+    });
+    let upstream = UpstreamManager::new(Arc::clone(&cfg), None);
+    let result = tools::call_tool(
+        &cfg,
+        &upstream,
+        &hub,
+        "exchange",
+        json!({
+            "action": "rename_room",
+            "room": "old-chan",
+            "new_name": "new-chan",
+            "member_token": human.member_token
+        }),
+    )
+    .await
+    .expect("tools::call_tool must accept new_name");
+
+    assert_ne!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "rename_room tool call should succeed: {result}"
+    );
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    let parsed: Value = serde_json::from_str(text).expect("json room info");
+    assert_eq!(parsed["name"].as_str(), Some("new-chan"));
+
+    let rooms = hub.list_rooms(None, true).expect("list rooms");
+    assert!(rooms.iter().any(|r| r.name == "new-chan"));
+    assert!(!rooms.iter().any(|r| r.name == "old-chan"));
+}

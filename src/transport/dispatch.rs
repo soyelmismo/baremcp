@@ -51,6 +51,14 @@ pub fn is_pure_initialize(payload: &Value) -> bool {
 }
 
 pub async fn dispatch_payload(server: &McpServer, payload: Value) -> DispatchOutcome {
+    dispatch_payload_with_session(server, payload, None).await
+}
+
+pub async fn dispatch_payload_with_session(
+    server: &McpServer,
+    payload: Value,
+    mcp_session_id: Option<&str>,
+) -> DispatchOutcome {
     match payload {
         Value::Array(items) => {
             if items.is_empty() {
@@ -80,7 +88,10 @@ pub async fn dispatch_payload(server: &McpServer, payload: Value) -> DispatchOut
                 match serde_json::from_value::<JsonRpcRequest>(item) {
                     Ok(req) => {
                         let is_init = req.method == "initialize";
-                        if let Some(resp) = server.handle_request(req).await {
+                        if let Some(resp) = server
+                            .handle_request_with_session(req, mcp_session_id)
+                            .await
+                        {
                             if is_init && resp.result.is_some() && resp.error.is_none() {
                                 init_succeeded = true;
                             }
@@ -108,7 +119,10 @@ pub async fn dispatch_payload(server: &McpServer, payload: Value) -> DispatchOut
         single => match serde_json::from_value::<JsonRpcRequest>(single) {
             Ok(req) => {
                 let is_init = req.method == "initialize";
-                match server.handle_request(req).await {
+                match server
+                    .handle_request_with_session(req, mcp_session_id)
+                    .await
+                {
                     Some(resp) => {
                         let init_succeeded =
                             is_init && resp.result.is_some() && resp.error.is_none();
