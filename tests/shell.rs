@@ -273,3 +273,29 @@ mod unix_socket_tests {
         assert!(err.contains("0700"), "expected mode 0700 error, got: {err}");
     }
 }
+
+#[test]
+fn ssh_strict_host_key_checking_defaults_to_accept_new_and_supports_yes() {
+    use baremcp::shell::ssh_strict_host_key_checking_from;
+
+    assert_eq!(
+        ssh_strict_host_key_checking_from(None),
+        "StrictHostKeyChecking=accept-new"
+    );
+    assert_eq!(
+        ssh_strict_host_key_checking_from(Some("no")),
+        "StrictHostKeyChecking=accept-new"
+    );
+    assert_eq!(
+        ssh_strict_host_key_checking_from(Some("yes")),
+        "StrictHostKeyChecking=yes"
+    );
+    assert_eq!(
+        ssh_strict_host_key_checking_from(Some(" 1 ")),
+        "StrictHostKeyChecking=yes"
+    );
+    assert_eq!(
+        ssh_strict_host_key_checking_from(Some("TRUE")),
+        "StrictHostKeyChecking=yes"
+    );
+}

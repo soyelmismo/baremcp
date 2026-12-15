@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -10,8 +10,10 @@ use serde_json::{Value, json};
 
 use super::crypto::{
     constant_time_eq, html_escape, is_safe_redirect_uri, is_valid_pkce_token, percent_decode,
-    percent_encode, random_hex, verify_pkce,
+    percent_encode, rate_limit_bucket_key, verify_pkce,
 };
+use crate::transport::session::{extract_origin, is_loopback_origin};
+
 use super::state::{
     CsrfEntry, MAX_CLIENT_ID_LEN, MAX_REDIRECT_URIS_PER_CLIENT, MAX_STATE_LEN, OAuthConfig,
     OAuthState, RefreshRotateError, TOKEN_TTL_SECS,
@@ -36,6 +38,7 @@ pub fn oauth_routes(cfg: OAuthConfig) -> Router {
             get(authorize_get_handler).post(authorize_post_handler),
         )
         .route("/oauth/token", post(token_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
 }
 
@@ -69,7 +72,7 @@ async fn discovery_handler(State(state): State<Arc<OAuthState>>) -> Response {
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"]
+            "token_endpoint_auth_methods_supported": ["none"]
         }),
     )
 }
@@ -82,7 +85,20 @@ struct RegisterPayload {
     redirect_uris: Vec<String>,
 }
 
-async fn register_handler(State(state): State<Arc<OAuthState>>, body: String) -> Response {
+async fn register_handler(
+    State(state): State<Arc<OAuthState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !state.allow_register(&rate_limit_bucket_key(&headers)) {
+        return no_store_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "error": "temporarily_unavailable",
+                "error_description": "Too many client registration requests"
+            }),
+        );
+    }
     let Ok(payload) = serde_json::from_str::<RegisterPayload>(&body) else {
         return no_store_json(
             StatusCode::BAD_REQUEST,
@@ -123,15 +139,23 @@ async fn register_handler(State(state): State<Arc<OAuthState>>, body: String) ->
         .client_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "MCP Client".to_string());
-    let client_id = state.register_client(validated_uris.clone()).await;
+    let Some(client_id) = state.register_client(validated_uris.clone()).await else {
+        return no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": "temporarily_unavailable",
+                "error_description": "Client registry is full"
+            }),
+        );
+    };
 
     no_store_json(
         StatusCode::CREATED,
         json!({
             "client_id": client_id,
-            "client_secret": format!("{}{}", random_hex(), random_hex()),
             "client_name": name,
-            "redirect_uris": validated_uris
+            "redirect_uris": validated_uris,
+            "token_endpoint_auth_method": "none"
         }),
     )
 }
@@ -152,8 +176,16 @@ struct AuthorizeParams {
 
 async fn authorize_get_handler(
     State(state): State<Arc<OAuthState>>,
+    headers: HeaderMap,
     Query(params): Query<AuthorizeParams>,
 ) -> Response {
+    if !state.allow_authorize(&rate_limit_bucket_key(&headers)) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many authorization requests",
+        )
+            .into_response();
+    }
     let Some(redirect_uri) = params.redirect_uri.as_deref().map(str::trim) else {
         return (StatusCode::BAD_REQUEST, "Missing redirect_uri").into_response();
     };
@@ -161,12 +193,14 @@ async fn authorize_get_handler(
         return (StatusCode::BAD_REQUEST, "Invalid redirect_uri").into_response();
     }
 
-    let client_id = params
+    let Some(client_id) = params
         .client_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("mcp-client");
+    else {
+        return (StatusCode::BAD_REQUEST, "Missing client_id").into_response();
+    };
     if client_id.len() > MAX_CLIENT_ID_LEN {
         return (StatusCode::BAD_REQUEST, "Invalid client_id").into_response();
     }
@@ -294,7 +328,48 @@ fn parse_authorize_approval_params(body: &str) -> AuthorizeApprovalParams {
     params
 }
 
-async fn authorize_post_handler(State(state): State<Arc<OAuthState>>, body: String) -> Response {
+fn is_allowed_oauth_post_origin(issuer: &str, headers: &HeaderMap) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
+    }
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = raw_origin.to_str() else {
+        return false;
+    };
+    let trimmed = origin.trim();
+    let issuer_is_https = issuer.trim().starts_with("https://");
+    if !issuer_is_https && is_loopback_origin(trimmed) {
+        return true;
+    }
+    if let Some(expected_origin) = extract_origin(issuer)
+        && trimmed.eq_ignore_ascii_case(&expected_origin)
+    {
+        return true;
+    }
+    false
+}
+
+async fn authorize_post_handler(
+    State(state): State<Arc<OAuthState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !state.allow_authorize(&rate_limit_bucket_key(&headers)) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many authorization requests",
+        )
+            .into_response();
+    }
+    if !is_allowed_oauth_post_origin(state.issuer(), &headers) {
+        return (StatusCode::FORBIDDEN, "Cross-origin authorization rejected").into_response();
+    }
     let params = parse_authorize_approval_params(&body);
     if params.csrf_token.is_empty() {
         return (StatusCode::BAD_REQUEST, "Missing csrf_token").into_response();

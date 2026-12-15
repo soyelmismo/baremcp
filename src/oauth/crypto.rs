@@ -108,7 +108,7 @@ pub fn is_safe_redirect_uri(uri: &str) -> bool {
     }
 }
 
-pub fn extract_request_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+pub fn extract_request_token(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -132,18 +132,71 @@ pub fn extract_request_token(headers: &HeaderMap, query: Option<&str>) -> Option
         }
     }
 
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && (k == "token" || k == "api_key")
-                && !v.is_empty()
-            {
-                return Some(percent_decode(v));
-            }
+    None
+}
+
+pub(crate) fn rate_limit_bucket_key(headers: &HeaderMap) -> String {
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        return real_ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next_back())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        return xff.to_string();
+    }
+    "default".to_string()
+}
+
+pub(crate) struct FixedWindowRateLimiter {
+    window: std::time::Duration,
+    max_requests: usize,
+    max_buckets: usize,
+    buckets: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, usize)>>,
+}
+
+impl FixedWindowRateLimiter {
+    pub(crate) fn new(window: std::time::Duration, max_requests: usize) -> Self {
+        Self {
+            window,
+            max_requests,
+            max_buckets: 2048,
+            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    None
+    pub(crate) fn check(&self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return false;
+        };
+        map.retain(|_, (start, _)| now.saturating_duration_since(*start) < self.window);
+        if let Some((start, count)) = map.get_mut(key) {
+            if now.saturating_duration_since(*start) >= self.window {
+                *start = now;
+                *count = 1;
+                return true;
+            }
+            if *count >= self.max_requests {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        if map.len() >= self.max_buckets {
+            return false;
+        }
+        map.insert(key.to_string(), (now, 1));
+        true
+    }
 }
 
 pub fn www_authenticate_header(public_url: Option<&str>) -> String {

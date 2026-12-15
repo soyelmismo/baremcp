@@ -16,7 +16,11 @@ use super::hub::{
     SendParams,
 };
 use super::model::ExchangeError;
-use crate::oauth::{constant_time_eq, extract_request_token};
+use super::store;
+use crate::oauth::{
+    FixedWindowRateLimiter, constant_time_eq, extract_request_token, rate_limit_bucket_key,
+};
+use crate::transport::session::{extract_origin, is_loopback_origin};
 
 const SESSION_COOKIE_NAME: &str = "baremcp_exchange_session";
 const MEMBER_TOKEN_HEADER: &str = "x-exchange-member-token";
@@ -71,6 +75,7 @@ struct ExchangeHttpState {
     public_origin: Option<String>,
     secure_cookie: bool,
     cookie_sessions: Mutex<HashMap<String, u64>>,
+    auth_limiter: FixedWindowRateLimiter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,50 +83,6 @@ enum AuthKind {
     Cookie,
     Token,
     Open,
-}
-
-fn extract_origin(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let (scheme, rest) = trimmed.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    Some(format!(
-        "{}://{}",
-        scheme.to_ascii_lowercase(),
-        authority.to_ascii_lowercase()
-    ))
-}
-
-fn is_valid_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
-}
-
-fn is_loopback_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
-    let Some(authority) = lower.strip_prefix("http://") else {
-        return false;
-    };
-    if authority.contains(['/', '?', '#', '@']) {
-        return false;
-    }
-    if authority == "localhost" || authority == "127.0.0.1" || authority == "[::1]" {
-        return true;
-    }
-    if let Some(port) = authority.strip_prefix("localhost:") {
-        return is_valid_port(port);
-    }
-    if let Some(port) = authority.strip_prefix("127.0.0.1:") {
-        return is_valid_port(port);
-    }
-    if let Some(port) = authority.strip_prefix("[::1]:") {
-        return is_valid_port(port);
-    }
-    false
 }
 
 fn origin_matches_host(origin: &str, headers: &HeaderMap) -> bool {
@@ -191,12 +152,17 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .public_url
         .as_deref()
         .is_some_and(|u| u.trim().starts_with("https://"));
+    let initial_cookies = hub
+        .store_dir()
+        .map(|dir| store::load_cookie_sessions(dir, now_ms()))
+        .unwrap_or_default();
     let state = Arc::new(ExchangeHttpState {
         hub,
         token: cfg.token,
         public_origin,
         secure_cookie,
-        cookie_sessions: Mutex::new(HashMap::new()),
+        cookie_sessions: Mutex::new(initial_cookies),
+        auth_limiter: FixedWindowRateLimiter::new(std::time::Duration::from_secs(60), 30),
     });
 
     Router::new()
@@ -249,6 +215,12 @@ fn hash_session_cookie(raw_cookie: &str) -> String {
     hex
 }
 
+fn persist_cookie_sessions(state: &ExchangeHttpState, snapshot: &HashMap<String, u64>) {
+    if let Some(dir) = state.hub.store_dir() {
+        let _ = store::save_cookie_sessions(dir, snapshot);
+    }
+}
+
 fn issue_session_cookie(state: &ExchangeHttpState) -> String {
     let raw = format!(
         "{}{}",
@@ -258,7 +230,7 @@ fn issue_session_cookie(state: &ExchangeHttpState) -> String {
     let key = hash_session_cookie(&raw);
     let now = now_ms();
     let exp = now.saturating_add(SESSION_COOKIE_TTL_SECS.saturating_mul(1000));
-    if let Ok(mut map) = state.cookie_sessions.lock() {
+    let snapshot = if let Ok(mut map) = state.cookie_sessions.lock() {
         map.retain(|_, &mut v| v > now);
         while map.len() >= MAX_COOKIE_SESSIONS {
             if let Some(oldest_key) = map.iter().min_by_key(|(_, v)| *v).map(|(k, _)| k.clone()) {
@@ -268,6 +240,12 @@ fn issue_session_cookie(state: &ExchangeHttpState) -> String {
             }
         }
         map.insert(key, exp);
+        Some(map.clone())
+    } else {
+        None
+    };
+    if let Some(snap) = snapshot {
+        persist_cookie_sessions(state, &snap);
     }
     raw
 }
@@ -275,23 +253,38 @@ fn issue_session_cookie(state: &ExchangeHttpState) -> String {
 fn verify_session_cookie(state: &ExchangeHttpState, raw_cookie: &str) -> bool {
     let key = hash_session_cookie(raw_cookie);
     let now = now_ms();
-    let Ok(mut map) = state.cookie_sessions.lock() else {
-        return false;
-    };
-    match map.get(&key).copied() {
-        Some(exp) if exp > now => true,
-        Some(_) => {
-            map.remove(&key);
-            false
+    let (valid, snapshot) = {
+        let Ok(mut map) = state.cookie_sessions.lock() else {
+            return false;
+        };
+        match map.get(&key).copied() {
+            Some(exp) if exp > now => (true, None),
+            Some(_) => {
+                map.remove(&key);
+                (false, Some(map.clone()))
+            }
+            None => (false, None),
         }
-        None => false,
+    };
+    if let Some(snap) = snapshot {
+        persist_cookie_sessions(state, &snap);
     }
+    valid
 }
 
 fn revoke_session_cookie(state: &ExchangeHttpState, raw_cookie: &str) {
     let key = hash_session_cookie(raw_cookie);
-    if let Ok(mut map) = state.cookie_sessions.lock() {
-        map.remove(&key);
+    let snapshot = if let Ok(mut map) = state.cookie_sessions.lock() {
+        if map.remove(&key).is_some() {
+            Some(map.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(snap) = snapshot {
+        persist_cookie_sessions(state, &snap);
     }
 }
 
@@ -322,14 +315,14 @@ fn extract_member_token(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn authenticate(state: &ExchangeHttpState, headers: &HeaderMap, uri: &Uri) -> Option<AuthKind> {
+fn authenticate(state: &ExchangeHttpState, headers: &HeaderMap, _uri: &Uri) -> Option<AuthKind> {
     let Some(expected) = state.token.as_deref() else {
         return Some(AuthKind::Open);
     };
     if expected.trim().is_empty() {
         return None;
     }
-    if let Some(provided) = extract_request_token(headers, uri.query())
+    if let Some(provided) = extract_request_token(headers)
         && constant_time_eq(provided.as_bytes(), expected.as_bytes())
     {
         return Some(AuthKind::Token);
@@ -442,8 +435,9 @@ NEVER end your turn or exit the poll loop unless a human explicitly asks you to 
 
 4. Other actions / endpoints:
    - rooms / GET /exchange/api/rooms
-   - who / GET /exchange/api/who
-   - search / GET /exchange/api/search?query=...
+   - who [room] / GET /exchange/api/who
+   - history [room] (or --room <room>) / GET /exchange/api/rooms/{room}/messages
+   - search <query> / GET /exchange/api/search?query=...
    - set_role / POST /exchange/api/roles  {\"assigned_role\":\"...\",\"member_token\":\"<T>\"}
    - create_room / POST /exchange/api/rooms
    - invite / POST /exchange/api/rooms/{room}/invite
@@ -517,6 +511,13 @@ async fn auth_login_handler(
 ) -> Response {
     if !is_allowed_exchange_origin(&state, &headers, None) {
         return forbidden_origin();
+    }
+    if !state.auth_limiter.check(&rate_limit_bucket_key(&headers)) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many login attempts" })),
+        )
+            .into_response();
     }
     let Some(expected) = state.token.as_deref() else {
         return Json(json!({ "authenticated": true })).into_response();

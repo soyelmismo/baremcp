@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::shell::{
     build_stdin_script, is_local_host, is_valid_env_key, read_capped_cancelable,
-    ssh_control_socket_path, validate_ssh_host,
+    ssh_control_socket_path, ssh_strict_host_key_checking, validate_ssh_host,
 };
 
 #[derive(Debug, Clone)]
@@ -115,7 +115,7 @@ pub(crate) async fn ensure_ssh_control_master(
             "-o",
             "TCPKeepAlive=yes",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            ssh_strict_host_key_checking(),
             "-o",
             "BatchMode=yes",
             "-o",
@@ -245,7 +245,7 @@ pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, 
             "-o",
             "TCPKeepAlive=yes",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            ssh_strict_host_key_checking(),
             "-o",
             "BatchMode=yes",
             "-o",

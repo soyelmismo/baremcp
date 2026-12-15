@@ -30,9 +30,13 @@ Replaces multi-server MCP stacks (`mcp-unified-server`, `mcp-oauth`, `shell-mcp`
 | Linux `aarch64` / `arm64` | `baremcp-linux-arm64` |
 | Windows `x86_64` | `baremcp-windows-x86_64.exe` |
 
+Prefer `clients/install.sh` below (fail-closed SHA256 verification against `SHA256SUMS.txt`). For manual downloads, verify the checksum before running:
+
 ```bash
 curl -fsSL https://github.com/soyelmismo/baremcp/releases/latest/download/baremcp-linux-x86_64 \
   -o ~/.local/bin/baremcp
+curl -fsSL https://github.com/soyelmismo/baremcp/releases/latest/download/SHA256SUMS.txt | grep 'baremcp-linux-x86_64$'
+sha256sum ~/.local/bin/baremcp
 chmod +x ~/.local/bin/baremcp
 ```
 
@@ -65,6 +69,7 @@ baremcp --stdio --cwd "$HOME"
 
 ```bash
 mkdir -p ~/.config/baremcp
+# Server env file (`env`); CLI clients use a separate `client.env`
 printf 'BAREMCP_TOKEN=%s\n' "$(openssl rand -hex 32)" > ~/.config/baremcp/env
 chmod 600 ~/.config/baremcp/env
 cp systemd/baremcp.service ~/.config/systemd/user/baremcp.service
@@ -87,16 +92,18 @@ The same static `baremcp` binary doubles as a native MCP + Exchange CLI client (
 
 Install the static **Linux (`x86_64` / `aarch64`)** binary and optionally write `client.env` (`0600`). The installer automatically falls back from `curl` to `wget` to `python3` (`urllib.request`), and SHA256 verification is **fail-closed by default** against the release `SHA256SUMS.txt` file (or a pinned digest via `BAREMCP_SHA256=...` / `--sha256 <hex>`). If no expected digest or SHA256 tool (`sha256sum`, `shasum`, or `python3`) is available, it aborts unless `--insecure` or `BAREMCP_INSECURE=1` is explicitly set:
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
-  BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
-```
-
-No-pipe variant for restricted sandboxes (with `BAREMCP_HOME` keeping binary, `client.env`, and sessions in one directory):
+Recommended (works in restricted sandboxes without `curl | sh`, keeping binary, `client.env`, and sessions in one directory via `BAREMCP_HOME`):
 
 ```bash
 curl -fsSL -o /tmp/baremcp-install.sh https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh
 BAREMCP_HOME=/tmp/baremcp BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh /tmp/baremcp-install.sh
+```
+
+Pipe one-liner (standard shells with writable `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh | \
+  BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh
 ```
 
 > **Security note:** `BAREMCP_TOKEN` grants full shell access (`exec`) on all configured hosts. Do not paste it into untrusted third-party sandboxes, and rotate the token immediately after testing in shared or ephemeral environments.

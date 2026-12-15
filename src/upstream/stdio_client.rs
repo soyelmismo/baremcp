@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::executor::{ExecConfig, ensure_ssh_control_master};
 use crate::mcp::PROTOCOL_VERSION;
 use crate::shell::{
-    is_local_host, is_valid_env_key, shell_quote, ssh_control_socket_path, validate_ssh_host,
+    is_local_host, is_valid_env_key, shell_quote, ssh_control_socket_path,
+    ssh_strict_host_key_checking, validate_ssh_host,
 };
 use crate::upstream::registry::UpstreamEntry;
 
@@ -166,7 +167,7 @@ pub async fn stdio_request(
             "-o",
             "TCPKeepAlive=yes",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            ssh_strict_host_key_checking(),
             "-o",
             "BatchMode=yes",
             "-o",

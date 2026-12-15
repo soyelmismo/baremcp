@@ -326,3 +326,15 @@ pub async fn read_capped_cancelable<R: AsyncRead + Unpin>(
 
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
+
+pub fn ssh_strict_host_key_checking_from(val: Option<&str>) -> &'static str {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("yes" | "1" | "true") => "StrictHostKeyChecking=yes",
+        _ => "StrictHostKeyChecking=accept-new",
+    }
+}
+
+pub fn ssh_strict_host_key_checking() -> &'static str {
+    let env_val = std::env::var("BAREMCP_SSH_STRICT_HOST_KEY").ok();
+    ssh_strict_host_key_checking_from(env_val.as_deref())
+}

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -94,13 +94,14 @@ pub fn build_router(server: Arc<McpServer>, cfg: HttpConfig) -> Router {
                 .delete(mcp_delete_handler)
                 .get(mcp_get_handler),
         )
-        .with_state(state);
+        .with_state(state)
+        .layer(cors);
 
     if let Some(oauth) = oauth_router {
         app = app.merge(oauth);
     }
 
-    app.merge(exchange_router).layer(cors)
+    app.merge(exchange_router)
 }
 
 pub async fn run_http(
@@ -149,21 +150,21 @@ async fn shutdown_signal() {
     }
 }
 
-fn check_auth(state: &HttpState, headers: &HeaderMap, uri: &Uri) -> bool {
+fn check_auth(state: &HttpState, headers: &HeaderMap) -> bool {
     let Some(expected) = state.token.as_deref() else {
         return true;
     };
     if expected.trim().is_empty() {
         return false;
     }
-    let Some(provided) = extract_request_token(headers, uri.query()) else {
+    let Some(provided) = extract_request_token(headers) else {
         return false;
     };
     constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
-fn check_request_guards(state: &HttpState, headers: &HeaderMap, uri: &Uri) -> Option<Response> {
-    if !check_auth(state, headers, uri) {
+fn check_request_guards(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
+    if !check_auth(state, headers) {
         return Some(unauthorized_response(state));
     }
     if !is_allowed_origin(headers, state.public_url.as_deref(), state.token.is_some()) {
@@ -222,23 +223,15 @@ async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoRespons
     }))
 }
 
-async fn mcp_get_handler(
-    State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    if let Some(resp) = check_request_guards(&state, &headers, &uri) {
+async fn mcp_get_handler(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = check_request_guards(&state, &headers) {
         return resp;
     }
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
-async fn mcp_delete_handler(
-    State(state): State<Arc<HttpState>>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    if let Some(resp) = check_request_guards(&state, &headers, &uri) {
+async fn mcp_delete_handler(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = check_request_guards(&state, &headers) {
         return resp;
     }
     if let Some(sid) = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
@@ -250,10 +243,9 @@ async fn mcp_delete_handler(
 async fn mcp_post_handler(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
-    uri: Uri,
     body: String,
 ) -> Response {
-    if let Some(resp) = check_request_guards(&state, &headers, &uri) {
+    if let Some(resp) = check_request_guards(&state, &headers) {
         return resp;
     }
 
@@ -280,7 +272,18 @@ async fn mcp_post_handler(
     let outcome = dispatch_payload(&state.server, payload).await;
 
     let session_id = if outcome.init_succeeded {
-        Some(state.sessions.insert_new().await)
+        let Some(sid) = state.sessions.insert_new().await else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": "Too many active MCP sessions" },
+                    "id": null
+                })),
+            )
+                .into_response();
+        };
+        Some(sid)
     } else if validated_sid {
         incoming_sid
     } else {

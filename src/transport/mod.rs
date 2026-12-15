@@ -1,6 +1,6 @@
 mod dispatch;
 pub mod http;
-mod session;
+pub(crate) mod session;
 pub mod stdio;
 
 pub use http::{HttpConfig, build_router, run_http};

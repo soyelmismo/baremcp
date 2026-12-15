@@ -2928,3 +2928,187 @@ async fn https_public_origin_rejects_loopback_and_logout_revokes_random_cookie()
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn cookie_sessions_persist_across_restart_and_auth_rate_limits() {
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp-cookie-persist-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    // Instance 1: login and verify cookie_sessions.json is persisted (0600, hashed only)
+    let server1 = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 10,
+            max_output_bytes: 65536,
+        },
+        None,
+        Some(dir.clone()),
+    ));
+    let app1 = build_router(
+        Arc::clone(&server1),
+        HttpConfig {
+            token: Some("persist-secret".to_string()),
+            public_url: None,
+        },
+    );
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind1");
+    let addr1 = l1.local_addr().expect("addr1");
+    let h1 = tokio::spawn(async move {
+        let _ = axum::serve(l1, app1).await;
+    });
+
+    let (st, hdrs, _) = raw_http_request(
+        addr1,
+        "POST",
+        "/exchange/api/auth",
+        &[("Content-Type", "application/json")],
+        r#"{"token":"persist-secret"}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        !hdrs
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "Exchange routes must not emit wildcard CORS headers: {hdrs}"
+    );
+    let cookie = hdrs
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+        .expect("set-cookie");
+    let raw_val = cookie.split_once('=').map(|(_, v)| v).unwrap_or("");
+    let cookie_file = dir.join("cookie_sessions.json");
+    let raw_disk = std::fs::read_to_string(&cookie_file).expect("cookie_sessions.json exists");
+    assert!(
+        !raw_disk.contains(raw_val),
+        "cookie_sessions.json must store SHA-256 hashes, never raw cookies"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cookie_file)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Rate-limit on /exchange/api/auth returns 429 on burst
+    let mut got_429 = false;
+    for _ in 0..35 {
+        let (rst, _, _) = raw_http_request(
+            addr1,
+            "POST",
+            "/exchange/api/auth",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "203.0.113.5"),
+            ],
+            r#"{"token":"wrong-token"}"#,
+        )
+        .await;
+        if rst == 429 {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "expected 429 rate-limit on /exchange/api/auth");
+    h1.abort();
+
+    // Instance 2 (simulated service restart): same cookie still authenticates, then logout revokes it persistently
+    let server2 = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 10,
+            max_output_bytes: 65536,
+        },
+        None,
+        Some(dir.clone()),
+    ));
+    let app2 = build_router(
+        Arc::clone(&server2),
+        HttpConfig {
+            token: Some("persist-secret".to_string()),
+            public_url: None,
+        },
+    );
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind2");
+    let addr2 = l2.local_addr().expect("addr2");
+    let h2 = tokio::spawn(async move {
+        let _ = axum::serve(l2, app2).await;
+    });
+
+    let (st_after, _, _) = raw_http_request(
+        addr2,
+        "GET",
+        "/exchange/api/state",
+        &[("Cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(
+        st_after, 200,
+        "persisted cookie must survive server restart"
+    );
+
+    let (st_lo, _, _) = raw_http_request(
+        addr2,
+        "POST",
+        "/exchange/api/logout",
+        &[("Cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(st_lo, 200);
+    h2.abort();
+
+    // Instance 3 (after logout + restart): revoked cookie remains rejected
+    let server3 = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 10,
+            max_output_bytes: 65536,
+        },
+        None,
+        Some(dir.clone()),
+    ));
+    let app3 = build_router(
+        Arc::clone(&server3),
+        HttpConfig {
+            token: Some("persist-secret".to_string()),
+            public_url: None,
+        },
+    );
+    let l3 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind3");
+    let addr3 = l3.local_addr().expect("addr3");
+    let h3 = tokio::spawn(async move {
+        let _ = axum::serve(l3, app3).await;
+    });
+
+    let (st_revoked, _, _) = raw_http_request(
+        addr3,
+        "GET",
+        "/exchange/api/state",
+        &[("Cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(
+        st_revoked, 401,
+        "logged-out cookie must remain revoked after restart"
+    );
+    h3.abort();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

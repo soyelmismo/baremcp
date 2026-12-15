@@ -341,29 +341,44 @@ async fn oauth_rejects_auth_bypasses_mismatches_and_downgrades() {
 async fn oauth_enforces_map_capacity_limits() {
     let (addr, handle) = spawn_test_app().await;
 
-    let auth_req = format!(
-        "GET /oauth/authorize?client_id=cap&redirect_uri=https://client.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    // Register a valid client first (fail-closed in v0.9.1)
+    let reg_body = r#"{"client_name":"Cap","redirect_uris":["https://client.test/cb"]}"#;
+    let reg_req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reg_body}",
+        reg_body.len()
     );
+    let (status, _, body) = raw_http_request(addr, &reg_req).await;
+    assert_eq!(status, 201);
+    let reg_json: Value = serde_json::from_str(&body).expect("reg json");
+    let cid = reg_json["client_id"].as_str().expect("client_id");
 
-    // Fill MAX_CSRF_TOKENS (1024) entries, then verify 1025th returns 503
-    for _ in 0..1024 {
+    // Fill MAX_CSRF_TOKENS (1024) entries across distinct IP buckets, then verify 1025th returns 503
+    for i in 0..1024 {
+        let auth_req = format!(
+            "GET /oauth/authorize?client_id={cid}&redirect_uri=https://client.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.1.{}.{}\r\nConnection: close\r\n\r\n",
+            i / 256,
+            i % 256
+        );
         let (status, _, _) = raw_http_request(addr, &auth_req).await;
         assert_eq!(status, 200);
     }
-    let (status, _, _) = raw_http_request(addr, &auth_req).await;
+    let overflow_req = format!(
+        "GET /oauth/authorize?client_id={cid}&redirect_uri=https://client.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.9.9.9\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = raw_http_request(addr, &overflow_req).await;
     assert_eq!(status, 503);
 
     handle.abort();
 }
 
 #[tokio::test]
-async fn register_rejects_malformed_json_empty_uris_and_evicts_oldest_client() {
+async fn register_rejects_malformed_json_empty_uris_rate_limits_and_rejects_when_full() {
     let (addr, handle) = spawn_test_app().await;
 
     // 1. Malformed JSON returns 400 invalid_client_metadata
     let malformed = "{not-valid-json";
     let req = format!(
-        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{malformed}",
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{malformed}",
         malformed.len()
     );
     let (status, _, body) = raw_http_request(addr, &req).await;
@@ -374,7 +389,7 @@ async fn register_rejects_malformed_json_empty_uris_and_evicts_oldest_client() {
     // 2. Empty redirect_uris returns 400 invalid_client_metadata
     let empty_uris = r#"{"client_name":"No URIs","redirect_uris":[]}"#;
     let req = format!(
-        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_uris}",
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_uris}",
         empty_uris.len()
     );
     let (status, _, body) = raw_http_request(addr, &req).await;
@@ -382,46 +397,125 @@ async fn register_rejects_malformed_json_empty_uris_and_evicts_oldest_client() {
     let err: Value = serde_json::from_str(&body).expect("error json");
     assert_eq!(err["error"], "invalid_client_metadata");
 
-    // 3. Registering > MAX_CLIENTS (1024) evicts oldest client instead of returning 503
+    // 3. Valid registration emits public PKCE client without decorative client_secret
     let first_body = r#"{"client_name":"First","redirect_uris":["https://first.test/cb"]}"#;
     let first_req = format!(
-        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first_body}",
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.3\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first_body}",
         first_body.len()
     );
-    let (status, _, body) = raw_http_request(addr, &first_req).await;
+    let (status, headers, body) = raw_http_request(addr, &first_req).await;
     assert_eq!(status, 201);
+    assert!(
+        !headers
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "OAuth routes must not emit wildcard CORS headers: {headers}"
+    );
     let first_json: Value = serde_json::from_str(&body).expect("first client json");
+    assert!(first_json.get("client_secret").is_none());
+    assert_eq!(first_json["token_endpoint_auth_method"], "none");
     let first_client_id = first_json["client_id"]
         .as_str()
         .expect("first client_id")
         .to_string();
 
-    let other_body = r#"{"client_name":"Other","redirect_uris":["https://other.test/cb"]}"#;
-    let other_req = format!(
-        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{other_body}",
-        other_body.len()
-    );
-    let mut last_client_id = String::new();
-    for _ in 0..1024 {
-        let (status, _, body) = raw_http_request(addr, &other_req).await;
-        assert_eq!(status, 201);
-        let parsed: Value = serde_json::from_str(&body).expect("client json");
-        last_client_id = parsed["client_id"].as_str().expect("client_id").to_string();
+    // 4. Rate-limit kicks in (429) on burst from a single IP
+    let burst_body = r#"{"client_name":"Burst","redirect_uris":["https://burst.test/cb"]}"#;
+    let mut got_429 = false;
+    for _ in 0..65 {
+        let req = format!(
+            "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.77\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{burst_body}",
+            burst_body.len()
+        );
+        let (st, _, _) = raw_http_request(addr, &req).await;
+        if st == 429 {
+            got_429 = true;
+            break;
+        }
     }
+    assert!(got_429, "expected 429 rate-limit on /oauth/register burst");
 
-    // Oldest client was evicted, so its old redirect_uri constraint no longer applies
-    let evicted_auth = format!(
-        "GET /oauth/authorize?client_id={first_client_id}&redirect_uri=https://different.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    );
-    let (status, _, _) = raw_http_request(addr, &evicted_auth).await;
-    assert_eq!(status, 200);
+    // 5. Filling MAX_CLIENTS (1024) across distinct IPs rejects (503) instead of evicting first_client_id
+    let other_body = r#"{"client_name":"Other","redirect_uris":["https://other.test/cb"]}"#;
+    let mut got_503 = false;
+    for i in 0..1030 {
+        let req = format!(
+            "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.2.{}.{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{other_body}",
+            i / 256,
+            i % 256,
+            other_body.len()
+        );
+        let (st, _, _) = raw_http_request(addr, &req).await;
+        if st == 503 {
+            got_503 = true;
+            break;
+        }
+        assert_eq!(st, 201);
+    }
+    assert!(got_503, "expected 503 when MAX_CLIENTS is full");
 
-    // Most recently registered client is still present and enforces its redirect_uri
-    let active_mismatch = format!(
-        "GET /oauth/authorize?client_id={last_client_id}&redirect_uri=https://different.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    // First client was NOT evicted and still rejects mismatched redirect_uri
+    let mismatch = format!(
+        "GET /oauth/authorize?client_id={first_client_id}&redirect_uri=https://different.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.99\r\nConnection: close\r\n\r\n"
     );
-    let (status, _, _) = raw_http_request(addr, &active_mismatch).await;
+    let (status, _, _) = raw_http_request(addr, &mismatch).await;
     assert_eq!(status, 400);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn oauth_v091_hardening_fail_closed_origin_body_limit_and_no_query_token() {
+    let (addr, handle) = spawn_test_app().await;
+
+    // 1. Unregistered client_id is rejected (fail-closed)
+    let unreg = format!(
+        "GET /oauth/authorize?client_id=unknown-client&redirect_uri=https://evil.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (st, _, _) = raw_http_request(addr, &unreg).await;
+    assert_eq!(st, 400);
+
+    // 2. Missing client_id is rejected (no mcp-client fallback)
+    let missing_cid = format!(
+        "GET /oauth/authorize?redirect_uri=https://evil.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    let (st, _, _) = raw_http_request(addr, &missing_cid).await;
+    assert_eq!(st, 400);
+
+    // 3. Cross-origin POST /oauth/authorize is rejected (403)
+    let post_body = "csrf_token=fake&owner_token=test-oauth-secret";
+    let cross_origin = format!(
+        "POST /oauth/authorize HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+        post_body.len()
+    );
+    let (st, _, _) = raw_http_request(addr, &cross_origin).await;
+    assert_eq!(st, 403);
+
+    let cross_site = format!(
+        "POST /oauth/authorize HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+        post_body.len()
+    );
+    let (st, _, _) = raw_http_request(addr, &cross_site).await;
+    assert_eq!(st, 403);
+
+    // 4. Oversized (>64 KiB) /oauth/register body is rejected (413)
+    let big = "a".repeat(70 * 1024);
+    let big_req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+        big.len()
+    );
+    let (st, _, _) = raw_http_request(addr, &big_req).await;
+    assert_eq!(st, 413);
+
+    // 5. Query-string ?token= and ?api_key= are rejected on /mcp (401)
+    let qs_tok =
+        "GET /mcp?token=test-oauth-secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (st, _, _) = raw_http_request(addr, qs_tok).await;
+    assert_eq!(st, 401);
+
+    let qs_key = "GET /mcp?api_key=test-oauth-secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (st, _, _) = raw_http_request(addr, qs_key).await;
+    assert_eq!(st, 401);
 
     handle.abort();
 }

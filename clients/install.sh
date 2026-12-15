@@ -92,15 +92,30 @@ need uname
 download() {
     url="$1"
     dest="$2"
+    case "$url" in
+        https://*) ;;
+        *)
+            echo "baremcp installer: refusing non-HTTPS URL: $url" >&2
+            return 1
+            ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$dest"
+        curl -fsSL --proto '=https' --proto-redir '=https' "$url" -o "$dest"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
+        wget -q --https-only -O "$dest" "$url"
     elif command -v python3 >/dev/null 2>&1; then
         python3 - "$url" "$dest" <<'DL_PY'
 import sys, urllib.request
+class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise ValueError(f"refusing non-HTTPS redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = urllib.request.build_opener(HttpsOnlyRedirect)
 req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "baremcp-installer"})
-with urllib.request.urlopen(req, timeout=60) as resp, open(sys.argv[2], "wb") as out:
+with opener.open(req, timeout=60) as resp, open(sys.argv[2], "wb") as out:
+    if not resp.geturl().lower().startswith("https://"):
+        raise ValueError(f"refusing non-HTTPS final URL: {resp.geturl()}")
     while True:
         chunk = resp.read(65536)
         if not chunk:
@@ -250,9 +265,10 @@ env_key_prefix() {
 
 if [ -n "${BAREMCP_URL:-}" ] || [ -n "${BAREMCP_TOKEN:-}" ]; then
     env_dir="$(dirname "$ENV_FILE")"
-    mkdir -p "$env_dir"
     (
         umask 077
+        mkdir -p "$env_dir"
+        chmod 700 "$env_dir" 2>/dev/null || true
         tmp_env="$(mktemp "$env_dir/.client.env.XXXXXX")"
         trap 'rm -f "$tmp_env"' EXIT INT TERM
         url_written=0

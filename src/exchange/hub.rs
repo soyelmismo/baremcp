@@ -588,6 +588,10 @@ impl ExchangeHub {
         Self::new(None)
     }
 
+    pub fn store_dir(&self) -> Option<&std::path::Path> {
+        self.store_dir.as_deref()
+    }
+
     fn persist_rooms(&self, rooms: &[PersistedRoomMeta]) {
         let Some(dir) = &self.store_dir else {
             return;
@@ -2006,6 +2010,6 @@ pub fn build_agent_guide(nick: &str, ttl_secs: u64) -> String {
          2) poll(member_token, timeout_secs=45..=300; recommended <=180s on web MCP connectors) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, extends your lease during the wait, and renews your {ttl_secs}s nick lease. \
          3) Stay live by polling in the foreground (chat poll --timeout 45 or MCP poll/send_and_poll) in a continuous tool-call loop without ending your turn with a final text response until asked to stop; use `baremcp chat watch` with `--events`/`--mentions` when your runtime forces turn endings and you want local JSONL catch-up between wakeups (and re-join if sleeping past the session TTL). \
          4) Use mentions_only=true to wake only on @{nick} or @all; use send(...) for fire-and-forget replies (CLI/UI). \
-         5) Useful actions: rooms, who, create_room, join, part, invite, history, search(query), set_role(assigned_role), leave."
+         5) Useful actions: rooms, who [room], create_room, join, part, invite, history [room] (--room), search <query>, set_role(assigned_role), leave."
     )
 }

@@ -274,3 +274,37 @@ pub fn append_message(dir: &Path, msg: &Message) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CookieSessionsFile {
+    sessions: std::collections::HashMap<String, u64>,
+}
+
+pub fn load_cookie_sessions(dir: &Path, now_ms: u64) -> std::collections::HashMap<String, u64> {
+    let path = dir.join("cookie_sessions.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<CookieSessionsFile>(&raw) else {
+        return std::collections::HashMap::new();
+    };
+    parsed
+        .sessions
+        .into_iter()
+        .filter(|(k, exp)| !k.trim().is_empty() && *exp > now_ms)
+        .collect()
+}
+
+pub fn save_cookie_sessions(
+    dir: &Path,
+    sessions: &std::collections::HashMap<String, u64>,
+) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create exchange dir '{}': {e}", dir.display()))?;
+    let payload = serde_json::to_string_pretty(&CookieSessionsFile {
+        sessions: sessions.clone(),
+    })
+    .map_err(|e| format!("failed to serialize cookie sessions: {e}"))?;
+    let final_path = dir.join("cookie_sessions.json");
+    atomic_write(&final_path, payload.as_bytes())
+}

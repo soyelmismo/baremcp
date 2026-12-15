@@ -19,21 +19,16 @@ impl SessionStore {
         }
     }
 
-    pub async fn insert_new(&self) -> String {
+    pub async fn insert_new(&self) -> Option<String> {
         let sid = Uuid::new_v4().to_string();
         let now = Instant::now();
         let mut sessions = self.sessions.write().await;
         sessions.retain(|_, ts| now.saturating_duration_since(*ts) < SESSION_TTL);
-        if sessions.len() >= MAX_SESSIONS
-            && let Some(oldest_key) = sessions
-                .iter()
-                .min_by_key(|(_, ts)| **ts)
-                .map(|(k, _)| k.clone())
-        {
-            sessions.remove(&oldest_key);
+        if sessions.len() >= MAX_SESSIONS {
+            return None;
         }
         sessions.insert(sid.clone(), now);
-        sid
+        Some(sid)
     }
 
     pub async fn validate_and_touch(&self, sid: &str) -> bool {
@@ -64,7 +59,7 @@ impl SessionStore {
     }
 }
 
-fn extract_origin(url: &str) -> Option<String> {
+pub(crate) fn extract_origin(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let (scheme, rest) = trimmed.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
@@ -85,7 +80,7 @@ fn is_valid_port(port: &str) -> bool {
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
     let Some(authority) = lower.strip_prefix("http://") else {
         return false;

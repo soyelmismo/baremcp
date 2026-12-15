@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 
-use super::crypto::random_hex;
+use super::crypto::{FixedWindowRateLimiter, random_hex};
 
 const CODE_TTL: Duration = Duration::from_secs(600);
 const CSRF_TTL: Duration = Duration::from_secs(600);
@@ -75,6 +75,8 @@ pub(crate) struct OAuthState {
     csrf_tokens: RwLock<HashMap<String, CsrfEntry>>,
     refresh_tokens: RwLock<HashMap<String, RefreshTokenEntry>>,
     clients: RwLock<HashMap<String, ClientEntry>>,
+    register_limiter: FixedWindowRateLimiter,
+    authorize_limiter: FixedWindowRateLimiter,
 }
 
 impl OAuthState {
@@ -86,7 +88,17 @@ impl OAuthState {
             csrf_tokens: RwLock::new(HashMap::new()),
             refresh_tokens: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
+            register_limiter: FixedWindowRateLimiter::new(Duration::from_secs(60), 60),
+            authorize_limiter: FixedWindowRateLimiter::new(Duration::from_secs(60), 60),
         }
+    }
+
+    pub(crate) fn allow_register(&self, key: &str) -> bool {
+        self.register_limiter.check(key)
+    }
+
+    pub(crate) fn allow_authorize(&self, key: &str) -> bool {
+        self.authorize_limiter.check(key)
     }
 
     pub(crate) fn issuer(&self) -> &str {
@@ -97,22 +109,14 @@ impl OAuthState {
         &self.token
     }
 
-    pub(crate) async fn register_client(&self, redirect_uris: Vec<String>) -> String {
+    pub(crate) async fn register_client(&self, redirect_uris: Vec<String>) -> Option<String> {
         let client_id = format!("mcp_{}", random_hex());
         let now = Instant::now();
 
         let mut clients = self.clients.write().await;
         clients.retain(|_, v| v.expires_at > now);
-        while clients.len() >= MAX_CLIENTS {
-            let oldest_key = clients
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = oldest_key {
-                clients.remove(&key);
-            } else {
-                break;
-            }
+        if clients.len() >= MAX_CLIENTS {
+            return None;
         }
         clients.insert(
             client_id.clone(),
@@ -121,7 +125,7 @@ impl OAuthState {
                 expires_at: now + CLIENT_TTL,
             },
         );
-        client_id
+        Some(client_id)
     }
 
     pub(crate) async fn check_client_redirect_uri(
@@ -131,23 +135,25 @@ impl OAuthState {
     ) -> bool {
         let now = Instant::now();
         let mut expired_client = false;
-        {
+        let allowed = {
             let clients = self.clients.read().await;
-            if let Some(entry) = clients.get(client_id) {
-                if entry.expires_at <= now {
+            match clients.get(client_id) {
+                Some(entry) if entry.expires_at <= now => {
                     expired_client = true;
-                } else if entry.redirect_uris.is_empty()
-                    || !entry.redirect_uris.iter().any(|u| u == redirect_uri)
-                {
-                    return false;
+                    false
                 }
+                Some(entry) => {
+                    !entry.redirect_uris.is_empty()
+                        && entry.redirect_uris.iter().any(|u| u == redirect_uri)
+                }
+                None => false,
             }
-        }
+        };
         if expired_client {
             let mut clients = self.clients.write().await;
             clients.retain(|_, v| v.expires_at > now);
         }
-        true
+        allowed
     }
 
     pub(crate) async fn create_csrf(
