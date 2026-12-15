@@ -994,3 +994,580 @@ fn network_error_chain_classification_and_redaction() {
         "connect"
     );
 }
+
+#[test]
+fn watch_and_poll_since_seq_cli_arg_parsing() {
+    use baremcp::client::{ChatSubcommand, ClientCommand, DEFAULT_AUTO_ACK_REPLY};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: ClientCommand,
+    }
+
+    let parsed_poll = TestCli::try_parse_from([
+        "baremcp",
+        "chat",
+        "poll",
+        "--since-seq",
+        "42",
+        "--timeout",
+        "10",
+    ])
+    .expect("parse chat poll --since-seq");
+    match parsed_poll.cmd {
+        ClientCommand::Chat(chat) => match chat.command {
+            ChatSubcommand::Poll {
+                since_seq, timeout, ..
+            } => {
+                assert_eq!(since_seq, Some(42));
+                assert_eq!(timeout, 10);
+            }
+            other => panic!("expected Poll, got {other:?}"),
+        },
+        other => panic!("expected Chat, got {other:?}"),
+    }
+
+    let parsed_defaults =
+        TestCli::try_parse_from(["baremcp", "chat", "watch"]).expect("parse chat watch defaults");
+    match parsed_defaults.cmd {
+        ClientCommand::Chat(chat) => match chat.command {
+            ChatSubcommand::Watch(w) => {
+                assert_eq!(w.timeout, 45);
+                assert!(!w.auto_ack);
+                assert_eq!(w.auto_ack_reply, DEFAULT_AUTO_ACK_REPLY);
+                assert_eq!(w.auto_ack_cooldown, 60);
+                assert!(!w.status);
+                assert!(!w.stop);
+                assert!(!w.quiet_empty);
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        },
+        other => panic!("expected Chat, got {other:?}"),
+    }
+
+    let parsed_full = TestCli::try_parse_from([
+        "baremcp",
+        "chat",
+        "watch",
+        "--timeout",
+        "120",
+        "--quiet-empty",
+        "--rooms",
+        "general,ops",
+        "--events",
+        "/tmp/ev.jsonl",
+        "--mentions",
+        "/tmp/mn.jsonl",
+        "--heartbeat",
+        "/tmp/hb.json",
+        "--pid-file",
+        "/tmp/w.pid",
+        "--auto-ack",
+        "--auto-ack-from",
+        "miguel",
+        "--auto-ack-reply",
+        "ACK custom",
+        "--auto-ack-cooldown",
+        "90",
+        "--json",
+    ])
+    .expect("parse chat watch full");
+    match parsed_full.cmd {
+        ClientCommand::Chat(chat) => match chat.command {
+            ChatSubcommand::Watch(w) => {
+                assert_eq!(w.timeout, 120);
+                assert!(w.quiet_empty);
+                assert_eq!(w.rooms.as_deref(), Some("general,ops"));
+                assert_eq!(
+                    w.events.as_deref(),
+                    Some(std::path::Path::new("/tmp/ev.jsonl"))
+                );
+                assert_eq!(
+                    w.mentions.as_deref(),
+                    Some(std::path::Path::new("/tmp/mn.jsonl"))
+                );
+                assert_eq!(
+                    w.heartbeat.as_deref(),
+                    Some(std::path::Path::new("/tmp/hb.json"))
+                );
+                assert_eq!(
+                    w.pid_file.as_deref(),
+                    Some(std::path::Path::new("/tmp/w.pid"))
+                );
+                assert!(w.auto_ack);
+                assert_eq!(w.auto_ack_from.as_deref(), Some("miguel"));
+                assert_eq!(w.auto_ack_reply, "ACK custom");
+                assert_eq!(w.auto_ack_cooldown, 90);
+                assert!(w.json);
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        },
+        other => panic!("expected Chat, got {other:?}"),
+    }
+}
+
+#[test]
+fn watch_helpers_backoff_mentions_auto_ack_and_0600_files() {
+    use baremcp::client::{
+        AUTO_ACK_MAX_AGE_SECS, append_jsonl_0600, classify_mention, next_watch_backoff_secs,
+        should_auto_ack, write_heartbeat_0600,
+    };
+    use serde_json::json;
+
+    // 1. Backoff ladder: 2 -> 4 -> 8 -> 16 -> 32 -> 60 -> 60
+    assert_eq!(next_watch_backoff_secs(0), 2);
+    assert_eq!(next_watch_backoff_secs(2), 4);
+    assert_eq!(next_watch_backoff_secs(4), 8);
+    assert_eq!(next_watch_backoff_secs(8), 16);
+    assert_eq!(next_watch_backoff_secs(16), 32);
+    assert_eq!(next_watch_backoff_secs(32), 60);
+    assert_eq!(next_watch_backoff_secs(60), 60);
+
+    // 2. Mention classification
+    let direct = json!({"from": "miguel", "text": "hola @qwen", "mentions": ["qwen"]});
+    let broadcast = json!({"from": "miguel", "text": "@all status?", "mentions": ["all"]});
+    let both = json!({"from": "miguel", "text": "@all @qwen ping", "mentions": ["all", "qwen"]});
+    let self_msg = json!({"from": "qwen", "text": "@qwen self", "mentions": ["qwen"]});
+    let unrelated = json!({"from": "miguel", "text": "hello world", "mentions": []});
+    assert_eq!(classify_mention(&direct, "qwen"), Some(true));
+    assert_eq!(classify_mention(&broadcast, "qwen"), Some(false));
+    assert_eq!(classify_mention(&both, "qwen"), Some(true));
+    assert_eq!(classify_mention(&self_msg, "qwen"), None);
+    assert_eq!(classify_mention(&unrelated, "qwen"), None);
+
+    // 3. Auto-ack strict matcher
+    let now_ms: u64 = 1_700_000_600_000;
+    let fresh_ts = now_ms - 5_000;
+    let stale_ts = now_ms - (AUTO_ACK_MAX_AGE_SECS + 5) * 1000;
+
+    let msg_ping =
+        json!({"from": "miguel", "text": "@qwen ping", "mentions": ["qwen"], "ts_ms": fresh_ts});
+    let msg_quien = json!({"from": "miguel", "text": "@all ¿Quién sigue online?", "mentions": ["all"], "ts_ms": fresh_ts});
+    let msg_non_rollcall = json!({"from": "miguel", "text": "@qwen review PR #42", "mentions": ["qwen"], "ts_ms": fresh_ts});
+    let msg_self =
+        json!({"from": "qwen", "text": "@qwen ping", "mentions": ["qwen"], "ts_ms": fresh_ts});
+    let msg_stale =
+        json!({"from": "miguel", "text": "@qwen ping", "mentions": ["qwen"], "ts_ms": stale_ts});
+
+    assert!(should_auto_ack(
+        now_ms,
+        &msg_ping,
+        "qwen",
+        None,
+        None,
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    assert!(should_auto_ack(
+        now_ms,
+        &msg_quien,
+        "qwen",
+        Some("miguel"),
+        None,
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    assert!(!should_auto_ack(
+        now_ms,
+        &msg_ping,
+        "qwen",
+        Some("other"),
+        None,
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    assert!(!should_auto_ack(
+        now_ms,
+        &msg_non_rollcall,
+        "qwen",
+        None,
+        None,
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    assert!(!should_auto_ack(
+        now_ms,
+        &msg_self,
+        "qwen",
+        None,
+        None,
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    assert!(!should_auto_ack(
+        now_ms,
+        &msg_stale,
+        "qwen",
+        None,
+        None,
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    // Cooldown enforced when last_ack_ms is within 60s
+    assert!(!should_auto_ack(
+        now_ms,
+        &msg_ping,
+        "qwen",
+        None,
+        Some(now_ms - 30_000),
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+    assert!(should_auto_ack(
+        now_ms,
+        &msg_ping,
+        "qwen",
+        None,
+        Some(now_ms - 61_000),
+        60,
+        AUTO_ACK_MAX_AGE_SECS
+    ));
+
+    // 4. append_jsonl_0600 & write_heartbeat_0600 permissions + schema
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp-watch-helpers-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ev_path = dir.join("events.jsonl");
+    let hb_path = dir.join("heartbeat.json");
+    append_jsonl_0600(&ev_path, &json!({"seq": 1, "text": "one"})).expect("append 1");
+    append_jsonl_0600(&ev_path, &json!({"seq": 2, "text": "two"})).expect("append 2");
+    let lines: Vec<String> = std::fs::read_to_string(&ev_path)
+        .expect("read jsonl")
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&lines[1]).expect("json")["seq"],
+        2
+    );
+
+    write_heartbeat_0600(
+        &hb_path,
+        12345,
+        "qwen",
+        Some(9),
+        now_ms,
+        Some(now_ms + 60_000),
+        Some(3),
+    )
+    .expect("write heartbeat");
+    let hb: Value = serde_json::from_str(&std::fs::read_to_string(&hb_path).expect("read hb"))
+        .expect("hb json");
+    assert_eq!(hb["pid"], 12345);
+    assert_eq!(hb["nick"], "qwen");
+    assert_eq!(hb["last_seq"], 9);
+    assert_eq!(hb["updated_at_ms"], now_ms);
+    assert_eq!(hb["lease_expires_at_ms"], now_ms + 60_000);
+    assert_eq!(hb["online"], 3);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&ev_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&hb_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_poll_since_seq_and_watch_e2e_lifecycle() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use baremcp::client::DEFAULT_AUTO_ACK_REPLY;
+    use baremcp::exchange::hub::{HistoryParams, RegisterParams, SendParams};
+    use baremcp::exchange::model::Role;
+    use baremcp::executor::ExecConfig;
+    use baremcp::mcp::McpServer;
+    use baremcp::transport::{HttpConfig, build_router};
+    use tokio::net::TcpListener;
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "baremcp-watch-e2e-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let exchange_dir = work_dir.join("exchange");
+    let home_dir = work_dir.join("home");
+    std::fs::create_dir_all(&home_dir).expect("create home");
+
+    let server = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 5,
+            max_output_bytes: 16384,
+        },
+        None,
+        Some(exchange_dir),
+    ));
+    let token = "e2e-v080-secret";
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some(token.into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mcp_url = format!("http://{addr}/mcp");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Helper sender in the hub
+    let sender = server
+        .exchange
+        .register(RegisterParams {
+            nick: "miguel".into(),
+            role: Role::Human,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register miguel");
+
+    // 1. CLI joins as watcher
+    let join_out = Command::new(bin())
+        .args(["chat", "join", "watcher", "--ttl", "120", "--json"])
+        .env("BAREMCP_HOME", &home_dir)
+        .env("BAREMCP_URL", &mcp_url)
+        .env("BAREMCP_TOKEN", token)
+        .output()
+        .expect("chat join");
+    assert!(
+        join_out.status.success(),
+        "join failed: {}",
+        String::from_utf8_lossy(&join_out.stderr)
+    );
+
+    // 2. Sender posts msg-1; CLI polls and persists last_seq
+    server
+        .exchange
+        .send(SendParams {
+            member_token: sender.member_token.clone(),
+            room: Some("general".into()),
+            text: "msg-1".into(),
+            reply_to: None,
+        })
+        .expect("send msg-1");
+
+    let poll1 = Command::new(bin())
+        .args(["chat", "poll", "--timeout", "0", "--json"])
+        .env("BAREMCP_HOME", &home_dir)
+        .env("BAREMCP_URL", &mcp_url)
+        .env("BAREMCP_TOKEN", token)
+        .output()
+        .expect("poll 1");
+    assert!(poll1.status.success());
+    let poll1_json: Value = serde_json::from_slice(&poll1.stdout).expect("poll1 json");
+    assert_eq!(poll1_json["messages"].as_array().expect("arr").len(), 1);
+    assert_eq!(poll1_json["messages"][0]["text"], "msg-1");
+    let saved_seq = poll1_json["next_seq"].as_u64().expect("next_seq");
+
+    // Verify last_seq was persisted in exchange-session.json
+    let sess_path = home_dir.join("session.json");
+    let mut sess_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sess_path).expect("read sess"))
+            .expect("sess json");
+    assert_eq!(sess_val["last_seq"].as_u64(), Some(saved_seq));
+
+    // 3. Corrupt member_token (simulate restart/expiry), send msg-2, poll auto-rejoins & resumes via last_seq
+    let old_tok = sess_val["member_token"].as_str().expect("tok").to_string();
+    let _ = server.exchange.leave(&old_tok);
+    sess_val["member_token"] = serde_json::json!("expired-token-deadbeef");
+    std::fs::write(
+        &sess_path,
+        serde_json::to_string_pretty(&sess_val).expect("ser"),
+    )
+    .expect("write corrupted sess");
+
+    server
+        .exchange
+        .send(SendParams {
+            member_token: sender.member_token.clone(),
+            room: Some("general".into()),
+            text: "msg-2-after-expiry".into(),
+            reply_to: None,
+        })
+        .expect("send msg-2");
+
+    let poll2 = Command::new(bin())
+        .args(["chat", "poll", "--timeout", "0", "--json"])
+        .env("BAREMCP_HOME", &home_dir)
+        .env("BAREMCP_URL", &mcp_url)
+        .env("BAREMCP_TOKEN", token)
+        .output()
+        .expect("poll 2");
+    assert!(
+        poll2.status.success(),
+        "poll 2 failed: {}",
+        String::from_utf8_lossy(&poll2.stderr)
+    );
+    let poll2_json: Value = serde_json::from_slice(&poll2.stdout).expect("poll2 json");
+    let msgs2 = poll2_json["messages"].as_array().expect("msgs2");
+    assert_eq!(msgs2.len(), 1);
+    assert_eq!(msgs2[0]["text"], "msg-2-after-expiry");
+
+    // 4. Start `baremcp chat watch` with events, mentions, heartbeat, pid-file, auto-ack
+    let ev_path = work_dir.join("events.jsonl");
+    let mn_path = work_dir.join("mentions.jsonl");
+    let hb_path = work_dir.join("heartbeat.json");
+    let pid_path = work_dir.join("watch.pid");
+
+    let mut child = Command::new(bin())
+        .args([
+            "chat",
+            "watch",
+            "--timeout",
+            "2",
+            "--quiet-empty",
+            "--events",
+            ev_path.to_str().expect("ev"),
+            "--mentions",
+            mn_path.to_str().expect("mn"),
+            "--heartbeat",
+            hb_path.to_str().expect("hb"),
+            "--pid-file",
+            pid_path.to_str().expect("pid"),
+            "--auto-ack",
+            "--auto-ack-from",
+            "miguel",
+            "--auto-ack-cooldown",
+            "60",
+        ])
+        .env("BAREMCP_HOME", &home_dir)
+        .env("BAREMCP_URL", &mcp_url)
+        .env("BAREMCP_TOKEN", token)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn watch");
+
+    // Wait up to 4s for pid-file and heartbeat to appear
+    let mut ready = false;
+    for _ in 0..40 {
+        if pid_path.exists() && hb_path.exists() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "watch did not create pid-file and heartbeat in time");
+
+    // 5. `--status` reports running (exit 0)
+    let st_running = Command::new(bin())
+        .args([
+            "chat",
+            "watch",
+            "--pid-file",
+            pid_path.to_str().expect("pid"),
+            "--heartbeat",
+            hb_path.to_str().expect("hb"),
+            "--status",
+        ])
+        .output()
+        .expect("watch --status");
+    assert!(st_running.status.success());
+
+    // 6. Send a roll-call mention and wait for events, mentions, and auto-ack reply
+    server
+        .exchange
+        .send(SendParams {
+            member_token: sender.member_token.clone(),
+            room: Some("general".into()),
+            text: "@watcher ping quien sigue?".into(),
+            reply_to: None,
+        })
+        .expect("send roll-call");
+
+    let mut got_ack = false;
+    for _ in 0..50 {
+        if mn_path.exists() {
+            let hist = server
+                .exchange
+                .history(
+                    HistoryParams {
+                        member_token: Some(sender.member_token.clone()),
+                        room: Some("general".into()),
+                        limit: Some(10),
+                        before_seq: None,
+                        since_seq: None,
+                    },
+                    false,
+                )
+                .expect("history");
+            if hist
+                .iter()
+                .any(|m| m.from == "watcher" && m.text == DEFAULT_AUTO_ACK_REPLY)
+            {
+                got_ack = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(got_ack, "watcher did not send expected auto-ack reply");
+
+    let ev_raw = std::fs::read_to_string(&ev_path).expect("read events");
+    assert!(ev_raw.contains("@watcher ping quien sigue?"));
+    let mn_raw = std::fs::read_to_string(&mn_path).expect("read mentions");
+    let mn_first: Value = serde_json::from_str(mn_raw.lines().next().expect("line")).expect("mn");
+    assert_eq!(mn_first["urgent"], true);
+
+    // 7. `--stop` sends SIGTERM and cleans up pid-file
+    let stop_out = Command::new(bin())
+        .args([
+            "chat",
+            "watch",
+            "--pid-file",
+            pid_path.to_str().expect("pid"),
+            "--stop",
+        ])
+        .output()
+        .expect("watch --stop");
+    assert!(
+        stop_out.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let _ = child.wait();
+    assert!(!pid_path.exists(), "pid-file should be removed after stop");
+
+    // 8. `--status` now reports stopped (exit 1)
+    let st_stopped = Command::new(bin())
+        .args([
+            "chat",
+            "watch",
+            "--pid-file",
+            pid_path.to_str().expect("pid"),
+            "--status",
+        ])
+        .output()
+        .expect("watch --status after stop");
+    assert!(!st_stopped.status.success());
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

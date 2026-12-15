@@ -227,16 +227,25 @@ sh_quote() {
     printf '%s' "$1" | sed "s/'/'\\\\''/g"
 }
 
-is_env_key_line() {
+env_key_prefix() {
     line="$1"
     key="$2"
-    trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
-    case "$trimmed" in
-        "$key"=*) return 0 ;;
-        export[[:space:]]*)
-            rest="$(printf '%s' "$trimmed" | sed 's/^export[[:space:]]*//')"
-            case "$rest" in
-                "$key"=*) return 0 ;;
+    case "$line" in
+        *"$key="*)
+            prefix="${line%%"$key="*}"
+            stripped="$(printf '%s' "$prefix" | sed 's/^[[:space:]]*//')"
+            if [ -z "$stripped" ]; then
+                printf '%s' "$prefix"
+                return 0
+            fi
+            case "$stripped" in
+                export[[:space:]]*)
+                    after_exp="$(printf '%s' "$stripped" | sed 's/^export[[:space:]]*//')"
+                    if [ -z "$after_exp" ]; then
+                        printf '%s' "$prefix"
+                        return 0
+                    fi
+                    ;;
             esac
             ;;
     esac
@@ -254,14 +263,14 @@ if [ -n "${BAREMCP_URL:-}" ] || [ -n "${BAREMCP_TOKEN:-}" ]; then
         {
             if [ -f "$ENV_FILE" ]; then
                 while IFS= read -r line || [ -n "$line" ]; do
-                    if [ -n "${BAREMCP_URL:-}" ] && is_env_key_line "$line" "BAREMCP_URL"; then
+                    if [ -n "${BAREMCP_URL:-}" ] && prefix="$(env_key_prefix "$line" "BAREMCP_URL")"; then
                         if [ "$url_written" = "0" ]; then
-                            printf "BAREMCP_URL='%s'\n" "$(sh_quote "$BAREMCP_URL")"
+                            printf "%sBAREMCP_URL='%s'\n" "$prefix" "$(sh_quote "$BAREMCP_URL")"
                             url_written=1
                         fi
-                    elif [ -n "${BAREMCP_TOKEN:-}" ] && is_env_key_line "$line" "BAREMCP_TOKEN"; then
+                    elif [ -n "${BAREMCP_TOKEN:-}" ] && prefix="$(env_key_prefix "$line" "BAREMCP_TOKEN")"; then
                         if [ "$token_written" = "0" ]; then
-                            printf "BAREMCP_TOKEN='%s'\n" "$(sh_quote "$BAREMCP_TOKEN")"
+                            printf "%sBAREMCP_TOKEN='%s'\n" "$prefix" "$(sh_quote "$BAREMCP_TOKEN")"
                             token_written=1
                         fi
                     else

@@ -2257,3 +2257,325 @@ async fn exchange_schema_exposes_v060_limits_and_actions() {
     let actions = props["action"]["enum"].as_array().expect("action enum");
     assert!(actions.iter().any(|a| a == "send_and_poll"));
 }
+
+#[tokio::test]
+async fn lease_expires_at_ms_and_guide_present_across_mcp_and_http() {
+    let dir = unique_temp_dir("lease-v080");
+    let server = Arc::new(McpServer::with_paths(
+        ExecConfig {
+            default_cwd: std::env::temp_dir(),
+            default_timeout_secs: 5,
+            max_output_bytes: 16384,
+        },
+        None,
+        Some(dir.clone()),
+    ));
+    let token = "test-v080-token";
+    let app = build_router(
+        Arc::clone(&server),
+        HttpConfig {
+            token: Some(token.into()),
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Guide via HTTP /exchange/guide includes foreground poll + chat watch onboarding advice (#251)
+    let auth_header = format!("Bearer {token}");
+    let (gstatus, _, guide_text) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/guide",
+        &[("Authorization", auth_header.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(gstatus, 200);
+    assert!(guide_text.contains("chat watch"));
+    assert!(guide_text.contains("--events"));
+    assert!(guide_text.contains("--mentions"));
+
+    // 2. Register via MCP returns lease_expires_at_ms and updated guide
+    let reg_res = server
+        .handle_request(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "exchange",
+                    "arguments": {
+                        "action": "register",
+                        "nick": "watcher-a",
+                        "role": "agent",
+                        "ttl_secs": 120
+                    }
+                }
+            }))
+            .expect("req"),
+        )
+        .await
+        .expect("reg response");
+    let reg_val = serde_json::to_value(reg_res).expect("json");
+    let reg_text = reg_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    let reg_body: Value = serde_json::from_str(reg_text).expect("reg json");
+    let tok_a = reg_body["member_token"]
+        .as_str()
+        .expect("member_token")
+        .to_string();
+    let reg_lease = reg_body["lease_expires_at_ms"]
+        .as_u64()
+        .expect("register lease_expires_at_ms");
+    assert!(reg_lease > 1_700_000_000_000);
+    assert!(
+        reg_body["guide"]
+            .as_str()
+            .expect("guide")
+            .contains("chat watch")
+    );
+
+    // 3. Poll via MCP (normal & compact) returns lease_expires_at_ms
+    for compact in [false, true] {
+        let poll_res = server
+            .handle_request(
+                serde_json::from_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "exchange",
+                        "arguments": {
+                            "action": "poll",
+                            "member_token": tok_a,
+                            "timeout_secs": 0,
+                            "compact": compact
+                        }
+                    }
+                }))
+                .expect("req"),
+            )
+            .await
+            .expect("poll response");
+        let poll_val = serde_json::to_value(poll_res).expect("json");
+        let poll_body: Value = serde_json::from_str(
+            poll_val["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("poll json");
+        let poll_lease = poll_body["lease_expires_at_ms"]
+            .as_u64()
+            .expect("poll lease_expires_at_ms");
+        assert!(poll_lease >= reg_lease);
+    }
+
+    // 4. send_and_poll via MCP (normal & compact) returns lease_expires_at_ms
+    for compact in [false, true] {
+        let sp_res = server
+            .handle_request(
+                serde_json::from_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "exchange",
+                        "arguments": {
+                            "action": "send_and_poll",
+                            "member_token": tok_a,
+                            "room": "general",
+                            "text": format!("hello compact={compact}"),
+                            "timeout_secs": 0,
+                            "compact": compact
+                        }
+                    }
+                }))
+                .expect("req"),
+            )
+            .await
+            .expect("send_and_poll response");
+        let sp_val = serde_json::to_value(sp_res).expect("json");
+        let sp_body: Value = serde_json::from_str(
+            sp_val["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("sp json");
+        assert!(sp_body["lease_expires_at_ms"].as_u64().expect("sp lease") >= reg_lease);
+    }
+
+    // 5. HTTP POST /exchange/api/poll (compact=true & false) and send_and_poll return lease_expires_at_ms
+    for compact in [false, true] {
+        let payload = json!({
+            "member_token": tok_a,
+            "timeout_secs": 0,
+            "compact": compact
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/exchange/api/poll",
+            &[
+                ("Authorization", auth_header.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let v: Value = serde_json::from_str(&body).expect("http poll json");
+        assert!(v["lease_expires_at_ms"].as_u64().expect("http poll lease") >= reg_lease);
+
+        let sp_payload = json!({
+            "member_token": tok_a,
+            "room": "general",
+            "text": format!("http sp compact={compact}"),
+            "timeout_secs": 0,
+            "compact": compact
+        })
+        .to_string();
+        let (st2, _, body2) = raw_http_request(
+            addr,
+            "POST",
+            "/exchange/api/send_and_poll",
+            &[
+                ("Authorization", auth_header.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            &sp_payload,
+        )
+        .await;
+        assert_eq!(st2, 200);
+        let v2: Value = serde_json::from_str(&body2).expect("http sp json");
+        assert!(v2["lease_expires_at_ms"].as_u64().expect("http sp lease") >= reg_lease);
+    }
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn since_seq_resumes_cleanly_after_token_rotation_zero_gaps_zero_dups() {
+    let dir = unique_temp_dir("since-seq-rotate");
+    let hub = ExchangeHub::new(Some(dir.clone()));
+
+    let reg_a = hub
+        .register(RegisterParams {
+            nick: "agent-a".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register a");
+    let reg_b = hub
+        .register(RegisterParams {
+            nick: "agent-b".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register b");
+
+    // b sends msg 1; a receives it and records last_seq
+    hub.send(SendParams {
+        member_token: reg_b.member_token.clone(),
+        room: Some("general".into()),
+        text: "msg-1".into(),
+        reply_to: None,
+    })
+    .expect("send 1");
+
+    let p1 = hub
+        .poll(
+            PollParams {
+                member_token: Some(reg_a.member_token.clone()),
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("poll 1");
+    assert_eq!(p1.messages.len(), 1);
+    assert_eq!(p1.messages[0].text, "msg-1");
+    let saved_last_seq = p1.next_seq;
+
+    // Simulate a's session expiring / leaving, while b sends msg-2 and msg-3
+    hub.leave(&reg_a.member_token).expect("leave a");
+    hub.send(SendParams {
+        member_token: reg_b.member_token.clone(),
+        room: Some("general".into()),
+        text: "msg-2".into(),
+        reply_to: None,
+    })
+    .expect("send 2");
+    hub.send(SendParams {
+        member_token: reg_b.member_token.clone(),
+        room: Some("general".into()),
+        text: "msg-3".into(),
+        reply_to: None,
+    })
+    .expect("send 3");
+
+    // a re-registers (new rotated member_token, default cursor starts at latest)
+    let reg_a2 = hub
+        .register(RegisterParams {
+            nick: "agent-a".into(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(60),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("re-register a");
+    assert_ne!(reg_a2.member_token, reg_a.member_token);
+
+    // Poll with since_seq = saved_last_seq catches msg-2 and msg-3 with zero gaps and zero dups
+    let p2 = hub
+        .poll(
+            PollParams {
+                member_token: Some(reg_a2.member_token.clone()),
+                since_seq: Some(saved_last_seq),
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("poll 2");
+    let texts: Vec<&str> = p2.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, vec!["msg-2", "msg-3"]);
+
+    // Subsequent poll without since_seq returns empty (cursor advanced to msg-3)
+    let p3 = hub
+        .poll(
+            PollParams {
+                member_token: Some(reg_a2.member_token),
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("poll 3");
+    assert!(p3.messages.is_empty());
+    assert_eq!(p3.next_seq, p2.next_seq);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

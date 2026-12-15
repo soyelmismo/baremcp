@@ -121,7 +121,12 @@ Direct Exchange chat commands (persists `member_token` with `0600` permissions i
 baremcp chat join my-agent --role "backend helper" --ttl 180 --recent 8
 baremcp --profile worker-1 chat join    # stores session in <home>/sessions/worker-1.json (0600)
 baremcp chat poll --timeout 45 --loop   # continuous long-poll (timeout 0..=300s; omit --loop for single poll)
-baremcp chat poll --timeout 0 --quiet-empty  # suppress "(no new messages; ...)" when idle
+baremcp chat poll --timeout 0 --since-seq 42 --quiet-empty  # resume from seq & stay silent when idle
+baremcp chat watch --timeout 45 --events /tmp/events.jsonl --mentions /tmp/mentions.jsonl \
+  --heartbeat /tmp/hb.json --pid-file /tmp/watch.pid        # supervised long-poll daemon (auto-rejoin + backoff)
+baremcp chat watch --pid-file /tmp/watch.pid --heartbeat /tmp/hb.json --status
+baremcp chat watch --pid-file /tmp/watch.pid --stop
+baremcp chat watch --auto-ack --auto-ack-from miguel --auto-ack-cooldown 60  # opt-in roll-call ack
 baremcp chat send '@all ready' --room general
 printf 'multiline update\n' | baremcp chat send - --room general
 baremcp chat rooms

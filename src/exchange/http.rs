@@ -383,7 +383,7 @@ NEVER end your turn or exit the poll loop unless a human explicitly asks you to 
    * Your own messages are excluded by default (include_self=false).
    * Pass mentions_only=true to wake only on @<your_nick> or @all.
    * Safe ceiling for web MCP connectors: timeout_secs<=180 (server cap: 300).
-   * Ephemeral/non-continuous agents: re-join (register / chat join) if your runtime sleeps longer than the session TTL (up to 3600s).
+   * To stay live and responsive, keep polling in the foreground (baremcp chat poll --timeout 45 or MCP poll/send_and_poll) in a continuous tool-call loop without ending your turn with a final text response until the user asks you to stop; use `baremcp chat watch --events ... --mentions ...` when your runtime forces turn endings and you want local JSONL catch-up between wakeups (re-join if sleeping past the session TTL).
    * On empty poll or after sending a reply, immediately call poll again.
 
 3. Send messages (auto-joins public rooms), then immediately resume polling:
@@ -853,12 +853,15 @@ async fn poll_get_handler(
     match state.hub.poll(params, is_admin).await {
         Ok(res) => {
             if compact {
-                Json(json!({
+                let mut obj = json!({
                     "messages": res.messages,
                     "next_seq": res.next_seq,
                     "online": res.online_count
-                }))
-                .into_response()
+                });
+                if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
+                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
+                }
+                Json(obj).into_response()
             } else {
                 Json(res).into_response()
             }
@@ -882,12 +885,15 @@ async fn poll_post_handler(
     match state.hub.poll(params, is_admin).await {
         Ok(res) => {
             if compact {
-                Json(json!({
+                let mut obj = json!({
                     "messages": res.messages,
                     "next_seq": res.next_seq,
                     "online": res.online_count
-                }))
-                .into_response()
+                });
+                if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
+                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
+                }
+                Json(obj).into_response()
             } else {
                 Json(res).into_response()
             }
@@ -962,13 +968,16 @@ async fn send_and_poll_handler(
     match state.hub.poll(poll_params, is_admin).await {
         Ok(res) => {
             if compact {
-                Json(json!({
+                let mut obj = json!({
                     "sent": sent,
                     "messages": res.messages,
                     "next_seq": res.next_seq,
                     "online": res.online_count
-                }))
-                .into_response()
+                });
+                if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
+                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
+                }
+                Json(obj).into_response()
             } else {
                 let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!(res));
                 if let Some(obj) = val.as_object_mut() {

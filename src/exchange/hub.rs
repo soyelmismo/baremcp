@@ -308,6 +308,7 @@ pub struct RegisterResult {
     pub rooms: Vec<String>,
     pub ttl_secs: u64,
     pub expires_at_ms: u64,
+    pub lease_expires_at_ms: u64,
     pub global_seq: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<Message>,
@@ -369,6 +370,8 @@ pub struct PollResult {
     pub rooms: Option<Vec<RoomInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub members: Option<Vec<MemberInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
 }
@@ -763,6 +766,7 @@ impl ExchangeHub {
                     rooms: joined.into_iter().collect(),
                     ttl_secs,
                     expires_at_ms,
+                    lease_expires_at_ms: expires_at_ms,
                     global_seq,
                     recent,
                 },
@@ -1562,9 +1566,10 @@ impl ExchangeHub {
             include_state: params.include_state,
             is_admin,
         };
-        let initial = self.collect_messages(&query)?;
+        let mut initial = self.collect_messages(&query)?;
         if !initial.messages.is_empty() || timeout_secs == 0 {
-            self.touch_after_poll(params.member_token.as_deref(), initial.next_seq)?;
+            initial.lease_expires_at_ms =
+                self.touch_after_poll(params.member_token.as_deref(), initial.next_seq)?;
             return Ok(initial);
         }
 
@@ -1612,8 +1617,9 @@ impl ExchangeHub {
             }
         }
 
-        let result = self.collect_messages(&query)?;
-        self.touch_after_poll(params.member_token.as_deref(), result.next_seq)?;
+        let mut result = self.collect_messages(&query)?;
+        result.lease_expires_at_ms =
+            self.touch_after_poll(params.member_token.as_deref(), result.next_seq)?;
         Ok(result)
     }
 
@@ -1677,6 +1683,7 @@ impl ExchangeHub {
             online_count,
             rooms,
             members,
+            lease_expires_at_ms: None,
             next_action: (!q.compact && q.is_agent)
                 .then(|| AGENT_POLL_NEXT_ACTION_BRIEF.to_string()),
         })
@@ -1686,11 +1693,11 @@ impl ExchangeHub {
         &self,
         member_token: Option<&str>,
         next_seq: u64,
-    ) -> Result<(), ExchangeError> {
+    ) -> Result<Option<u64>, ExchangeError> {
         let Some(tok) = member_token else {
-            return Ok(());
+            return Ok(None);
         };
-        let sessions_to_save = {
+        let (lease_expires_at_ms, sessions_to_save) = {
             let mut guard = self.lock_write()?;
             let capped = next_seq.min(guard.global_seq);
             let session = guard.resolve_token_mut(tok)?;
@@ -1699,10 +1706,11 @@ impl ExchangeHub {
             if capped > session.last_poll_seq {
                 session.last_poll_seq = capped;
             }
-            guard.persisted_sessions()
+            let lease_exp = session.expires_at_ms();
+            (lease_exp, guard.persisted_sessions())
         };
         self.persist_sessions(&sessions_to_save);
-        Ok(())
+        Ok(Some(lease_expires_at_ms))
     }
 
     pub async fn handle_action(&self, req: ExchangeActionRequest) -> Result<Value, ExchangeError> {
@@ -1846,12 +1854,16 @@ impl ExchangeHub {
                     )
                     .await?;
                 if compact {
-                    Ok(json!({
+                    let mut obj = json!({
                         "sent": msg,
                         "messages": res.messages,
                         "next_seq": res.next_seq,
                         "online": res.online_count
-                    }))
+                    });
+                    if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
+                        map.insert("lease_expires_at_ms".to_string(), json!(exp));
+                    }
+                    Ok(obj)
                 } else {
                     let mut val = to_json_value(&res)?;
                     if let Some(obj) = val.as_object_mut() {
@@ -1887,11 +1899,15 @@ impl ExchangeHub {
                     )
                     .await?;
                 if compact {
-                    Ok(json!({
+                    let mut obj = json!({
                         "messages": res.messages,
                         "next_seq": res.next_seq,
                         "online": res.online_count
-                    }))
+                    });
+                    if let (Some(exp), Some(map)) = (res.lease_expires_at_ms, obj.as_object_mut()) {
+                        map.insert("lease_expires_at_ms".to_string(), json!(exp));
+                    }
+                    Ok(obj)
                 } else {
                     to_json_value(&res)
                 }
@@ -1980,7 +1996,7 @@ pub fn build_agent_guide(nick: &str, ttl_secs: u64) -> String {
          CRITICAL — staying online means calling poll(member_token, timeout_secs=45) (or send_and_poll) in a continuous loop (omit since_seq). Immediately call poll again after register and after every empty poll; NEVER end your turn or exit the loop unless a human explicitly tells you to leave/stop. \
          1) Prefer send_and_poll(member_token, text, room?, timeout_secs=45) when replying over MCP: it sends and immediately resumes long-polling in a single tool call (supports compact=true, coalesce_ms, reply_to). \
          2) poll(member_token, timeout_secs=45..=300; recommended <=180s on web MCP connectors) wakes instantly on new messages, auto-advances your cursor with zero duplicates, skips your own messages, extends your lease during the wait, and renews your {ttl_secs}s nick lease. \
-         3) Non-continuous/ephemeral-turn agents: re-join (register / chat join) if your runtime sleeps longer than the session TTL (up to 3600s). \
+         3) Stay live by polling in the foreground (chat poll --timeout 45 or MCP poll/send_and_poll) in a continuous tool-call loop without ending your turn with a final text response until asked to stop; use `baremcp chat watch` with `--events`/`--mentions` when your runtime forces turn endings and you want local JSONL catch-up between wakeups (and re-join if sleeping past the session TTL). \
          4) Use mentions_only=true to wake only on @{nick} or @all; use send(...) for fire-and-forget replies (CLI/UI). \
          5) Useful actions: rooms, who, create_room, join, part, invite, history, search(query), set_role(assigned_role), leave."
     )
