@@ -67,6 +67,7 @@ struct MemberSession {
     active_polls: usize,
     active_tool_calls: usize,
     active_tools: Vec<String>,
+    client_key: Option<String>,
     pending_notices: VecDeque<Message>,
 }
 
@@ -667,6 +668,7 @@ impl ExchangeHub {
                     active_polls: 0,
                     active_tool_calls: 0,
                     active_tools: Vec::new(),
+                    client_key: None,
                     pending_notices: VecDeque::new(),
                 },
             );
@@ -820,6 +822,7 @@ impl ExchangeHub {
                 prior_active_polls,
                 prior_active_tool_calls,
                 prior_active_tools,
+                prior_client_key,
                 prior_pending_notices,
             ) = if let Some(existing) = guard.members.get(&nick) {
                 let provided = params.member_token.as_deref();
@@ -846,6 +849,7 @@ impl ExchangeHub {
                     existing.active_polls,
                     existing.active_tool_calls,
                     existing.active_tools.clone(),
+                    existing.client_key.clone(),
                     existing.pending_notices.clone(),
                 )
             } else {
@@ -856,7 +860,7 @@ impl ExchangeHub {
                 }
                 let tok = Uuid::new_v4().simple().to_string();
                 let hash = hash_member_token(&tok);
-                (tok, hash, None, 0, 0, 0, Vec::new(), VecDeque::new())
+                (tok, hash, None, 0, 0, 0, Vec::new(), None, VecDeque::new())
             };
 
             let mut profiles_changed = false;
@@ -918,6 +922,7 @@ impl ExchangeHub {
                 active_polls: prior_active_polls,
                 active_tool_calls: prior_active_tool_calls,
                 active_tools: prior_active_tools,
+                client_key: prior_client_key,
                 pending_notices: prior_pending_notices,
             };
             let expires_at_ms = session.expires_at_ms();
@@ -2924,25 +2929,46 @@ impl Drop for PollLeaseGuard<'_> {
 
 impl ExchangeHub {
     pub fn bind_mcp_session_by_token(&self, mcp_session_id: &str, member_token: &str) {
-        if mcp_session_id.trim().is_empty() || member_token.trim().is_empty() {
+        self.bind_mcp_caller_by_token(Some(mcp_session_id), None, member_token);
+    }
+
+    pub fn bind_mcp_caller_by_token(
+        &self,
+        mcp_session_id: Option<&str>,
+        client_key: Option<&str>,
+        member_token: &str,
+    ) {
+        if member_token.trim().is_empty() {
             return;
         }
-        let sid_hash = hash_member_token(mcp_session_id);
+        let clean_sid = mcp_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_ck = client_key.map(str::trim).filter(|s| !s.is_empty());
+        if clean_sid.is_none() && clean_ck.is_none() {
+            return;
+        }
         let tok_hash = hash_member_token(member_token);
         if let Ok(mut guard) = self.state.write() {
             guard.prune_expired(now_ms());
             let Some(nick) = guard.token_to_nick.get(&tok_hash).cloned() else {
                 return;
             };
-            guard
-                .mcp_session_to_nick
-                .retain(|k, n| n != &nick || k == &sid_hash);
-            if guard.mcp_session_to_nick.len() >= 1024
-                && !guard.mcp_session_to_nick.contains_key(&sid_hash)
-            {
-                let _ = guard.mcp_session_to_nick.pop_first();
+            if let Some(sid) = clean_sid {
+                let sid_hash = hash_member_token(sid);
+                guard
+                    .mcp_session_to_nick
+                    .retain(|k, n| n != &nick || k == &sid_hash);
+                if guard.mcp_session_to_nick.len() >= 1024
+                    && !guard.mcp_session_to_nick.contains_key(&sid_hash)
+                {
+                    let _ = guard.mcp_session_to_nick.pop_first();
+                }
+                guard.mcp_session_to_nick.insert(sid_hash, nick.clone());
             }
-            guard.mcp_session_to_nick.insert(sid_hash, nick);
+            if let Some(ck) = clean_ck
+                && let Some(session) = guard.members.get_mut(&nick)
+            {
+                session.client_key = Some(ck.to_string());
+            }
         }
     }
 
@@ -2961,15 +2987,57 @@ impl ExchangeHub {
         mcp_session_id: &str,
         tool_name: &str,
     ) -> Option<WorkLeaseGuard<'a>> {
-        if mcp_session_id.trim().is_empty() {
+        self.begin_mcp_tool_call_with_context(Some(mcp_session_id), None, tool_name)
+    }
+
+    pub fn begin_mcp_tool_call_with_context<'a>(
+        &'a self,
+        mcp_session_id: Option<&str>,
+        client_key: Option<&str>,
+        tool_name: &str,
+    ) -> Option<WorkLeaseGuard<'a>> {
+        let clean_sid = mcp_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_ck = client_key.map(str::trim).filter(|s| !s.is_empty());
+        if clean_sid.is_none() && clean_ck.is_none() {
             return None;
         }
-        let sid_hash = hash_member_token(mcp_session_id);
         let now = now_ms();
         let (token_hash, emit_activity_role) = {
             let mut guard = self.state.write().ok()?;
-            let nick = guard.mcp_session_to_nick.get(&sid_hash)?.clone();
-            let session = guard.members.get_mut(&nick)?;
+            guard.prune_expired(now);
+            let matched_nick = clean_sid
+                .and_then(|sid| {
+                    let sid_hash = hash_member_token(sid);
+                    guard.mcp_session_to_nick.get(&sid_hash).cloned()
+                })
+                .filter(|nick| guard.members.contains_key(nick))
+                .or_else(|| {
+                    let ck = clean_ck?;
+                    let matching: Vec<(&String, &MemberSession)> = guard
+                        .members
+                        .iter()
+                        .filter(|(_, m)| {
+                            m.role == Role::Agent
+                                && !m.is_expired(now)
+                                && m.client_key.as_deref() == Some(ck)
+                        })
+                        .collect();
+                    if matching.len() == 1 {
+                        return matching.first().map(|(nick, _)| (*nick).clone());
+                    }
+                    if matching.len() > 1 {
+                        let non_polling: Vec<&String> = matching
+                            .iter()
+                            .filter(|(_, m)| m.active_polls == 0)
+                            .map(|(nick, _)| *nick)
+                            .collect();
+                        if non_polling.len() == 1 {
+                            return non_polling.first().map(|nick| (*nick).clone());
+                        }
+                    }
+                    None
+                })?;
+            let session = guard.members.get_mut(&matched_nick)?;
             let was_idle = session.active_tool_calls == 0;
             session.active_tool_calls = session.active_tool_calls.saturating_add(1);
             session.active_tools.push(tool_name.to_string());

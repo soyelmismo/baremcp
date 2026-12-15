@@ -4519,3 +4519,138 @@ async fn mcp_tool_call_rename_room_accepts_new_name_end_to_end() {
     assert!(rooms.iter().any(|r| r.name == "new-chan"));
     assert!(!rooms.iter().any(|r| r.name == "old-chan"));
 }
+
+#[tokio::test]
+async fn client_key_fallback_tracks_working_across_rotated_mcp_sessions_without_ambiguity() {
+    use baremcp::exchange::MemberActivity;
+
+    let hub = Arc::new(ExchangeHub::new(None));
+    let ck = "ci:gemini-connector/1.0|ua:google-mcp";
+
+    let gem_a = hub
+        .register(RegisterParams {
+            nick: "gem-a".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register gem-a");
+    let codex = hub
+        .register(RegisterParams {
+            nick: "codex-a".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register codex-a");
+
+    // Bind both agents with distinct client keys on their initial MCP sessions.
+    hub.bind_mcp_caller_by_token(Some("sid-gem-1"), Some(ck), &gem_a.member_token);
+    hub.bind_mcp_caller_by_token(
+        Some("sid-codex-1"),
+        Some("ci:codex/1.0|ua:codex-cli"),
+        &codex.member_token,
+    );
+
+    // Gemini rotates to a brand new MCP session ID for an exec call:
+    // client_key matches uniquely -> gem-a becomes working, codex-a stays idle.
+    {
+        let _guard = hub
+            .begin_mcp_tool_call_with_context(Some("sid-gem-rotated-2"), Some(ck), "exec")
+            .expect("single agent with matching client_key should acquire work guard");
+        let members = hub.who(None).expect("who");
+        let a_info = members.iter().find(|m| m.nick == "gem-a").expect("gem-a");
+        let c_info = members
+            .iter()
+            .find(|m| m.nick == "codex-a")
+            .expect("codex-a");
+        assert_eq!(a_info.activity, MemberActivity::Working);
+        assert_eq!(a_info.active_tool.as_deref(), Some("exec"));
+        assert_eq!(c_info.activity, MemberActivity::Idle);
+    }
+
+    // Now register a second Gemini agent sharing the exact same client_key.
+    let gem_b = hub
+        .register(RegisterParams {
+            nick: "gem-b".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: Some(300),
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register gem-b");
+    hub.bind_mcp_caller_by_token(Some("sid-gemb-1"), Some(ck), &gem_b.member_token);
+
+    // When BOTH gem-a and gem-b are idle (active_polls == 0), a rotated session is
+    // ambiguous and MUST NOT guess (zero placebo).
+    assert!(
+        hub.begin_mcp_tool_call_with_context(Some("sid-gem-rotated-3"), Some(ck), "mcp")
+            .is_none(),
+        "ambiguous multi-agent client_key must not guess"
+    );
+
+    // Start a live poll on gem-a so only gem-b is non-polling (active_polls == 0).
+    let hub_poll = Arc::clone(&hub);
+    let tok_a = gem_a.member_token.clone();
+    let poll_task = tokio::spawn(async move {
+        hub_poll
+            .poll(
+                PollParams {
+                    member_token: Some(tok_a),
+                    rooms: vec![],
+                    all_rooms: false,
+                    since_seq: None,
+                    timeout_secs: Some(5),
+                    mentions_only: false,
+                    include_self: false,
+                    include_state: false,
+                    wake_on_state: false,
+                    compact: false,
+                    coalesce_ms: 0,
+                    limit: Some(10),
+                },
+                false,
+            )
+            .await
+    });
+
+    // Wait briefly until gem-a enters listening.
+    for _ in 0..40 {
+        let members = hub.who(None).expect("who");
+        if members
+            .iter()
+            .find(|m| m.nick == "gem-a")
+            .is_some_and(|m| m.activity == MemberActivity::Listening)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Now gem-a is listening and only gem-b is non-polling -> unambiguous match to gem-b!
+    {
+        let _guard = hub
+            .begin_mcp_tool_call_with_context(Some("sid-gem-rotated-4"), Some(ck), "mcp")
+            .expect("sole non-polling agent with matching client_key should acquire guard");
+        let members = hub.who(None).expect("who");
+        let a_info = members.iter().find(|m| m.nick == "gem-a").expect("gem-a");
+        let b_info = members.iter().find(|m| m.nick == "gem-b").expect("gem-b");
+        assert_eq!(a_info.activity, MemberActivity::Listening);
+        assert_eq!(b_info.activity, MemberActivity::Working);
+        assert_eq!(b_info.active_tool.as_deref(), Some("mcp"));
+    }
+
+    hub.notify_shutdown();
+    let _ = poll_task.await;
+}

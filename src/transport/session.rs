@@ -45,7 +45,13 @@ fn hash_session_id(sid: &str) -> String {
     out
 }
 
-fn load_sessions_from_path(path: &Path) -> HashMap<String, u64> {
+#[derive(Debug, Clone)]
+struct SessionEntry {
+    last_seen_ms: u64,
+    client_key: Option<String>,
+}
+
+fn load_sessions_from_path(path: &Path) -> HashMap<String, SessionEntry> {
     let Ok(content) = fs::read_to_string(path) else {
         return HashMap::new();
     };
@@ -62,7 +68,18 @@ fn load_sessions_from_path(path: &Path) -> HashMap<String, u64> {
         valid.sort_by_key(|b| std::cmp::Reverse(b.1));
         valid.truncate(MAX_SESSIONS);
     }
-    valid.into_iter().collect()
+    valid
+        .into_iter()
+        .map(|(k, ts)| {
+            (
+                k,
+                SessionEntry {
+                    last_seen_ms: ts,
+                    client_key: None,
+                },
+            )
+        })
+        .collect()
 }
 
 fn write_sessions_atomic(path: &Path, snapshot: &HashMap<String, u64>) -> Result<(), String> {
@@ -124,7 +141,7 @@ fn write_sessions_atomic(path: &Path, snapshot: &HashMap<String, u64>) -> Result
 }
 
 pub struct SessionStore {
-    sessions: RwLock<HashMap<String, u64>>,
+    sessions: RwLock<HashMap<String, SessionEntry>>,
     store_path: Option<PathBuf>,
     persist_lock: Mutex<()>,
     last_persist_ms: AtomicU64,
@@ -185,8 +202,8 @@ impl SessionStore {
             let guard = self.sessions.read().await;
             guard
                 .iter()
-                .filter(|(_, ts)| now.saturating_sub(**ts) < SESSION_TTL_MS)
-                .map(|(k, v)| (k.clone(), *v))
+                .filter(|(_, entry)| now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS)
+                .map(|(k, entry)| (k.clone(), entry.last_seen_ms))
                 .collect::<HashMap<String, u64>>()
         };
         let _ = tokio::task::spawn_blocking(move || write_sessions_atomic(&path, &snapshot)).await;
@@ -194,32 +211,46 @@ impl SessionStore {
     }
 
     pub async fn insert_new(&self) -> Option<String> {
+        self.insert_new_with_client(None).await
+    }
+
+    pub async fn insert_new_with_client(&self, client_key: Option<String>) -> Option<String> {
         let sid = Uuid::new_v4().to_string();
         let hash = hash_session_id(&sid);
         let now = now_ms();
         {
             let mut sessions = self.sessions.write().await;
-            sessions.retain(|_, ts| now.saturating_sub(*ts) < SESSION_TTL_MS);
+            sessions.retain(|_, entry| now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS);
             if sessions.len() >= MAX_SESSIONS {
                 return None;
             }
-            sessions.insert(hash, now);
+            sessions.insert(
+                hash,
+                SessionEntry {
+                    last_seen_ms: now,
+                    client_key,
+                },
+            );
         }
         self.persist_latest().await;
         Some(sid)
     }
 
     pub async fn validate_and_touch(&self, sid: &str) -> bool {
+        self.validate_and_touch_with_client(sid).await.is_some()
+    }
+
+    pub async fn validate_and_touch_with_client(&self, sid: &str) -> Option<Option<String>> {
         let hash = hash_session_id(sid);
         let now = now_ms();
-        let mut valid = false;
+        let mut client_key: Option<Option<String>> = None;
         let mut expired = false;
         {
             let mut sessions = self.sessions.write().await;
-            if let Some(ts) = sessions.get_mut(&hash) {
-                if now.saturating_sub(*ts) < SESSION_TTL_MS {
-                    *ts = now;
-                    valid = true;
+            if let Some(entry) = sessions.get_mut(&hash) {
+                if now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS {
+                    entry.last_seen_ms = now;
+                    client_key = Some(entry.client_key.clone());
                 } else {
                     sessions.remove(&hash);
                     expired = true;
@@ -228,16 +259,16 @@ impl SessionStore {
         }
         if expired {
             self.persist_latest().await;
-            return false;
+            return None;
         }
-        if valid {
+        if let Some(ck) = client_key {
             let last = self.last_persist_ms.load(Ordering::Relaxed);
             if now.saturating_sub(last) >= PERSIST_THROTTLE_MS {
                 self.persist_latest().await;
             }
-            return true;
+            return Some(ck);
         }
-        false
+        None
     }
 
     pub async fn remove(&self, sid: &str) {
@@ -254,7 +285,7 @@ impl SessionStore {
             .read()
             .await
             .values()
-            .filter(|ts| now.saturating_sub(**ts) < SESSION_TTL_MS)
+            .filter(|entry| now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS)
             .count()
     }
 }

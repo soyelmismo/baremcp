@@ -11,7 +11,7 @@ use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
 
 use super::dispatch::{
-    DispatchBody, dispatch_payload_with_session, is_pure_initialize, parse_jsonrpc_payload,
+    DispatchBody, dispatch_payload_with_context, is_pure_initialize, parse_jsonrpc_payload,
 };
 pub use super::session::SessionStore;
 use super::session::is_allowed_origin;
@@ -295,26 +295,45 @@ async fn mcp_post_handler(
             .into_response();
     }
 
+    let user_agent = extract_user_agent(&headers);
+    let pure_init = is_pure_initialize(&payload);
+    let init_client_key = if pure_init {
+        let client_info = extract_initialize_client_info(&payload);
+        build_client_key(client_info.as_deref(), user_agent.as_deref())
+    } else {
+        None
+    };
+
     let incoming_sid = headers
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
     let mut validated_sid = false;
-    if !is_pure_initialize(&payload)
-        && let Some(ref sid) = incoming_sid
-    {
-        if !state.sessions.validate_and_touch(sid).await {
+    let mut session_client_key: Option<String> = None;
+    if !pure_init && let Some(ref sid) = incoming_sid {
+        let Some(ck) = state.sessions.validate_and_touch_with_client(sid).await else {
             return session_not_found_response();
-        }
+        };
+        session_client_key = ck;
         validated_sid = true;
     }
 
+    let effective_client_key = session_client_key
+        .or_else(|| init_client_key.clone())
+        .or_else(|| build_client_key(None, user_agent.as_deref()));
+
     let active_sid = validated_sid.then_some(incoming_sid.as_deref()).flatten();
-    let outcome = dispatch_payload_with_session(&state.server, payload, active_sid).await;
+    let outcome = dispatch_payload_with_context(
+        &state.server,
+        payload,
+        active_sid,
+        effective_client_key.as_deref(),
+    )
+    .await;
 
     let session_id = if outcome.init_succeeded {
-        let Some(sid) = state.sessions.insert_new().await else {
+        let Some(sid) = state.sessions.insert_new_with_client(init_client_key).await else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
@@ -346,4 +365,45 @@ async fn mcp_post_handler(
     }
 
     resp
+}
+
+fn extract_initialize_client_info(payload: &serde_json::Value) -> Option<String> {
+    let item = match payload {
+        serde_json::Value::Array(items) => items.first()?,
+        single => single,
+    };
+    let info = item.get("params")?.get("clientInfo")?;
+    let name = info.get("name").and_then(serde_json::Value::as_str)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let version = info
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let combined = if version.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}/{version}")
+    };
+    Some(combined.chars().take(128).collect())
+}
+
+fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(160).collect())
+}
+
+fn build_client_key(client_info: Option<&str>, user_agent: Option<&str>) -> Option<String> {
+    match (client_info, user_agent) {
+        (Some(ci), Some(ua)) => Some(format!("ci:{ci}|ua:{ua}")),
+        (Some(ci), None) => Some(format!("ci:{ci}")),
+        (None, Some(ua)) => Some(format!("ua:{ua}")),
+        (None, None) => None,
+    }
 }

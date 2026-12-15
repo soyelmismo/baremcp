@@ -59,6 +59,15 @@ pub async fn dispatch_payload_with_session(
     payload: Value,
     mcp_session_id: Option<&str>,
 ) -> DispatchOutcome {
+    dispatch_payload_with_context(server, payload, mcp_session_id, None).await
+}
+
+pub async fn dispatch_payload_with_context(
+    server: &McpServer,
+    payload: Value,
+    mcp_session_id: Option<&str>,
+    client_key: Option<&str>,
+) -> DispatchOutcome {
     match payload {
         Value::Array(items) => {
             if items.is_empty() {
@@ -89,7 +98,7 @@ pub async fn dispatch_payload_with_session(
                     Ok(req) => {
                         let is_init = req.method == "initialize";
                         if let Some(resp) = server
-                            .handle_request_with_session(req, mcp_session_id)
+                            .handle_request_with_context(req, mcp_session_id, client_key)
                             .await
                         {
                             if is_init && resp.result.is_some() && resp.error.is_none() {
@@ -120,7 +129,7 @@ pub async fn dispatch_payload_with_session(
             Ok(req) => {
                 let is_init = req.method == "initialize";
                 match server
-                    .handle_request_with_session(req, mcp_session_id)
+                    .handle_request_with_context(req, mcp_session_id, client_key)
                     .await
                 {
                     Some(resp) => {
