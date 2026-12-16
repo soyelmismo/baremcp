@@ -3463,6 +3463,14 @@ async fn dm_http_endpoints_and_ui_contract() {
         "ui.html must include renderMarkdown"
     );
     assert!(
+        ui_body.contains("md-table") && ui_body.contains("splitTableRow"),
+        "ui.html must support Markdown table rendering"
+    );
+    assert!(
+        ui_body.contains("formatEmphasisRecursive"),
+        "ui.html must support nested Markdown emphasis"
+    );
+    assert!(
         ui_body.contains("AudioContext"),
         "ui.html must include AudioContext"
     );

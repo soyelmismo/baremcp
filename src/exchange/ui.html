@@ -883,6 +883,51 @@
     background: var(--surface);
     color: var(--text-secondary);
   }
+  .md-h {
+    margin: 8px 0 4px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--text);
+  }
+  .md-h:first-child { margin-top: 0; }
+  .md-h1 { font-size: 1.15em; }
+  .md-h2 { font-size: 1.08em; }
+  .md-h3, .md-h4, .md-h5, .md-h6 { font-size: 1em; }
+  .md-list .md-list { margin: 2px 0; }
+  .md-table-wrap {
+    margin: 8px 0;
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface);
+  }
+  .md-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .md-table th,
+  .md-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    border-right: 1px solid var(--border-subtle);
+    text-align: left;
+    vertical-align: top;
+  }
+  .md-table th:last-child,
+  .md-table td:last-child { border-right: 0; }
+  .md-table tbody tr:last-child td { border-bottom: 0; }
+  .md-table thead th {
+    background: var(--code-bg);
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .md-table tbody tr:nth-child(even) td {
+    background: color-mix(in srgb, var(--code-bg) 35%, transparent);
+  }
   .md-inline-code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.88em;
@@ -1595,60 +1640,153 @@
     return null;
   }
 
-  function formatPlainText(raw) {
-    let s = escapeHtml(raw);
-    s = s.replace(/\*\*([^\n*](?:[^\n]*?[^\n*])?)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/~~([^\n~](?:[^\n]*?[^\n~])?)~~/g, "<del>$1</del>");
-    s = s.replace(/(^|[^*])\*([^\n*](?:[^\n]*?[^\n*])?)\*(?!\*)/g, "$1<em>$2</em>");
-    s = s.replace(/(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{1,32})/g, '$1<span class="mention">@$2</span>');
+  function formatEmphasisRecursive(escaped, depth = 0) {
+    if (depth > 6) return escaped;
+    let s = escaped;
+    // Bold + italic (***...***)
+    s = s.replace(/\*\*\*([^\n*](?:(?!\*\*\*)[^\n])*?[^\n*]?)\*\*\*/g, (_, inner) => {
+      return `<strong><em>${formatEmphasisRecursive(inner, depth + 1)}</em></strong>`;
+    });
+    // Bold (**...**) supporting nested inline code placeholders, links, *italic*, ~~del~~
+    s = s.replace(/\*\*(?!\s)((?:(?!\*\*)[^\n])+?(?:\*(?=\*\*))?)(?<!\s)\*\*/g, (_, inner) => {
+      return `<strong>${formatEmphasisRecursive(inner, depth + 1)}</strong>`;
+    });
+    // Strikethrough (~~...~~)
+    s = s.replace(/~~(?!\s)((?:(?!~~)[^\n])+?)(?<!\s)~~/g, (_, inner) => {
+      return `<del>${formatEmphasisRecursive(inner, depth + 1)}</del>`;
+    });
+    // Italic (*...*)
+    s = s.replace(/(^|[^*])\*(?!\s|\*)([^\n*](?:[^\n*]*?[^\n*])?)(?<!\s)\*(?!\*)/g, (_, pre, inner) => {
+      return `${pre}<em>${formatEmphasisRecursive(inner, depth + 1)}</em>`;
+    });
     return s;
   }
 
-  function formatNonCodeInline(raw) {
-    const tokenRe = /\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"'\]])/g;
-    let out = "";
-    let last = 0;
-    let m;
-    while ((m = tokenRe.exec(raw)) !== null) {
-      if (m.index > last) {
-        out += formatPlainText(raw.slice(last, m.index));
+  function renderInline(raw, depth = 0, sharedSlots = null) {
+    if (depth > 6) return escapeHtml(raw);
+    const slots = sharedSlots || [];
+    const stash = (html) => {
+      const idx = slots.length;
+      slots.push(html);
+      return `\u0000MD${idx}\u0000`;
+    };
+
+    // 1. Protect inline code spans first so `**` spanning across `code` still matches
+    let s = String(raw || "").replace(/`([^`\n]+)`/g, (_, code) => {
+      return stash(`<code class="md-inline-code">${escapeHtml(code)}</code>`);
+    });
+
+    // 2. Protect markdown links [label](url), recursively rendering nested markdown in label
+    s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (full, label, url) => {
+      const href = safeUrl(url);
+      if (!href) return full;
+      const renderedLabel = renderInline(label, depth + 1, slots);
+      return stash(`<a class="md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
+    });
+
+    // 3. Protect bare http(s) URLs
+    s = s.replace(/(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"'\]])/g, (full) => {
+      const href = safeUrl(full);
+      if (!href) return full;
+      return stash(`<a class="md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>`);
+    });
+
+    // 4. Escape raw HTML, then apply nested emphasis and @mentions
+    s = escapeHtml(s);
+    s = formatEmphasisRecursive(s, 0);
+    s = s.replace(/(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{1,32})/g, '$1<span class="mention">@$2</span>');
+
+    // 5. Restore stashed HTML tokens only at top level (so recursive calls keep shared placeholders intact)
+    if (depth === 0) {
+      for (let pass = 0; pass < 6 && s.includes("\u0000MD"); pass++) {
+        s = s.replace(/\u0000MD(\d+)\u0000/g, (_, idx) => slots[Number(idx)] ?? "");
       }
-      if (m[1] !== undefined && m[2] !== undefined) {
-        const href = safeUrl(m[2]);
-        if (href) {
-          out += `<a class="md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(m[1])}</a>`;
-        } else {
-          out += formatPlainText(m[0]);
-        }
-      } else if (m[3] !== undefined) {
-        const href = safeUrl(m[3]);
-        if (href) {
-          out += `<a class="md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(m[3])}</a>`;
-        } else {
-          out += formatPlainText(m[0]);
-        }
-      }
-      last = tokenRe.lastIndex;
     }
-    if (last < raw.length) {
-      out += formatPlainText(raw.slice(last));
-    }
-    return out;
+    return s;
   }
 
-  function renderInline(raw) {
-    const parts = raw.split(/(`[^`\n]+`)/g);
-    let out = "";
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      if (!part) continue;
-      if (i % 2 === 1 && part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-        out += `<code class="md-inline-code">${escapeHtml(part.slice(1, -1))}</code>`;
-      } else {
-        out += formatNonCodeInline(part);
+  function isTableSeparatorLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
+    return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(trimmed) ||
+           /^\|\s*:?-{3,}:?\s*\|$/.test(trimmed);
+  }
+
+  function splitTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+    const cells = [];
+    let cur = "";
+    let inCode = false;
+    for (let k = 0; k < trimmed.length; k++) {
+      const ch = trimmed[k];
+      if (ch === "\\" && k + 1 < trimmed.length && trimmed[k + 1] === "|") {
+        cur += "|";
+        k++;
+        continue;
       }
+      if (ch === "`") {
+        inCode = !inCode;
+        cur += ch;
+        continue;
+      }
+      if (ch === "|" && !inCode) {
+        cells.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += ch;
     }
-    return out;
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function parseTableAlignments(sepLine) {
+    return splitTableRow(sepLine).map((cell) => {
+      const c = cell.trim();
+      const left = c.startsWith(":");
+      const right = c.endsWith(":");
+      if (left && right) return "center";
+      if (right) return "right";
+      return "left";
+    });
+  }
+
+  function isListLine(line) {
+    return /^(\s*)([-*]|\d+\.)\s+/.test(line);
+  }
+
+  function parseListBlock(lines, startIdx) {
+    const firstMatch = lines[startIdx].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    const baseIndent = firstMatch[1].length;
+    const ordered = /^\d+\.$/.test(firstMatch[2]);
+    const tag = ordered ? "ol" : "ul";
+    const items = [];
+    let i = startIdx;
+
+    while (i < lines.length) {
+      const m = lines[i].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+      if (!m) break;
+      const indent = m[1].length;
+      const isOrd = /^\d+\.$/.test(m[2]);
+      if (indent < baseIndent) break;
+      if (indent === baseIndent && isOrd !== ordered) break;
+      if (indent > baseIndent) {
+        const sub = parseListBlock(lines, i);
+        if (items.length > 0) {
+          items[items.length - 1] = items[items.length - 1].replace(/<\/li>$/, `${sub.html}</li>`);
+        } else {
+          items.push(`<li>${sub.html}</li>`);
+        }
+        i = sub.nextIdx;
+        continue;
+      }
+      items.push(`<li>${renderInline(m[3])}</li>`);
+      i++;
+    }
+
+    return { html: `<${tag} class="md-list">${items.join("")}</${tag}>`, nextIdx: i };
   }
 
   function renderBlocks(segment) {
@@ -1663,6 +1801,48 @@
         continue;
       }
 
+      // Headings (# .. ######)
+      const hMatch = line.match(/^(#{1,6})\s+(.+)$/);
+      if (hMatch) {
+        const lvl = hMatch[1].length;
+        html += `<div class="md-h md-h${lvl}" role="heading" aria-level="${lvl}">${renderInline(hMatch[2].trim())}</div>`;
+        i++;
+        continue;
+      }
+
+      // GFM Table (header row + separator row + 0..N body rows)
+      if (
+        line.includes("|") &&
+        i + 1 < lines.length &&
+        isTableSeparatorLine(lines[i + 1])
+      ) {
+        const headers = splitTableRow(line);
+        const aligns = parseTableAlignments(lines[i + 1]);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+          if (isTableSeparatorLine(lines[i])) break;
+          bodyRows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        const colCount = Math.max(headers.length, aligns.length);
+        const ths = Array.from({ length: colCount }, (_, c) => {
+          const align = aligns[c] || "left";
+          const style = align !== "left" ? ` style="text-align:${align}"` : "";
+          return `<th${style}>${renderInline(headers[c] || "")}</th>`;
+        }).join("");
+        const trs = bodyRows.map((row) => {
+          const tds = Array.from({ length: colCount }, (_, c) => {
+            const align = aligns[c] || "left";
+            const style = align !== "left" ? ` style="text-align:${align}"` : "";
+            return `<td${style}>${renderInline(row[c] || "")}</td>`;
+          }).join("");
+          return `<tr>${tds}</tr>`;
+        }).join("");
+        html += `<div class="md-table-wrap"><table class="md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+        continue;
+      }
+
       if (/^>\s?/.test(line)) {
         const qLines = [];
         while (i < lines.length && /^>\s?/.test(lines[i])) {
@@ -1673,23 +1853,10 @@
         continue;
       }
 
-      if (/^[-*]\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-          items.push(`<li>${renderInline(lines[i].replace(/^[-*]\s+/, ""))}</li>`);
-          i++;
-        }
-        html += `<ul class="md-list">${items.join("")}</ul>`;
-        continue;
-      }
-
-      if (/^\d+\.\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
-          items.push(`<li>${renderInline(lines[i].replace(/^\d+\.\s+/, ""))}</li>`);
-          i++;
-        }
-        html += `<ol class="md-list">${items.join("")}</ol>`;
+      if (isListLine(line)) {
+        const parsed = parseListBlock(lines, i);
+        html += parsed.html;
+        i = parsed.nextIdx;
         continue;
       }
 
@@ -1697,9 +1864,10 @@
       while (
         i < lines.length &&
         lines[i].trim() !== "" &&
+        !/^#{1,6}\s+/.test(lines[i]) &&
         !/^>\s?/.test(lines[i]) &&
-        !/^[-*]\s+/.test(lines[i]) &&
-        !/^\d+\.\s+/.test(lines[i])
+        !isListLine(lines[i]) &&
+        !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
       ) {
         pLines.push(renderInline(lines[i]));
         i++;
