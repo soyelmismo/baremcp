@@ -1239,6 +1239,19 @@ impl McpHttpClient {
         Err("MCP session retry exhausted".to_string())
     }
 
+    async fn close_session(&mut self) {
+        let Some(sid) = self.session_id.take() else {
+            return;
+        };
+        let extra = [
+            ("Mcp-Session-Id", sid.as_str()),
+            ("MCP-Protocol-Version", self.protocol.as_str()),
+        ];
+        let _ = self
+            .http_request(Method::DELETE, &self.cfg.mcp_url, None, &extra, 2)
+            .await;
+    }
+
     async fn health(&self) -> Result<(u16, String), String> {
         let url = format!("{}/health", self.cfg.base_url);
         let reply = self.http_request(Method::GET, &url, None, &[], 30).await?;
@@ -1655,6 +1668,16 @@ pub async fn run_client(
     let session_ctx = resolve_session_context(session_override, profile_override)?;
     let mut client = McpHttpClient::new(cfg)?;
 
+    let result = run_client_command(&mut client, cmd, &session_ctx).await;
+    client.close_session().await;
+    result
+}
+
+async fn run_client_command(
+    client: &mut McpHttpClient,
+    cmd: ClientCommand,
+    session_ctx: &SessionContext,
+) -> Result<i32, String> {
     match cmd {
         ClientCommand::Doctor => unreachable!("handled above"),
         ClientCommand::Health => {
@@ -1817,9 +1840,7 @@ pub async fn run_client(
             }
             Ok(0)
         }
-        ClientCommand::Chat(chat) => {
-            run_chat(&mut client, chat.command, chat.json, &session_ctx).await
-        }
+        ClientCommand::Chat(chat) => run_chat(client, chat.command, chat.json, session_ctx).await,
     }
 }
 

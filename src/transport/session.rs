@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-pub const MAX_SESSIONS: usize = 1024;
+pub const MAX_SESSIONS: usize = 4096;
 pub const SESSION_TTL: Duration = Duration::from_secs(3600);
 const SESSION_TTL_MS: u64 = SESSION_TTL.as_secs() * 1000;
 const PERSIST_THROTTLE_MS: u64 = 60_000;
@@ -145,6 +145,7 @@ pub struct SessionStore {
     store_path: Option<PathBuf>,
     persist_lock: Mutex<()>,
     last_persist_ms: AtomicU64,
+    max_sessions: usize,
 }
 
 impl Default for SessionStore {
@@ -155,11 +156,16 @@ impl Default for SessionStore {
 
 impl SessionStore {
     pub fn new() -> Self {
+        Self::with_max_sessions(MAX_SESSIONS)
+    }
+
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             store_path: None,
             persist_lock: Mutex::new(()),
             last_persist_ms: AtomicU64::new(0),
+            max_sessions,
         }
     }
 
@@ -189,6 +195,7 @@ impl SessionStore {
             store_path: Some(path),
             persist_lock: Mutex::new(()),
             last_persist_ms: AtomicU64::new(0),
+            max_sessions: MAX_SESSIONS,
         }
     }
 
@@ -221,8 +228,20 @@ impl SessionStore {
         {
             let mut sessions = self.sessions.write().await;
             sessions.retain(|_, entry| now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS);
-            if sessions.len() >= MAX_SESSIONS {
+            if self.max_sessions == 0 {
                 return None;
+            }
+            while sessions.len() >= self.max_sessions {
+                let oldest_key = sessions
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_seen_ms)
+                    .map(|(k, _)| k.clone());
+                match oldest_key {
+                    Some(k) => {
+                        sessions.remove(&k);
+                    }
+                    None => break,
+                }
             }
             sessions.insert(
                 hash,

@@ -550,3 +550,24 @@ async fn mcp_session_store_discards_expired_and_recovers_corrupt_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_store_evicts_least_recently_seen_when_full() {
+    use baremcp::transport::http::SessionStore;
+    let store = SessionStore::with_max_sessions(2);
+    let sid1 = store.insert_new().await.expect("sid1");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let sid2 = store.insert_new().await.expect("sid2");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    // Touch sid1 so sid2 becomes the least-recently-seen entry.
+    assert!(store.validate_and_touch(&sid1).await);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    // Inserting sid3 must evict sid2 instead of returning None (HTTP 503).
+    let sid3 = store.insert_new().await.expect("sid3 should evict LRU");
+    assert_eq!(store.active_count().await, 2);
+    assert!(store.validate_and_touch(&sid1).await);
+    assert!(!store.validate_and_touch(&sid2).await);
+    assert!(store.validate_and_touch(&sid3).await);
+}
