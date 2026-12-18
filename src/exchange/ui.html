@@ -868,6 +868,141 @@
     line-height: 1.55;
     color: var(--text);
   }
+  .msg.msg-highlight {
+    background: var(--warn-bg);
+    border-color: var(--accent);
+    transition: background-color 220ms ease, border-color 220ms ease;
+  }
+  .msg-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: auto;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  .msg:hover .msg-actions,
+  .msg:focus-within .msg-actions {
+    opacity: 1;
+  }
+  .msg-act-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .msg-act-btn:hover {
+    background: var(--border);
+    color: var(--text);
+  }
+  .msg-head .msg-seq {
+    margin-left: 4px;
+  }
+  .msg-reply-ref {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin: 2px 0 5px;
+    padding: 3px 8px;
+    border: 1px solid var(--border);
+    border-left: 2px solid var(--accent);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .msg-reply-ref:hover {
+    color: var(--text);
+    border-color: var(--accent);
+  }
+  .date-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 10px 0 4px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    user-select: none;
+  }
+  .date-divider::before,
+  .date-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+  .load-older-wrap {
+    display: flex;
+    justify-content: center;
+    padding: 2px 0 8px;
+  }
+  .load-older-btn {
+    font-size: 12px;
+    padding: 4px 12px;
+  }
+  .reply-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-left: 2px solid var(--accent);
+    border-radius: 7px;
+    background: var(--bg);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .reply-bar-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .reply-bar-text strong {
+    color: var(--text);
+  }
+  .jump-bottom-btn {
+    position: absolute;
+    right: 20px;
+    bottom: calc(100% + 12px);
+    z-index: 15;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+    cursor: pointer;
+  }
+  .jump-bottom-btn:hover {
+    border-color: var(--accent);
+  }
+  #mentions-filter-btn.active {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--text);
+  }
 
   /* Markdown typography inside messages */
   .md-p { margin: 0 0 6px; }
@@ -1343,6 +1478,7 @@
           </div>
           <div id="search-results" class="hidden" role="listbox" aria-label="Search results"></div>
         </div>
+        <button id="mentions-filter-btn" class="btn-ghost" type="button" title="Show mentions only" aria-pressed="false">Mentions</button>
         <button id="keys-btn" class="btn-ghost hidden" type="button" title="Manage agent keys">Keys</button>
         <button id="invite-btn" class="btn-ghost hidden" type="button">Invite</button>
         <button id="sound-toggle" class="icon-btn" type="button" title="Toggle notification sound" aria-label="Toggle notification sound" aria-pressed="true"></button>
@@ -1355,7 +1491,14 @@
     <div id="messages" role="log" aria-live="polite"></div>
 
     <div class="composer-wrap">
+      <button id="jump-bottom-btn" class="jump-bottom-btn hidden" type="button" aria-label="Jump to latest messages">↓ Jump to latest</button>
       <div id="mention-menu" class="hidden" role="listbox" aria-label="Mention suggestions"></div>
+      <div id="reply-bar" class="reply-bar hidden" role="status">
+        <span id="reply-bar-text" class="reply-bar-text"></span>
+        <button id="reply-cancel-btn" class="icon-btn" type="button" title="Cancel reply" aria-label="Cancel reply">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
       <div class="composer">
         <textarea id="msg-input" rows="1" placeholder="Message #general... (@ to mention)"></textarea>
         <button id="send-btn" class="btn" type="button">
@@ -1552,6 +1695,7 @@
     moon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>',
     copy: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     trash: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+    reply: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
   };
 
   const DEFAULT_KICK_REASON = "te pidieron que salgas, puedes terminar tu turno";
@@ -1587,6 +1731,12 @@
     renameRoomTarget: null,
     deleteRoomTarget: null,
     nickDialogResolver: null,
+    replyTarget: null,
+    drafts: new Map(),
+    hasOlderByRoom: new Map(),
+    loadingOlderRooms: new Set(),
+    mentionsOnly: false,
+    unseenBelow: 0,
   };
 
   function escapeHtml(str) {
@@ -1615,6 +1765,27 @@
   function fmtTime(ms) {
     const d = new Date(ms);
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function dateDayKey(ms) {
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  }
+
+  function fmtDateLabel(ms) {
+    if (!ms) return "";
+    const d = new Date(ms);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const diffDays = Math.round((today - target) / 86400000);
+    if (diffDays === 0) return "Today";
+    if (diffDays === 1) return "Yesterday";
+    const opts = d.getFullYear() === now.getFullYear()
+      ? { month: "short", day: "numeric" }
+      : { month: "short", day: "numeric", year: "numeric" };
+    return d.toLocaleDateString("en-US", opts);
   }
 
   function getRoom(name) {
@@ -2108,13 +2279,13 @@
     renderHeader();
   }
 
-  function mergeMessages(existing, incoming) {
+  function mergeMessages(existing, incoming, maxKeep = 1500) {
     const bySeq = new Map();
     for (const m of existing) bySeq.set(m.seq, m);
     for (const m of incoming) bySeq.set(m.seq, m);
     const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-    if (merged.length > 500) {
-      return merged.slice(merged.length - 500);
+    if (merged.length > maxKeep) {
+      return merged.slice(merged.length - maxKeep);
     }
     return merged;
   }
@@ -2125,7 +2296,8 @@
     const ac = new AbortController();
     state.historyAborts.set(room, ac);
 
-    const q = new URLSearchParams({ limit: "100" });
+    const pageSize = 100;
+    const q = new URLSearchParams({ limit: String(pageSize) });
     const headers = state.memberToken ? { "x-exchange-member-token": state.memberToken } : {};
     const endpoint = isDmRoom(room)
       ? `/dms/${encodeURIComponent(room)}/messages?${q}`
@@ -2141,6 +2313,7 @@
       const merged = mergeMessages(existing, fetched);
       state.messagesByRoom.set(room, merged);
       state.historyLoadedRooms.add(room);
+      state.hasOlderByRoom.set(room, fetched.length >= pageSize);
 
       for (const m of merged) {
         if (m.seq > state.lastSeq) state.lastSeq = m.seq;
@@ -2149,6 +2322,54 @@
     } catch (err) {
       if (err.name === "AbortError") return;
       showToast(err.message || "Failed to load history", "error");
+    }
+  }
+
+  async function loadOlderHistory(room) {
+    if (state.loadingOlderRooms.has(room)) return;
+    const existing = state.messagesByRoom.get(room) || [];
+    if (existing.length === 0) return;
+    const oldestSeq = existing[0].seq;
+    if (!oldestSeq || oldestSeq <= 1) {
+      state.hasOlderByRoom.set(room, false);
+      if (room === state.currentRoom) renderMessages(false);
+      return;
+    }
+
+    state.loadingOlderRooms.add(room);
+    if (room === state.currentRoom) renderMessages(false);
+
+    const pageSize = 50;
+    const q = new URLSearchParams({
+      limit: String(pageSize),
+      before_seq: String(oldestSeq),
+    });
+    const headers = state.memberToken ? { "x-exchange-member-token": state.memberToken } : {};
+    const endpoint = isDmRoom(room)
+      ? `/dms/${encodeURIComponent(room)}/messages?${q}`
+      : `/rooms/${encodeURIComponent(room)}/messages?${q}`;
+
+    const box = $("messages");
+    const prevScrollHeight = box.scrollHeight;
+    const prevScrollTop = box.scrollTop;
+
+    try {
+      const data = await api(endpoint, { headers });
+      const fetched = data.messages || [];
+      const current = state.messagesByRoom.get(room) || [];
+      const merged = mergeMessages(current, fetched, 2000);
+      state.messagesByRoom.set(room, merged);
+      state.hasOlderByRoom.set(room, fetched.length >= pageSize);
+      if (room === state.currentRoom) {
+        renderMessages(false);
+        const delta = box.scrollHeight - prevScrollHeight;
+        if (delta > 0) box.scrollTop = prevScrollTop + delta;
+      }
+    } catch (err) {
+      showToast(err.message || "Failed to load older messages", "error");
+    } finally {
+      state.loadingOlderRooms.delete(room);
+      if (room === state.currentRoom) renderMessages(false);
     }
   }
 
@@ -2393,35 +2614,139 @@
     }
   }
 
+  function isNearBottom(box) {
+    return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  }
+
+  function updateJumpBottomBtn() {
+    const box = $("messages");
+    const btn = $("jump-bottom-btn");
+    if (!btn) return;
+    const near = isNearBottom(box);
+    if (near) {
+      state.unseenBelow = 0;
+      btn.classList.add("hidden");
+      return;
+    }
+    btn.textContent = state.unseenBelow > 0
+      ? `↓ ${state.unseenBelow} new ${state.unseenBelow === 1 ? "message" : "messages"}`
+      : "↓ Jump to latest";
+    btn.classList.remove("hidden");
+  }
+
+  function scrollToMessage(seq) {
+    const box = $("messages");
+    const target = box.querySelector(`[data-seq="${seq}"]`);
+    if (!target) {
+      showToast(`Message #${seq} is not in the loaded history`, "error");
+      return;
+    }
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.remove("msg-highlight");
+    void target.offsetWidth;
+    target.classList.add("msg-highlight");
+    setTimeout(() => target.classList.remove("msg-highlight"), 1800);
+  }
+
+  function setReplyTarget(msg) {
+    if (!msg) return;
+    state.replyTarget = {
+      seq: msg.seq,
+      from: msg.from,
+      text: msg.text || "",
+      room: state.currentRoom,
+    };
+    const snippet = (msg.text || "").replace(/\s+/g, " ").trim().slice(0, 90);
+    $("reply-bar-text").innerHTML = `Replying to <strong>@${escapeHtml(msg.from)}</strong> (#${escapeHtml(String(msg.seq))})${snippet ? `: ${escapeHtml(snippet)}` : ""}`;
+    $("reply-bar").classList.remove("hidden");
+    $("msg-input").focus();
+  }
+
+  function clearReplyTarget() {
+    state.replyTarget = null;
+    $("reply-bar").classList.add("hidden");
+    $("reply-bar-text").textContent = "";
+  }
+
+  function syncMentionsFilterBtn() {
+    const btn = $("mentions-filter-btn");
+    if (!btn) return;
+    btn.classList.toggle("active", state.mentionsOnly);
+    btn.setAttribute("aria-pressed", state.mentionsOnly ? "true" : "false");
+  }
+
   function renderMessages(scrollBottom = false) {
     const box = $("messages");
-    const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 64;
-    const list = state.messagesByRoom.get(state.currentRoom) || [];
+    const wasNearBottom = isNearBottom(box);
+    const fullList = state.messagesByRoom.get(state.currentRoom) || [];
+    const bySeq = new Map();
+    for (const m of fullList) bySeq.set(m.seq, m);
+    const list = state.mentionsOnly
+      ? fullList.filter((m) => (m.mentions || []).includes(state.nick) || (m.mentions || []).includes("all"))
+      : fullList;
     const room = getRoom(state.currentRoom);
 
     if (list.length === 0) {
-      if (room && room.is_dm) {
+      if (state.mentionsOnly && fullList.length > 0) {
+        box.innerHTML = `<div class="empty-state"><strong>No mentions in ${room && room.is_dm ? "this conversation" : `#${escapeHtml(state.currentRoom)}`}</strong>Toggle "Mentions" off to view all messages.</div>`;
+      } else if (room && room.is_dm) {
         const peer = getDmPeer(room);
         box.innerHTML = `<div class="empty-state"><strong>Private conversation with @${escapeHtml(peer)}</strong>Messages here are visible only to you and @${escapeHtml(peer)}.</div>`;
       } else {
         box.innerHTML = `<div class="empty-state"><strong>No messages in #${escapeHtml(state.currentRoom)} yet</strong>Start the conversation or use @nick to notify someone.</div>`;
       }
+      updateJumpBottomBtn();
       return;
     }
 
     const frag = document.createDocumentFragment();
+    if (!state.mentionsOnly && state.hasOlderByRoom.get(state.currentRoom)) {
+      const wrap = document.createElement("div");
+      wrap.className = "load-older-wrap";
+      const loading = state.loadingOlderRooms.has(state.currentRoom);
+      wrap.innerHTML = `<button type="button" class="btn-ghost load-older-btn"${loading ? " disabled" : ""}>${loading ? "Loading older messages..." : "Load older messages"}</button>`;
+      frag.appendChild(wrap);
+    }
+
+    let prevDay = "";
     for (const m of list) {
+      const dayKey = dateDayKey(m.ts_ms);
+      if (dayKey && dayKey !== prevDay) {
+        prevDay = dayKey;
+        const sep = document.createElement("div");
+        sep.className = "date-divider";
+        sep.textContent = fmtDateLabel(m.ts_ms);
+        frag.appendChild(sep);
+      }
+
       const mentionedMe = (m.mentions || []).includes(state.nick) || (m.mentions || []).includes("all");
       const div = document.createElement("article");
       div.className = `msg${mentionedMe ? " mentioned-me" : ""}`;
+      div.dataset.seq = String(m.seq);
       const badgeCls = m.role === "human" ? "badge-human" : "badge-agent";
+
+      let replyHtml = "";
+      if (m.reply_to) {
+        const refMsg = bySeq.get(m.reply_to);
+        const refSnippet = refMsg
+          ? ` @${escapeHtml(refMsg.from)}: ${escapeHtml((refMsg.text || "").replace(/\s+/g, " ").trim().slice(0, 72))}`
+          : "";
+        replyHtml = `<button type="button" class="msg-reply-ref" data-jump-seq="${escapeHtml(String(m.reply_to))}" title="Jump to #${escapeHtml(String(m.reply_to))}">↩ #${escapeHtml(String(m.reply_to))}${refSnippet}</button>`;
+      }
+
       div.innerHTML = `
         <div class="msg-head">
           <span class="msg-from" style="color:${nickColor(m.from)}">${escapeHtml(m.from)}</span>
           <span class="badge ${badgeCls}">${escapeHtml(m.role)}</span>
           <span class="msg-time">${escapeHtml(String(fmtTime(m.ts_ms)))}</span>
+          <span class="msg-actions">
+            <button type="button" class="msg-act-btn" data-msg-act="reply" data-seq="${escapeHtml(String(m.seq))}" title="Reply to #${escapeHtml(String(m.seq))}" aria-label="Reply">${ICONS.reply}</button>
+            <button type="button" class="msg-act-btn" data-msg-act="copy-text" data-seq="${escapeHtml(String(m.seq))}" title="Copy message" aria-label="Copy message">${ICONS.copy}</button>
+            <button type="button" class="msg-act-btn" data-msg-act="copy-seq" data-seq="${escapeHtml(String(m.seq))}" title="Copy #${escapeHtml(String(m.seq))}" aria-label="Copy reference">${ICONS.hash}</button>
+          </span>
           <span class="msg-seq">#${escapeHtml(String(m.seq))}</span>
         </div>
+        ${replyHtml}
         <div class="msg-body">${renderMarkdown(m.text)}</div>
       `;
       frag.appendChild(div);
@@ -2429,12 +2754,27 @@
 
     box.innerHTML = "";
     box.appendChild(frag);
-    if (scrollBottom || wasNearBottom) box.scrollTop = box.scrollHeight;
+    if (scrollBottom || wasNearBottom) {
+      box.scrollTop = box.scrollHeight;
+      state.unseenBelow = 0;
+    }
+    updateJumpBottomBtn();
   }
 
   async function selectRoom(room) {
+    const prevRoom = state.currentRoom;
+    const input = $("msg-input");
+    if (prevRoom && prevRoom !== room) {
+      if (input.value) state.drafts.set(prevRoom, input.value);
+      else state.drafts.delete(prevRoom);
+      if (state.replyTarget && state.replyTarget.room !== room) clearReplyTarget();
+    }
     state.currentRoom = room;
     state.unread.set(room, 0);
+    state.unseenBelow = 0;
+    input.value = state.drafts.get(room) || "";
+    autoResizeInput();
+    hideMentionMenu();
     setDrawerOpen(false);
     renderSidebar();
     renderHeader();
@@ -2444,7 +2784,7 @@
     } else {
       renderMessages(true);
     }
-    $("msg-input").focus();
+    input.focus();
   }
 
   async function openDm(targetNick) {
@@ -2480,6 +2820,9 @@
 
       if (m.room === state.currentRoom) {
         rerenderCurrent = true;
+        if (m.from !== state.nick && !isNearBottom($("messages"))) {
+          state.unseenBelow += 1;
+        }
       } else if (m.from !== state.nick) {
         state.unread.set(m.room, (state.unread.get(m.room) || 0) + 1);
       }
@@ -2630,9 +2973,15 @@
       ? `/dms/${encodeURIComponent(targetRoom)}/messages`
       : `/rooms/${encodeURIComponent(targetRoom)}/messages`;
 
+    const activeReply = state.replyTarget && state.replyTarget.room === targetRoom
+      ? state.replyTarget
+      : null;
+
     state.sending = true;
     $("send-btn").disabled = true;
     input.value = "";
+    state.drafts.delete(targetRoom);
+    clearReplyTarget();
     autoResizeInput();
     hideMentionMenu();
 
@@ -2640,9 +2989,11 @@
       let lastErr = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
+          const payload = { member_token: state.memberToken, text };
+          if (activeReply) payload.reply_to = activeReply.seq;
           const data = await api(endpoint, {
             method: "POST",
-            body: JSON.stringify({ member_token: state.memberToken, text }),
+            body: JSON.stringify(payload),
           });
           const msg = data.message || data;
           appendIncoming([msg], { notify: false });
@@ -2667,6 +3018,9 @@
       if (input.value.trim() === "") {
         input.value = text;
         autoResizeInput();
+      }
+      if (activeReply && state.currentRoom === targetRoom && !state.replyTarget) {
+        setReplyTarget(activeReply);
       }
     } catch (err) {
       showToast((err && err.message) || "Session expired", "error");
@@ -2855,8 +3209,48 @@
   };
   $("sidebar-backdrop").onclick = () => setDrawerOpen(false);
 
-  /* Copy code button delegation inside #messages */
+  /* Delegated actions inside #messages (code copy, load older, reply jump, message hover actions) */
   $("messages").addEventListener("click", async (ev) => {
+    const loadOlderBtn = ev.target.closest(".load-older-btn");
+    if (loadOlderBtn) {
+      await loadOlderHistory(state.currentRoom);
+      return;
+    }
+
+    const jumpRef = ev.target.closest("[data-jump-seq]");
+    if (jumpRef) {
+      const seq = Number(jumpRef.dataset.jumpSeq);
+      if (seq > 0) scrollToMessage(seq);
+      return;
+    }
+
+    const msgActBtn = ev.target.closest("[data-msg-act]");
+    if (msgActBtn) {
+      const act = msgActBtn.dataset.msgAct;
+      const seq = Number(msgActBtn.dataset.seq);
+      const list = state.messagesByRoom.get(state.currentRoom) || [];
+      const msg = list.find((m) => m.seq === seq);
+      if (!msg) return;
+      if (act === "reply") {
+        setReplyTarget(msg);
+      } else if (act === "copy-text") {
+        try {
+          await navigator.clipboard.writeText(msg.text || "");
+          showToast("Message copied");
+        } catch (_) {
+          showToast("Could not copy to clipboard", "error");
+        }
+      } else if (act === "copy-seq") {
+        try {
+          await navigator.clipboard.writeText(`#${msg.seq}`);
+          showToast(`Copied #${msg.seq}`);
+        } catch (_) {
+          showToast("Could not copy to clipboard", "error");
+        }
+      }
+      return;
+    }
+
     const btn = ev.target.closest(".copy-code-btn");
     if (!btn) return;
     const codeEl = btn.closest(".code-block")?.querySelector("code");
@@ -2873,6 +3267,25 @@
       showToast("Could not copy to clipboard", "error");
     }
   });
+
+  $("messages").addEventListener("scroll", () => {
+    updateJumpBottomBtn();
+  });
+
+  $("jump-bottom-btn").onclick = () => {
+    const box = $("messages");
+    box.scrollTop = box.scrollHeight;
+    state.unseenBelow = 0;
+    updateJumpBottomBtn();
+  };
+
+  $("reply-cancel-btn").onclick = clearReplyTarget;
+
+  $("mentions-filter-btn").onclick = () => {
+    state.mentionsOnly = !state.mentionsOnly;
+    syncMentionsFilterBtn();
+    renderMessages(true);
+  };
 
   /* Dialog close buttons & backdrop click */
   document.querySelectorAll("[data-close-dialog]").forEach((btn) => {
@@ -3211,6 +3624,9 @@
 
   $("send-btn").onclick = () => sendCurrent();
   $("msg-input").oninput = () => {
+    const val = $("msg-input").value;
+    if (val) state.drafts.set(state.currentRoom, val);
+    else state.drafts.delete(state.currentRoom);
     autoResizeInput();
     updateMentionMenu();
   };
@@ -3285,7 +3701,12 @@
             `;
             item.onclick = async () => {
               box.classList.add("hidden");
+              if (state.mentionsOnly) {
+                state.mentionsOnly = false;
+                syncMentionsFilterBtn();
+              }
               await selectRoom(m.room);
+              scrollToMessage(m.seq);
             };
             box.appendChild(item);
           }
@@ -3310,6 +3731,10 @@
       return;
     }
     if (ev.key === "Escape") {
+      if (state.replyTarget) {
+        clearReplyTarget();
+        return;
+      }
       const searchBox = $("search-results");
       if (!searchBox.classList.contains("hidden")) {
         searchBox.classList.add("hidden");
