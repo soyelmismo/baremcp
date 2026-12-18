@@ -110,6 +110,11 @@ pub(super) async fn rename_room_handler(
             "provide 'new_name' and/or 'topic'".to_string(),
         ));
     }
+    if let Some(topic) = body.topic.as_deref()
+        && let Err(e) = crate::exchange::model::normalize_topic(topic)
+    {
+        return err_response(e);
+    }
     let is_admin = is_admin_caller(&auth);
     let member_token = resolve_member_token(body.member_token, &headers);
     let mut target_room = room;
