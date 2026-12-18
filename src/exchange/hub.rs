@@ -3340,12 +3340,12 @@ fn visible_rooms_suffix(state: &HubState, viewer: Option<&str>, is_admin: bool) 
         .values()
         .filter(|r| !r.is_dm && r.can_access(viewer, is_admin))
         .map(|r| r.name.as_str())
-        .take(20)
         .collect();
     if visible.is_empty() {
         return String::new();
     }
     visible.sort_unstable();
+    visible.truncate(20);
     format!(" (visible rooms: {})", visible.join(", "))
 }
 

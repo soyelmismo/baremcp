@@ -1808,6 +1808,8 @@ async fn cli_chat_register_room_parity_and_overwrite_guard_e2e() {
         "send-and-poll",
         "--room",
         "dev",
+        "--rooms",
+        "*",
         "--reply-to",
         &seq1.to_string(),
         "--timeout",
@@ -1832,18 +1834,34 @@ async fn cli_chat_register_room_parity_and_overwrite_guard_e2e() {
         "unexpected rename-room stderr: {rename_err}"
     );
 
-    let part = run_cli(&["--profile", "alice", "chat", "part", "dev"]);
+    // Passing "#DEV" should still sync sess.rooms from authoritative server response and remove "dev".
+    let part = run_cli(&["--profile", "alice", "chat", "part", "#DEV"]);
     assert!(
         part.status.success(),
         "part failed: {}",
         String::from_utf8_lossy(&part.stderr)
     );
+    let poll_after_part = run_cli(&["--profile", "alice", "chat", "poll", "--timeout", "0"]);
+    assert!(poll_after_part.status.success());
+    let poll_after_part_out = String::from_utf8_lossy(&poll_after_part.stdout);
+    assert!(
+        poll_after_part_out.contains("rooms=general,"),
+        "expected dev removed from sess.rooms after part #DEV, got: {poll_after_part_out}"
+    );
 
-    let rejoin = run_cli(&["--profile", "alice", "chat", "join-room", "dev"]);
+    let rejoin = run_cli(&["--profile", "alice", "chat", "join-room", "#DEV"]);
     assert!(
         rejoin.status.success(),
         "join-room failed: {}",
         String::from_utf8_lossy(&rejoin.stderr)
+    );
+    let poll_after_rejoin = run_cli(&["--profile", "alice", "chat", "poll", "--timeout", "0"]);
+    assert!(poll_after_rejoin.status.success());
+    let poll_after_rejoin_out = String::from_utf8_lossy(&poll_after_rejoin.stdout);
+    assert!(
+        poll_after_rejoin_out.contains("rooms=dev,general")
+            || poll_after_rejoin_out.contains("rooms=general,dev"),
+        "expected normalized dev restored in sess.rooms after join-room #DEV, got: {poll_after_rejoin_out}"
     );
 
     srv.abort();

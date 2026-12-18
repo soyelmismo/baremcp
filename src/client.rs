@@ -261,6 +261,9 @@ pub enum ChatSubcommand {
         /// Optional sequence number of the message being replied to
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         reply_to: Option<u64>,
+        /// Comma-separated list of rooms to poll (pass '*' for all visible rooms)
+        #[arg(long)]
+        rooms: Option<String>,
         /// Long-poll wait in seconds (0..=300)
         #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(0..=300))]
         timeout: u64,
@@ -2080,13 +2083,15 @@ async fn run_chat(
             let data = client
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
-            let joined_room = data
-                .get("room")
-                .and_then(Value::as_str)
-                .or_else(|| data.get("name").and_then(Value::as_str))
-                .unwrap_or(&room)
-                .to_string();
-            if !sess.rooms.iter().any(|r| r == &joined_room) {
+            let joined_room = room.trim().trim_start_matches('#').to_ascii_lowercase();
+            if let Some(arr) = data.get("rooms").and_then(Value::as_array) {
+                sess.rooms = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                let _ = save_exchange_session(session_path, &sess);
+            } else if !joined_room.is_empty() && !sess.rooms.iter().any(|r| r == &joined_room) {
                 sess.rooms.push(joined_room.clone());
                 let _ = save_exchange_session(session_path, &sess);
             }
@@ -2105,12 +2110,16 @@ async fn run_chat(
             let data = client
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
-            let parted_room = data
-                .get("room")
-                .and_then(Value::as_str)
-                .unwrap_or(&room)
-                .to_string();
-            sess.rooms.retain(|r| !r.eq_ignore_ascii_case(&parted_room));
+            let parted_room = room.trim().trim_start_matches('#').to_ascii_lowercase();
+            if let Some(arr) = data.get("rooms").and_then(Value::as_array) {
+                sess.rooms = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+            } else {
+                sess.rooms.retain(|r| !r.eq_ignore_ascii_case(&parted_room));
+            }
             let _ = save_exchange_session(session_path, &sess);
             if as_json {
                 print_json(&data)?;
@@ -2299,7 +2308,11 @@ async fn run_chat(
             let data = client
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
-            if let Some(r) = target_room
+            if let Some(r) = data
+                .get("room")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(target_room)
                 && !r.starts_with(crate::exchange::DM_ROOM_PREFIX)
                 && !sess.rooms.iter().any(|existing| existing == &r)
             {
@@ -2318,6 +2331,7 @@ async fn run_chat(
             room,
             to,
             reply_to,
+            rooms,
             timeout,
             coalesce_ms,
             compact,
@@ -2352,6 +2366,10 @@ async fn run_chat(
             if let Some(seq) = reply_to {
                 params.insert("reply_to".to_string(), json!(seq));
             }
+            let explicit_rooms = rooms.as_deref().map(parse_rooms_csv).unwrap_or_default();
+            if !explicit_rooms.is_empty() {
+                params.insert("rooms".to_string(), json!(explicit_rooms));
+            }
             if let Some(ms) = coalesce_ms {
                 params.insert("coalesce_ms".to_string(), json!(ms));
             }
@@ -2366,7 +2384,12 @@ async fn run_chat(
             let data = client
                 .call_exchange_with_session(session_path, &mut sess, &mut params, req_timeout)
                 .await?;
-            if let Some(r) = target_room
+            if let Some(r) = data
+                .get("sent")
+                .and_then(|s| s.get("room"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(target_room)
                 && !r.starts_with(crate::exchange::DM_ROOM_PREFIX)
                 && !sess.rooms.iter().any(|existing| existing == &r)
             {
@@ -2397,7 +2420,9 @@ async fn run_chat(
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let next_seq = data.get("next_seq").and_then(Value::as_u64).unwrap_or(0);
-                    let rooms_label = if !sess.rooms.is_empty() {
+                    let rooms_label = if !explicit_rooms.is_empty() {
+                        explicit_rooms.join(",")
+                    } else if !sess.rooms.is_empty() {
                         sess.rooms.join(",")
                     } else {
                         "general".to_string()
