@@ -1,5 +1,6 @@
 use axum::http::{HeaderMap, Uri, header};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use uuid::Uuid;
 
 const MAX_REDIRECT_URI_LEN: usize = 2048;
@@ -290,7 +291,7 @@ pub(crate) fn percent_encode(input: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out

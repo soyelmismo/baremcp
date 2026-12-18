@@ -295,7 +295,7 @@ pub(super) async fn run_watch_control(args: &WatchArgs) -> Result<i32, String> {
                 "heartbeat: nick=@{nick}, last_seq={last_seq}, updated_at_ms={updated}, lease_expires_at_ms={lease_exp}"
             );
         }
-        return Ok(if running { 0 } else { 1 });
+        return Ok(i32::from(!running));
     }
 
     let Ok(raw) = std::fs::read_to_string(pid_path) else {
@@ -328,7 +328,7 @@ async fn wait_for_shutdown_signal() {
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
-            _ = async {
+            () = async {
                 if let Some(ref mut s) = sigterm {
                     s.recv().await;
                 } else {

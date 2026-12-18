@@ -464,12 +464,11 @@ fn check_file_guards(path: &Path, content: &str) {
                 i += 1;
             }
             Token::Ident { text, line } => {
-                if text == "unbounded_channel" {
-                    panic!(
-                        "UNBOUNDED_CHANNEL FORBIDDEN IN SRC: `{}:{line}` references `unbounded_channel`. Use bounded channels with explicit backpressure.",
-                        path.display(),
-                    );
-                }
+                assert!(
+                    text != "unbounded_channel",
+                    "UNBOUNDED_CHANNEL FORBIDDEN IN SRC: `{}:{line}` references `unbounded_channel`. Use bounded channels with explicit backpressure.",
+                    path.display(),
+                );
                 if matches!(text.as_str(), "todo" | "unimplemented" | "dbg")
                     && matches!(tokens.get(i + 1), Some(Token::Punct { ch: '!', .. }))
                 {

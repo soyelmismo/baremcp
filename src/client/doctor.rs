@@ -290,5 +290,5 @@ pub(super) async fn run_doctor(
         healthy,
     };
     println!("{}", format_doctor_report(&report));
-    Ok(if report.healthy { 0 } else { 1 })
+    Ok(i32::from(!report.healthy))
 }

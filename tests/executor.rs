@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -93,9 +94,10 @@ async fn local_exec_large_stdin_and_simultaneous_output_no_deadlock() {
     // Build a >120KB script that emits output continuously while being read on stdin.
     let mut script = String::with_capacity(140_000);
     for i in 0..2500 {
-        script.push_str(&format!(
-            "echo 'line_{i:04}_0123456789abcdef0123456789abcdef'\n"
-        ));
+        let _ = writeln!(
+            script,
+            "echo 'line_{i:04}_0123456789abcdef0123456789abcdef'"
+        );
     }
     assert!(script.len() > 100_000);
 

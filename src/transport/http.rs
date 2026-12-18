@@ -185,8 +185,8 @@ async fn shutdown_signal(exchange: Arc<ExchangeHub>) {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        () = ctrl_c => {},
+        () = terminate => {},
     }
     exchange.notify_shutdown();
 }

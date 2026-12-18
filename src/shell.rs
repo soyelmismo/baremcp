@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 const MAX_CONTROL_SOCKET_PATH_BYTES: usize = 88;
 
 pub fn is_local_host(host: Option<&str>) -> bool {
-    matches!(host, None | Some("") | Some("local") | Some("localhost"))
+    matches!(host, None | Some("" | "local" | "localhost"))
 }
 
 fn is_valid_host_token(token: &str) -> bool {

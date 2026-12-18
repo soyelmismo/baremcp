@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 #[test]
 fn parses_ssh_config_aliases_without_wildcards() {
-    let cfg = r#"
+    let cfg = r"
 # comment
 Host *
     ServerAliveInterval 60
@@ -18,7 +18,7 @@ Host lampara prod-1
 
 Host dev-* !dev-bad staging
     User deploy
-"#;
+";
     assert_eq!(
         parse_ssh_config_hosts(cfg),
         vec!["lampara", "prod-1", "staging"]

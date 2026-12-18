@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -305,11 +306,12 @@ fn build_curl_script(
 
     if let Some(body_str) = body {
         let body_delim = unique_heredoc_delim("BAREMCP_CURL_BODY", body_str);
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             " --data-binary @-{redirect_out} <<'{body_delim}'\n{body_str}\n{body_delim}\n"
-        ));
+        );
     } else {
-        script.push_str(&format!("{redirect_out}\n"));
+        let _ = writeln!(script, "{redirect_out}");
     }
 
     Ok(script)
