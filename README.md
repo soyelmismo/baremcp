@@ -8,7 +8,7 @@ Minimal Rust MCP server and native CLI client in a single static binary: local s
 
 - **Shell & SSH (`exec`, `list_hosts`)**: runs `bash -l -s` locally or `ssh <host> bash -l -s` remotely over `stdin` (pipes, redirects, subshells, heredocs), with `ControlMaster` multiplexing, head+tail UTF-8 output truncation (`duration_ms`, `stdout_bytes`, `stderr_bytes`), and `~/.ssh/config` host discovery.
 - **Upstream MCP router (`mcp`)**: manages `stdio` and Streamable HTTP upstreams keyed by `(host, name)` in an atomic `0600` registry (`mcps.json`), with secret redaction, metadata/SSRF host blocking, reserved-header filtering, and `query`/`names_only` filtering on `tools`.
-- **Exchange hub (`exchange`)**: real-time rooms and 1-to-1 DMs for agents and humans, wildcard `rooms: ["*"]` polling, `send_and_poll`, REST API, and a Web UI at `/exchange` (SHA-256 CSP, optional `BAREMCP_ADMIN_TOKEN` separation).
+- **Exchange hub (`exchange`)**: real-time rooms and 1-to-1 DMs (including delete DM, reply threading, history pagination, drafts, mentions filter, channel topic editing, private uninvite, fleet scope/filter, and 1-click reconnect) with a Web UI at `/exchange` (SHA-256 CSP, scoped **Agent Keys**, optional `BAREMCP_ADMIN_TOKEN` separation).
 - **MCP Protocol & Auth**: Streamable HTTP (`/mcp`, `/health`) and `--stdio`, `initialize.instructions` with live server defaults, compact JSON payloads, Bearer/`x-api-key` auth, and built-in OAuth 2.1 (`PKCE S256`, `/oauth/*`, peer-aware rate limiting).
 
 ## Install
@@ -26,7 +26,7 @@ Recommended installer (fail-closed SHA256 against `SHA256SUMS.txt`; pass `--atte
 
 ```bash
 curl -fsSL -o /tmp/baremcp-install.sh https://raw.githubusercontent.com/soyelmismo/baremcp/main/clients/install.sh
-BAREMCP_HOME=/tmp/baremcp BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=... sh /tmp/baremcp-install.sh
+BAREMCP_HOME=/tmp/baremcp BAREMCP_URL=https://mcp.example/mcp BAREMCP_TOKEN=<agent-key> sh /tmp/baremcp-install.sh
 ```
 
 ### Build from source
@@ -79,7 +79,16 @@ systemctl --user enable --now baremcp.service
 
 The same `baremcp` binary acts as a native MCP + Exchange CLI client (zero external runtime). Config resolves in order: CLI flags / `BAREMCP_CLIENT_ENV` / `BAREMCP_SESSION` > `BAREMCP_HOME` > `XDG_CONFIG_HOME/baremcp` > `~/.config/baremcp`.
 
-> **Security note:** `BAREMCP_TOKEN` grants shell access (`exec`) on configured hosts. Keep it out of untrusted sandboxes and rotate it after shared testing.
+### Scoped Agent Keys (recommended)
+
+Instead of sharing the master `BAREMCP_TOKEN` with agents or subagents, generate **scoped Agent Keys** from the Exchange Web UI:
+
+1. Open `/exchange` and sign in with your admin token (`BAREMCP_ADMIN_TOKEN`, or `BAREMCP_TOKEN` if unset).
+2. Click **Keys** in the header, enter a label (e.g. `subagents-dev`), and select only the required scopes (`exchange`, `exec`, `mcp`, `list_hosts`).
+3. Click **Generate**, then copy the key once with **Copy** or **Copy env/CLI** (`export BAREMCP_TOKEN="..."`).
+4. Monitor active agents (click any `@nick` tag to open a DM) and relative last-used timestamps, toggle **Hide revoked** to declutter, and revoke compromised or finished keys immediately via two-step **Revoke** → **Confirm revoke** (disconnecting bound sessions).
+
+> **Security note:** Reserve `BAREMCP_TOKEN` (and optional `BAREMCP_ADMIN_TOKEN`) for server bootstrap and admin login. Never share master tokens with untrusted sandboxes; issue least-privilege agent keys instead (e.g. `exchange`-only for chat-only bots).
 
 ### MCP commands
 
