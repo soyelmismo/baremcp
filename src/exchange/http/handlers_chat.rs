@@ -87,7 +87,10 @@ pub(super) async fn create_room_handler(
 
 #[derive(Deserialize)]
 pub(super) struct RenameRoomHttpBody {
-    new_name: String,
+    #[serde(default)]
+    new_name: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
     member_token: Option<String>,
 }
 
@@ -102,14 +105,41 @@ pub(super) async fn rename_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
+    if body.new_name.is_none() && body.topic.is_none() {
+        return err_response(ExchangeError::InvalidParams(
+            "provide 'new_name' and/or 'topic'".to_string(),
+        ));
+    }
     let is_admin = is_admin_caller(&auth);
     let member_token = resolve_member_token(body.member_token, &headers);
-    match state
-        .hub
-        .rename_room(&room, &body.new_name, member_token.as_deref(), is_admin)
-    {
-        Ok(info) => Json(info).into_response(),
-        Err(e) => err_response(e),
+    let mut target_room = room;
+    let mut latest_info = None;
+    if let Some(new_name) = body.new_name {
+        match state
+            .hub
+            .rename_room(&target_room, &new_name, member_token.as_deref(), is_admin)
+        {
+            Ok(info) => {
+                target_room.clone_from(&info.name);
+                latest_info = Some(info);
+            }
+            Err(e) => return err_response(e),
+        }
+    }
+    if let Some(topic) = body.topic {
+        match state
+            .hub
+            .set_room_topic(&target_room, &topic, member_token.as_deref(), is_admin)
+        {
+            Ok(info) => latest_info = Some(info),
+            Err(e) => return err_response(e),
+        }
+    }
+    match latest_info {
+        Some(info) => Json(info).into_response(),
+        None => err_response(ExchangeError::InvalidParams(
+            "provide 'new_name' and/or 'topic'".to_string(),
+        )),
     }
 }
 
@@ -184,12 +214,33 @@ pub(super) async fn invite_room_handler(
         Err(rej) => return rej.into_response(),
     };
     let is_admin = is_admin_caller(&auth);
-    match state.hub.invite(
-        &room,
-        &body.target_nick,
-        body.member_token.as_deref(),
-        is_admin,
-    ) {
+    let member_token = resolve_member_token(body.member_token, &headers);
+    match state
+        .hub
+        .invite(&room, &body.target_nick, member_token.as_deref(), is_admin)
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+pub(super) async fn uninvite_room_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(room): Path<String>,
+    Json(body): Json<InviteBody>,
+) -> Response {
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
+    let is_admin = is_admin_caller(&auth);
+    let member_token = resolve_member_token(body.member_token, &headers);
+    match state
+        .hub
+        .uninvite(&room, &body.target_nick, member_token.as_deref(), is_admin)
+    {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_response(e),
     }

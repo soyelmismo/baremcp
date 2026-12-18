@@ -2,6 +2,7 @@ mod actions;
 mod members;
 mod messages;
 mod poll;
+mod room_admin;
 mod rooms;
 mod state;
 mod types;

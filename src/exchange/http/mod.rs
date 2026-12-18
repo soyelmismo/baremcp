@@ -22,7 +22,7 @@ use handlers_chat::{
     dm_send_to_nick_handler, history_handler, invite_room_handler, join_room_handler,
     list_dms_handler, open_dm_handler, part_room_handler, poll_get_handler, poll_post_handler,
     rename_room_handler, rooms_handler, search_handler, send_and_poll_handler,
-    send_message_handler,
+    send_message_handler, uninvite_room_handler,
 };
 use handlers_core::{
     auth_login_handler, auth_logout_handler, auth_status_handler, guide_handler, heartbeat_handler,
@@ -103,6 +103,10 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .route(
             "/exchange/api/rooms/{room}/invite",
             post(invite_room_handler),
+        )
+        .route(
+            "/exchange/api/rooms/{room}/uninvite",
+            post(uninvite_room_handler),
         )
         .route(
             "/exchange/api/rooms/{room}/messages",
