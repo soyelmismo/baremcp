@@ -1399,6 +1399,114 @@
   .key-revoked-badge { font-size: 11px; color: var(--muted); font-weight: 500; }
   .btn-xs { padding: 4px 9px; font-size: 12px; }
   .keys-empty { font-size: 12.5px; color: var(--muted); padding: 10px 4px; text-align: center; }
+
+  /* Step 3: Fleet filter, channel allowed members, Keys polish, reconnect button */
+  button.status-dot {
+    font: inherit;
+    font-size: 11px;
+    background: transparent;
+    border: 1px solid transparent;
+    cursor: default;
+    padding: 2px 6px;
+    border-radius: 999px;
+  }
+  button.status-dot.offline {
+    cursor: pointer;
+    border-color: var(--danger);
+    background: var(--danger-bg);
+  }
+  button.status-dot.offline:hover { filter: brightness(1.08); }
+  .members-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 2px 10px 8px;
+  }
+  .seg-toggle {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+  .seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 6px;
+    cursor: pointer;
+  }
+  .seg-btn.active {
+    background: var(--elevated);
+    color: var(--text);
+  }
+  .members-filter-in {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 8px;
+    font-size: 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+  }
+  .allowed-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .allowed-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text);
+  }
+  .allowed-remove {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .allowed-remove:hover { color: var(--danger); }
+  .keys-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .key-agent-btn {
+    border: 0;
+    background: rgba(63, 185, 80, 0.14);
+    color: var(--text);
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .key-agent-btn:hover { background: rgba(63, 185, 80, 0.28); }
+  .btn-danger-outline {
+    border-color: var(--danger) !important;
+    color: var(--danger) !important;
+    background: var(--danger-bg) !important;
+  }
+  .chat-topic.editable { cursor: pointer; }
+  .chat-topic.editable:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -1423,7 +1531,7 @@
       <div class="brand-left">
         <span class="brand-title">Exchange</span>
       </div>
-      <span id="conn-status" class="status-dot">Live</span>
+      <button id="conn-status" class="status-dot" type="button" title="Connected">Live</button>
     </div>
 
     <div class="side-scroll">
@@ -1437,11 +1545,21 @@
 
       <div class="section-head">
         <span>Direct Messages</span>
+        <button id="new-dm-btn" class="icon-btn" type="button" title="New direct message" aria-label="New direct message">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
       </div>
       <div id="dms-list" role="list"></div>
 
       <div class="section-head">
         <span>Online (<span id="online-count" class="tabular">0</span>)</span>
+      </div>
+      <div class="members-controls">
+        <div class="seg-toggle" role="group" aria-label="Online scope">
+          <button id="members-scope-all" class="seg-btn active" type="button" aria-pressed="true">All</button>
+          <button id="members-scope-room" class="seg-btn" type="button" aria-pressed="false">This channel</button>
+        </div>
+        <input id="members-filter-in" class="members-filter-in" type="search" placeholder="Filter online..." aria-label="Filter online members">
       </div>
       <div id="members-list" role="list"></div>
     </div>
@@ -1593,6 +1711,7 @@
       </button>
     </div>
     <p id="invite-dialog-desc" class="dialog-desc"></p>
+    <div id="invite-allowed-list" class="allowed-list"></div>
     <div class="field">
       <label for="invite-in">Nick</label>
       <input id="invite-in" class="input" required placeholder="agent1">
@@ -1608,20 +1727,44 @@
 <dialog id="rename-room-dialog" class="app-dialog" aria-labelledby="rename-room-title">
   <form id="rename-room-form" class="dialog-form">
     <div class="dialog-head">
-      <h2 id="rename-room-title">Rename channel</h2>
+      <h2 id="rename-room-title">Edit channel</h2>
       <button type="button" class="icon-btn" data-close-dialog="rename-room-dialog" aria-label="Close">
         <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
     <p id="rename-room-desc" class="dialog-desc"></p>
     <div class="field">
-      <label for="rename-room-in">New channel name</label>
+      <label for="rename-room-in">Channel name</label>
       <input id="rename-room-in" class="input" required maxlength="32" placeholder="ops-alerts">
+    </div>
+    <div class="field">
+      <label for="rename-room-topic-in">Topic (optional)</label>
+      <input id="rename-room-topic-in" class="input" maxlength="200" placeholder="Short description">
     </div>
     <div id="rename-room-error" class="error-text" role="alert"></div>
     <div class="dialog-actions">
       <button type="button" class="btn-ghost" data-close-dialog="rename-room-dialog">Cancel</button>
-      <button id="rename-room-submit" class="btn" type="submit">Rename</button>
+      <button id="rename-room-submit" class="btn" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dm-dialog" class="app-dialog" aria-labelledby="dm-dialog-title">
+  <form id="dm-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="dm-dialog-title">New direct message</h2>
+      <button type="button" class="icon-btn" data-close-dialog="dm-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="field">
+      <label for="dm-nick-in">Target nick</label>
+      <input id="dm-nick-in" class="input" required maxlength="32" placeholder="agent1">
+    </div>
+    <div id="dm-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="dm-dialog">Cancel</button>
+      <button id="dm-submit" class="btn" type="submit">Open DM</button>
     </div>
   </form>
 </dialog>
@@ -1637,7 +1780,7 @@
     <p id="confirm-dialog-desc" class="dialog-desc"></p>
     <div id="confirm-reason-wrap" class="field hidden">
       <label for="confirm-reason-in">Message to agent</label>
-      <input id="confirm-reason-in" class="input" maxlength="256" placeholder="te pidieron que salgas, puedes terminar tu turno">
+      <input id="confirm-reason-in" class="input" maxlength="256" placeholder="you have been asked to leave, you may wrap up your turn">
     </div>
     <div id="confirm-error" class="error-text" role="alert"></div>
     <div class="dialog-actions">
@@ -1670,7 +1813,14 @@
       <div class="key-reveal-row">
         <code id="keys-reveal-token" class="key-reveal-code"></code>
         <button id="keys-copy-btn" type="button" class="btn-ghost btn-xs">Copy</button>
+        <button id="keys-copy-env-btn" type="button" class="btn-ghost btn-xs">Copy env/CLI</button>
       </div>
+    </div>
+    <div class="keys-toolbar">
+      <label class="check-row" style="margin:0;">
+        <input id="keys-hide-revoked" type="checkbox"> Hide revoked
+      </label>
+      <span id="keys-count"></span>
     </div>
     <div id="keys-error" class="error-text" role="alert"></div>
     <div id="keys-list" class="keys-list"></div>
@@ -1698,7 +1848,7 @@
     reply: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
   };
 
-  const DEFAULT_KICK_REASON = "te pidieron que salgas, puedes terminar tu turno";
+  const DEFAULT_KICK_REASON = "you have been asked to leave, you may wrap up your turn";
 
   const state = {
     authRequired: false,
@@ -1737,6 +1887,13 @@
     loadingOlderRooms: new Set(),
     mentionsOnly: false,
     unseenBelow: 0,
+    membersScope: "all",
+    membersFilter: "",
+    keysCache: [],
+    keysHideRevoked: localStorage.getItem("exchange_keys_hide_revoked") === "true",
+    confirmRevokeKeyId: null,
+    confirmRevokeTimer: null,
+    isOnline: true,
   };
 
   function escapeHtml(str) {
@@ -1786,6 +1943,18 @@
       ? { month: "short", day: "numeric" }
       : { month: "short", day: "numeric", year: "numeric" };
     return d.toLocaleDateString("en-US", opts);
+  }
+
+  function fmtRelativeTime(ms) {
+    if (!ms) return "never used";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 60) return "just now";
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDay = Math.floor(diffHr / 24);
+    return `${diffDay}d ago`;
   }
 
   function getRoom(name) {
@@ -2193,8 +2362,10 @@
   }
 
   function setStatus(online) {
+    state.isOnline = Boolean(online);
     const el = $("conn-status");
-    el.textContent = online ? "Live" : "Reconnecting...";
+    el.textContent = online ? "Live" : "Reconnecting... (click)";
+    el.title = online ? "Connected" : "Click to reconnect now";
     el.classList.toggle("offline", !online);
   }
 
@@ -2380,7 +2551,7 @@
     const memberPart = state.members
       .map((m) => `${m.nick}|${m.role}|${m.activity || "idle"}|${m.active_tool || ""}|${m.assigned_role || ""}|${(m.tags || []).join(",")}`)
       .join(";");
-    return `${currentTheme()}::${state.nick}::${state.currentRoom}::${roomPart}::${memberPart}`;
+    return `${currentTheme()}::${state.nick}::${state.currentRoom}::${state.membersScope}::${state.membersFilter}::${roomPart}::${memberPart}`;
   }
 
   function renderSidebar(force = false) {
@@ -2415,7 +2586,7 @@
         const acts = document.createElement("div");
         acts.className = "nav-actions";
         acts.innerHTML =
-          `<button type="button" class="member-act-btn" data-act="rename-room" title="Rename #${escapeHtml(r.name)}" aria-label="Rename #${escapeHtml(r.name)}">${ICONS.edit}</button>` +
+          `<button type="button" class="member-act-btn" data-act="rename-room" title="Edit #${escapeHtml(r.name)}" aria-label="Edit #${escapeHtml(r.name)}">${ICONS.edit}</button>` +
           `<button type="button" class="member-act-btn danger" data-act="delete-room" title="Delete #${escapeHtml(r.name)}" aria-label="Delete #${escapeHtml(r.name)}">${ICONS.trash}</button>`;
         acts.querySelector('[data-act="rename-room"]').onclick = (ev) => {
           ev.stopPropagation();
@@ -2452,10 +2623,26 @@
       }
     }
 
-    $("online-count").textContent = String(state.members.length);
+    const currentRoomObj = getRoom(state.currentRoom);
+    const roomMemberSet = (state.membersScope === "room" && currentRoomObj && Array.isArray(currentRoomObj.members))
+      ? new Set(currentRoomObj.members)
+      : null;
+    const filterQ = (state.membersFilter || "").trim().toLowerCase();
+    const visibleMembers = state.members.filter((m) => {
+      if (roomMemberSet && !roomMemberSet.has(m.nick)) return false;
+      if (!filterQ) return true;
+      const hay = `${m.nick} ${m.role || ""} ${m.assigned_role || ""} ${(m.tags || []).join(" ")}`.toLowerCase();
+      return hay.includes(filterQ);
+    });
+    $("online-count").textContent = (visibleMembers.length === state.members.length)
+      ? String(state.members.length)
+      : `${visibleMembers.length}/${state.members.length}`;
     const ml = $("members-list");
     ml.innerHTML = "";
-    for (const m of state.members) {
+    if (visibleMembers.length === 0) {
+      ml.innerHTML = '<div class="section-empty">No matching members online</div>';
+    }
+    for (const m of visibleMembers) {
       const isSelf = m.nick === state.nick;
       const row = document.createElement("div");
       row.className = "member-row";
@@ -2609,6 +2796,8 @@
       peerMetaEl.className = "hidden";
       peerMetaEl.innerHTML = "";
       topicEl.textContent = room ? (room.topic || `${(room.members || []).length} online in room`) : "";
+      topicEl.classList.toggle("editable", Boolean(room && !room.is_dm && room.name !== "general"));
+      topicEl.title = (room && !room.is_dm && room.name !== "general") ? "Click to edit channel" : "";
       inputEl.placeholder = `Message #${state.currentRoom}... (@ to mention)`;
       $("invite-btn").classList.toggle("hidden", !(room && room.private && !room.is_dm));
     }
@@ -3422,9 +3611,11 @@
   function openRenameRoomDialog(roomName) {
     state.dialogOpId += 1;
     state.renameRoomTarget = roomName;
+    const room = getRoom(roomName);
     $("rename-room-submit").disabled = false;
-    $("rename-room-desc").textContent = `Rename #${roomName}. Joined agents will be migrated and notified automatically.`;
+    $("rename-room-desc").textContent = `Update #${roomName} name or topic. Joined agents are migrated automatically on rename.`;
     $("rename-room-in").value = roomName;
+    $("rename-room-topic-in").value = room ? (room.topic || "") : "";
     $("rename-room-error").textContent = "";
     $("rename-room-dialog").showModal();
     $("rename-room-in").focus();
@@ -3450,33 +3641,47 @@
     if (submitBtn.disabled) return;
     const oldName = state.renameRoomTarget;
     if (!oldName) return;
+    const room = getRoom(oldName);
+    const oldTopic = room ? (room.topic || "") : "";
     const newName = $("rename-room-in").value.trim().toLowerCase().replace(/^#/, "");
-    if (!newName || newName === oldName) {
-      $("rename-room-error").textContent = "Enter a different valid channel name.";
+    const newTopic = $("rename-room-topic-in").value.trim();
+    const nameChanged = Boolean(newName && newName !== oldName);
+    const topicChanged = newTopic !== oldTopic;
+    if (!newName) {
+      $("rename-room-error").textContent = "Channel name cannot be empty.";
+      return;
+    }
+    if (!nameChanged && !topicChanged) {
+      $("rename-room-error").textContent = "Change the name or topic to save.";
       return;
     }
     const opId = ++state.dialogOpId;
     submitBtn.disabled = true;
     $("rename-room-error").textContent = "";
     try {
+      const payload = { member_token: state.memberToken };
+      if (nameChanged) payload.new_name = newName;
+      if (topicChanged) payload.topic = newTopic;
       await api(`/rooms/${encodeURIComponent(oldName)}`, {
         method: "PATCH",
-        body: JSON.stringify({ new_name: newName, member_token: state.memberToken }),
+        body: JSON.stringify(payload),
       });
-      if (state.messagesByRoom.has(oldName)) {
-        const migrated = (state.messagesByRoom.get(oldName) || []).map((m) => ({ ...m, room: newName }));
-        state.messagesByRoom.set(newName, migrated);
-        state.messagesByRoom.delete(oldName);
+      if (nameChanged) {
+        if (state.messagesByRoom.has(oldName)) {
+          const migrated = (state.messagesByRoom.get(oldName) || []).map((m) => ({ ...m, room: newName }));
+          state.messagesByRoom.set(newName, migrated);
+          state.messagesByRoom.delete(oldName);
+        }
+        if (state.historyLoadedRooms.has(oldName)) {
+          state.historyLoadedRooms.add(newName);
+          state.historyLoadedRooms.delete(oldName);
+        }
+        if (state.unread.has(oldName)) {
+          state.unread.set(newName, state.unread.get(oldName));
+          state.unread.delete(oldName);
+        }
+        if (state.currentRoom === oldName) state.currentRoom = newName;
       }
-      if (state.historyLoadedRooms.has(oldName)) {
-        state.historyLoadedRooms.add(newName);
-        state.historyLoadedRooms.delete(oldName);
-      }
-      if (state.unread.has(oldName)) {
-        state.unread.set(newName, state.unread.get(oldName));
-        state.unread.delete(oldName);
-      }
-      if (state.currentRoom === oldName) state.currentRoom = newName;
       state.lastSidebarSig = "";
       state.lastStatusBarSig = "";
       if (state.dialogOpId === opId) {
@@ -3484,11 +3689,18 @@
         $("rename-room-dialog").close();
       }
       await loadSnapshot();
+      renderHeader();
       renderMessages(true);
-      showToast(`Renamed #${oldName} to #${newName}`);
+      if (nameChanged && topicChanged) {
+        showToast(`Updated #${newName} and topic`);
+      } else if (nameChanged) {
+        showToast(`Renamed #${oldName} to #${newName}`);
+      } else {
+        showToast(`Updated topic for #${oldName}`);
+      }
     } catch (err) {
       if (state.dialogOpId === opId) {
-        $("rename-room-error").textContent = err.message || "Failed to rename channel";
+        $("rename-room-error").textContent = err.message || "Failed to update channel";
       }
     } finally {
       if (state.dialogOpId === opId) {
@@ -3593,16 +3805,53 @@
     }
   };
 
+  function renderInviteAllowedList() {
+    const box = $("invite-allowed-list");
+    box.innerHTML = "";
+    const room = getRoom(state.currentRoom);
+    const allowed = (room && Array.isArray(room.allowed_members)) ? room.allowed_members : [];
+    for (const nick of allowed) {
+      const pill = document.createElement("span");
+      pill.className = "allowed-pill";
+      pill.innerHTML = `<span>@${escapeHtml(nick)}</span>`;
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "allowed-remove";
+      rmBtn.textContent = "×";
+      rmBtn.title = `Remove @${nick} from #${state.currentRoom}`;
+      rmBtn.setAttribute("aria-label", `Remove @${nick}`);
+      rmBtn.addEventListener("click", async () => {
+        rmBtn.disabled = true;
+        $("invite-error").textContent = "";
+        try {
+          await api(`/rooms/${encodeURIComponent(state.currentRoom)}/uninvite`, {
+            method: "POST",
+            body: JSON.stringify({ target_nick: nick, member_token: state.memberToken }),
+          });
+          await loadSnapshot();
+          renderInviteAllowedList();
+          showToast(`Removed @${nick} from #${state.currentRoom}`);
+        } catch (err) {
+          $("invite-error").textContent = err.message || "Failed to remove member";
+          rmBtn.disabled = false;
+        }
+      });
+      pill.appendChild(rmBtn);
+      box.appendChild(pill);
+    }
+  }
+
   $("invite-btn").onclick = () => {
-    $("invite-dialog-desc").textContent = `Invite a nick to private channel #${state.currentRoom}.`;
+    $("invite-dialog-desc").textContent = `Manage access for private channel #${state.currentRoom}.`;
     $("invite-in").value = "";
     $("invite-error").textContent = "";
+    renderInviteAllowedList();
     $("invite-dialog").showModal();
     $("invite-in").focus();
   };
   $("invite-form").onsubmit = async (ev) => {
     ev.preventDefault();
-    const nick = $("invite-in").value.trim();
+    const nick = $("invite-in").value.trim().replace(/^@/, "");
     if (!nick) return;
     const submitBtn = $("invite-submit");
     submitBtn.disabled = true;
@@ -3612,9 +3861,10 @@
         method: "POST",
         body: JSON.stringify({ target_nick: nick, member_token: state.memberToken }),
       });
-      $("invite-dialog").close();
+      $("invite-in").value = "";
       await loadSnapshot();
-      showToast(`Invited @${nick.replace(/^@/, "")}`);
+      renderInviteAllowedList();
+      showToast(`Invited @${nick}`);
     } catch (err) {
       $("invite-error").textContent = err.message || "Failed to invite member";
     } finally {
@@ -3747,35 +3997,70 @@
   });
 
   /* Agent keys management (admin only) */
+  function clearRevokeConfirm() {
+    state.confirmRevokeKeyId = null;
+    if (state.confirmRevokeTimer) {
+      clearTimeout(state.confirmRevokeTimer);
+      state.confirmRevokeTimer = null;
+    }
+  }
+
   function renderKeysList(keys) {
     const listEl = $("keys-list");
     listEl.innerHTML = "";
-    if (!keys || keys.length === 0) {
-      listEl.innerHTML = '<div class="keys-empty">No agent keys yet. Generate one above.</div>';
+    const allKeys = keys || [];
+    const activeCount = allKeys.filter((k) => !k.revoked_at_ms).length;
+    const revokedCount = allKeys.length - activeCount;
+    $("keys-count").textContent = `${activeCount} active · ${revokedCount} revoked`;
+    const shown = state.keysHideRevoked ? allKeys.filter((k) => !k.revoked_at_ms) : allKeys;
+    if (shown.length === 0) {
+      listEl.innerHTML = allKeys.length === 0
+        ? '<div class="keys-empty">No agent keys yet. Generate one above.</div>'
+        : '<div class="keys-empty">All keys are revoked. Uncheck "Hide revoked" to view them.</div>';
       return;
     }
-    for (const k of keys) {
+    for (const k of shown) {
       const revoked = Boolean(k.revoked_at_ms);
       const row = document.createElement("div");
       row.className = revoked ? "key-row revoked" : "key-row";
       const scopesHtml = (k.scopes || [])
         .map((s) => `<span class="key-scope-tag">${escapeHtml(s)}</span>`)
         .join("");
-      const activeNicks = k.active_nicks || [];
-      const agentsHtml = activeNicks.length > 0
-        ? activeNicks.map((n) => `<span class="key-agent-tag">@${escapeHtml(n)}</span>`).join("")
-        : '<span class="key-prefix">idle</span>';
+      const lastUsedLabel = fmtRelativeTime(k.last_used_ms);
       const title = k.label ? escapeHtml(k.label) : '<span class="key-prefix">unlabeled</span>';
       row.innerHTML = `
         <div class="key-meta">
           <div class="key-title-line">
             <span class="key-label">${title}</span>
             <span class="key-prefix">${escapeHtml(k.prefix)}…</span>
+            <span class="key-prefix">· ${escapeHtml(lastUsedLabel)}</span>
           </div>
-          <div class="key-sub-line">${scopesHtml}${agentsHtml}</div>
+          <div class="key-sub-line">${scopesHtml}<span class="key-agents-slot"></span></div>
         </div>
         <div class="key-actions"></div>
       `;
+      const agentsSlot = row.querySelector(".key-agents-slot");
+      const activeNicks = k.active_nicks || [];
+      if (activeNicks.length > 0) {
+        for (const n of activeNicks) {
+          const abtn = document.createElement("button");
+          abtn.type = "button";
+          abtn.className = "key-agent-btn";
+          abtn.textContent = `@${n}`;
+          abtn.title = `Open DM with @${n}`;
+          abtn.addEventListener("click", async () => {
+            $("keys-dialog").close();
+            await openDm(n);
+          });
+          agentsSlot.appendChild(abtn);
+        }
+      } else {
+        const idle = document.createElement("span");
+        idle.className = "key-prefix";
+        idle.textContent = "idle";
+        agentsSlot.appendChild(idle);
+      }
+
       const actionsEl = row.querySelector(".key-actions");
       if (revoked) {
         const badge = document.createElement("span");
@@ -3783,11 +4068,23 @@
         badge.textContent = "Revoked";
         actionsEl.appendChild(badge);
       } else {
+        const confirming = state.confirmRevokeKeyId === k.id;
         const revBtn = document.createElement("button");
         revBtn.type = "button";
-        revBtn.className = "btn-ghost btn-xs";
-        revBtn.textContent = "Revoke";
+        revBtn.className = confirming ? "btn-ghost btn-xs btn-danger-outline" : "btn-ghost btn-xs";
+        revBtn.textContent = confirming ? "Confirm revoke" : "Revoke";
         revBtn.addEventListener("click", async () => {
+          if (state.confirmRevokeKeyId !== k.id) {
+            clearRevokeConfirm();
+            state.confirmRevokeKeyId = k.id;
+            renderKeysList(state.keysCache);
+            state.confirmRevokeTimer = setTimeout(() => {
+              clearRevokeConfirm();
+              renderKeysList(state.keysCache);
+            }, 4000);
+            return;
+          }
+          clearRevokeConfirm();
           revBtn.disabled = true;
           $("keys-error").textContent = "";
           try {
@@ -3811,17 +4108,27 @@
     $("keys-error").textContent = "";
     try {
       const data = await api("/keys");
-      renderKeysList(data.keys || []);
+      state.keysCache = data.keys || [];
+      renderKeysList(state.keysCache);
     } catch (err) {
       $("keys-error").textContent = err.message || "Failed to load keys";
     }
   }
 
+  $("keys-hide-revoked").checked = state.keysHideRevoked;
+  $("keys-hide-revoked").addEventListener("change", (ev) => {
+    state.keysHideRevoked = Boolean(ev.target.checked);
+    try { localStorage.setItem("exchange_keys_hide_revoked", String(state.keysHideRevoked)); } catch (_) {}
+    renderKeysList(state.keysCache);
+  });
+
   $("keys-btn").addEventListener("click", async () => {
+    clearRevokeConfirm();
     $("keys-reveal").classList.add("hidden");
     $("keys-reveal-token").textContent = "";
     $("keys-error").textContent = "";
     $("key-label-in").value = "";
+    $("keys-hide-revoked").checked = state.keysHideRevoked;
     $("keys-dialog").showModal();
     await loadAgentKeys();
     $("key-label-in").focus();
@@ -3835,6 +4142,96 @@
       showToast("Key copied");
     } catch (_) {
       showToast("Copy failed — select and copy manually");
+    }
+  });
+
+  $("keys-copy-env-btn").addEventListener("click", async () => {
+    const token = $("keys-reveal-token").textContent || "";
+    if (!token) return;
+    const snippet = `export BAREMCP_TOKEN="${token}"`;
+    try {
+      await navigator.clipboard.writeText(snippet);
+      showToast("Env snippet copied");
+    } catch (_) {
+      showToast("Copy failed — select and copy manually");
+    }
+  });
+
+  /* Step 3 listeners: Fleet toggle/filter, New DM dialog, Topic edit, 1-click reconnect */
+  function syncMembersScopeBtns() {
+    const allBtn = $("members-scope-all");
+    const roomBtn = $("members-scope-room");
+    const isRoom = state.membersScope === "room";
+    allBtn.classList.toggle("active", !isRoom);
+    allBtn.setAttribute("aria-pressed", !isRoom ? "true" : "false");
+    roomBtn.classList.toggle("active", isRoom);
+    roomBtn.setAttribute("aria-pressed", isRoom ? "true" : "false");
+  }
+  $("members-scope-all").addEventListener("click", () => {
+    state.membersScope = "all";
+    syncMembersScopeBtns();
+    renderSidebar(true);
+  });
+  $("members-scope-room").addEventListener("click", () => {
+    state.membersScope = "room";
+    syncMembersScopeBtns();
+    renderSidebar(true);
+  });
+  $("members-filter-in").addEventListener("input", (ev) => {
+    state.membersFilter = ev.target.value || "";
+    renderSidebar(true);
+  });
+
+  $("room-topic").addEventListener("click", () => {
+    const room = getRoom(state.currentRoom);
+    if (room && !room.is_dm && room.name !== "general") {
+      openRenameRoomDialog(room.name);
+    }
+  });
+
+  $("new-dm-btn").addEventListener("click", () => {
+    $("dm-error").textContent = "";
+    $("dm-nick-in").value = "";
+    $("dm-dialog").showModal();
+    $("dm-nick-in").focus();
+  });
+  $("dm-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const target = $("dm-nick-in").value.trim().replace(/^@/, "");
+    if (!target) return;
+    const submitBtn = $("dm-submit");
+    submitBtn.disabled = true;
+    $("dm-error").textContent = "";
+    try {
+      await openDm(target);
+      $("dm-dialog").close();
+    } catch (err) {
+      $("dm-error").textContent = err.message || "Could not open DM";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  $("conn-status").addEventListener("click", async () => {
+    if (state.isOnline) return;
+    showToast("Reconnecting...");
+    stopLoops();
+    try {
+      if (!state.memberToken) {
+        await registerHuman();
+      }
+      await loadSnapshot();
+      await loadHistory(state.currentRoom);
+      renderSidebar(true);
+      renderHeader();
+      renderMessages(true);
+      startHeartbeat();
+      startPollLoop();
+      setStatus(true);
+      showToast("Reconnected");
+    } catch (err) {
+      setStatus(false);
+      showToast(err.message || "Reconnect failed", "error");
     }
   });
 
