@@ -299,3 +299,37 @@ fn ssh_strict_host_key_checking_defaults_to_accept_new_and_supports_yes() {
         "StrictHostKeyChecking=yes"
     );
 }
+
+#[tokio::test]
+async fn read_head_tail_preserves_head_and_tail_with_utf8_boundaries() {
+    use baremcp::shell::read_head_tail_cancelable;
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let payload = format!("HEADER-START\n{}\nFINAL-ERROR-LINE", "x".repeat(400));
+    let res = read_head_tail_cancelable(Cursor::new(payload.as_bytes()), 120, rx.clone())
+        .await
+        .expect("read_head_tail_cancelable");
+    assert!(res.truncated);
+    assert_eq!(res.total_bytes, payload.len());
+    assert!(res.text.starts_with("HEADER-START"));
+    assert!(res.text.ends_with("FINAL-ERROR-LINE"));
+    assert!(res.text.contains("bytes omitted"));
+
+    // Multibyte UTF-8 at cut boundaries does not produce replacement chars
+    let utf8_payload = "é".repeat(100);
+    let res_utf8 = read_head_tail_cancelable(Cursor::new(utf8_payload.as_bytes()), 41, rx.clone())
+        .await
+        .expect("utf8 head tail");
+    assert!(res_utf8.truncated);
+    assert_eq!(res_utf8.total_bytes, utf8_payload.len());
+    assert!(!res_utf8.text.contains('\u{FFFD}'));
+
+    // Non-truncated read keeps full text without marker
+    let short = "short-ok";
+    let res_short = read_head_tail_cancelable(Cursor::new(short.as_bytes()), 64, rx)
+        .await
+        .expect("short read");
+    assert!(!res_short.truncated);
+    assert_eq!(res_short.text, short);
+    assert_eq!(res_short.total_bytes, short.len());
+}

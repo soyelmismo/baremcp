@@ -324,3 +324,33 @@ fn ssh_master_lock_map_prunes_idle_entries_at_capacity() {
         map.get("active-host").expect("active")
     ));
 }
+
+#[tokio::test]
+async fn local_exec_reports_duration_byte_counts_and_head_tail_truncation() {
+    let cfg = ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 160,
+    };
+    let out = run_exec(
+        &cfg,
+        ExecRequest {
+            command: "printf 'START_MARKER\n'; head -c 500 /dev/zero | tr '\0' 'A'; printf '\nEND_MARKER'".to_string(),
+            host: None,
+            cwd: None,
+            timeout_secs: Some(5),
+            env: None,
+        },
+    )
+    .await
+    .expect("exec should succeed");
+
+    assert_eq!(out.exit_code, 0);
+    assert!(out.truncated);
+    assert!(out.stdout_bytes >= 500);
+    assert_eq!(out.stderr_bytes, 0);
+    assert!(out.duration_ms < 5_000);
+    assert!(out.stdout.starts_with("START_MARKER"));
+    assert!(out.stdout.ends_with("END_MARKER"));
+    assert!(out.stdout.contains("bytes omitted"));
+}

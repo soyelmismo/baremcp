@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::shell::{
-    build_stdin_script, is_local_host, is_valid_env_key, read_capped_cancelable,
+    CappedRead, build_stdin_script, is_local_host, is_valid_env_key, read_head_tail_cancelable,
     ssh_control_socket_path, ssh_strict_host_key_checking, validate_ssh_host,
 };
 
@@ -44,6 +44,9 @@ pub struct ExecOutput {
     pub stderr: String,
     pub timed_out: bool,
     pub truncated: bool,
+    pub duration_ms: u64,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
 }
 
 fn exit_status_code(status: ExitStatus) -> i32 {
@@ -207,10 +210,10 @@ pub(crate) async fn ensure_ssh_control_master(
 }
 
 async fn drain_output(
-    mut task: tokio::task::JoinHandle<std::io::Result<(String, bool)>>,
+    mut task: tokio::task::JoinHandle<std::io::Result<CappedRead>>,
     stop_tx: watch::Sender<bool>,
     stream_name: &str,
-) -> Result<(String, bool), String> {
+) -> Result<CappedRead, String> {
     match tokio::time::timeout(Duration::from_millis(250), &mut task).await {
         Ok(join_res) => join_res
             .map_err(|e| format!("{stream_name} reader join error: {e}"))?
@@ -223,7 +226,11 @@ async fn drain_output(
                     .map_err(|e| format!("{stream_name} read error: {e}")),
                 Err(_) => {
                     task.abort();
-                    Ok((String::new(), true))
+                    Ok(CappedRead {
+                        text: String::new(),
+                        truncated: true,
+                        total_bytes: 0,
+                    })
                 }
             }
         }
@@ -231,11 +238,12 @@ async fn drain_output(
 }
 
 pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, String> {
+    let started_at = Instant::now();
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(cfg.default_timeout_secs)
         .clamp(1, 3600);
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = started_at + Duration::from_secs(timeout_secs);
     let local = is_local_host(req.host.as_deref());
     let host_label = if local {
         "local".to_string()
@@ -303,6 +311,9 @@ pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, 
                 stderr: String::new(),
                 timed_out: true,
                 truncated: false,
+                duration_ms: started_at.elapsed().as_millis() as u64,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
             });
         }
 
@@ -357,12 +368,12 @@ pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, 
     let max_bytes = cfg.max_output_bytes;
     let (stdout_stop_tx, stdout_stop_rx) = watch::channel(false);
     let (stderr_stop_tx, stderr_stop_rx) = watch::channel(false);
-    let stdout_task = tokio::spawn(read_capped_cancelable(
+    let stdout_task = tokio::spawn(read_head_tail_cancelable(
         stdout_pipe,
         max_bytes,
         stdout_stop_rx,
     ));
-    let stderr_task = tokio::spawn(read_capped_cancelable(
+    let stderr_task = tokio::spawn(read_head_tail_cancelable(
         stderr_pipe,
         max_bytes,
         stderr_stop_rx,
@@ -453,15 +464,18 @@ pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, 
         drain_output(stdout_task, stdout_stop_tx, "stdout"),
         drain_output(stderr_task, stderr_stop_tx, "stderr"),
     );
-    let (stdout, out_trunc) = stdout_res?;
-    let (stderr, err_trunc) = stderr_res?;
+    let stdout_read = stdout_res?;
+    let stderr_read = stderr_res?;
 
     Ok(ExecOutput {
         host: host_label,
         exit_code,
-        stdout,
-        stderr,
+        stdout: stdout_read.text,
+        stderr: stderr_read.text,
         timed_out,
-        truncated: out_trunc || err_trunc,
+        truncated: stdout_read.truncated || stderr_read.truncated,
+        duration_ms: started_at.elapsed().as_millis() as u64,
+        stdout_bytes: stdout_read.total_bytes,
+        stderr_bytes: stderr_read.total_bytes,
     })
 }

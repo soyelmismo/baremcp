@@ -494,3 +494,61 @@ async fn upstream_http_blocks_metadata_urls_and_reserved_headers() {
         let _ = std::fs::remove_dir_all(parent);
     }
 }
+
+#[tokio::test]
+async fn mcp_tools_supports_query_and_names_only_filters() {
+    let reg_path = temp_registry_path("tools-filter");
+    let server = server_with_registry(reg_path.clone());
+    let bin = env!("CARGO_BIN_EXE_baremcp");
+    let cmd = format!("'{}' --stdio", bin.replace('\'', "'\\''"));
+
+    let (is_err, out) = call_mcp_tool(
+        &server,
+        json!({
+            "action": "add",
+            "name": "self-filter",
+            "command": cmd
+        }),
+    )
+    .await;
+    assert!(!is_err, "add stdio upstream failed: {out}");
+
+    // Filter by query + names_only
+    let (is_err, out) = call_mcp_tool(
+        &server,
+        json!({
+            "action": "tools",
+            "name": "self-filter",
+            "query": "SSH",
+            "names_only": true
+        }),
+    )
+    .await;
+    assert!(!is_err, "filtered tools failed: {out}");
+    assert_eq!(out["total_tools"], json!(4));
+    let tools = out["tools"].as_array().expect("tools array");
+    assert!(!tools.is_empty());
+    assert!(tools.len() < 4);
+    for t in tools {
+        assert!(t.get("name").is_some());
+        assert!(
+            t.get("inputSchema").is_none(),
+            "names_only should omit inputSchema: {t}"
+        );
+    }
+
+    // query/names_only rejected on non-tools actions
+    assert_invalid_params(
+        &server,
+        json!({
+            "action": "list",
+            "query": "exec"
+        }),
+        "query disallowed on list",
+    )
+    .await;
+
+    if let Some(parent) = reg_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}

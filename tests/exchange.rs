@@ -5746,3 +5746,116 @@ fn open_dm_enforces_per_member_quota() {
         "expected Conflict when exceeding per-member DM quota, got: {over:?}"
     );
 }
+
+#[tokio::test]
+async fn poll_includes_server_ts_ms_supports_wildcard_rooms_and_history_lists_visible_rooms() {
+    let hub = ExchangeHub::new_in_memory();
+    let alice = hub
+        .register(RegisterParams {
+            nick: "alice-ux".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register alice");
+    let bob = hub
+        .register(RegisterParams {
+            nick: "bob-ux".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec!["general".to_string()],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register bob");
+
+    hub.create_room(
+        CreateRoomParams {
+            name: "dev-new".into(),
+            topic: "dev topic".into(),
+            private: false,
+            allowed_members: vec![],
+        },
+        Some(&bob.member_token),
+        false,
+    )
+    .expect("create public room");
+    hub.create_room(
+        CreateRoomParams {
+            name: "secret-room".into(),
+            topic: String::new(),
+            private: true,
+            allowed_members: vec![],
+        },
+        Some(&bob.member_token),
+        false,
+    )
+    .expect("create private room");
+
+    // History on nonexistent room suggests visible public rooms without leaking private ones
+    let err = hub
+        .history(
+            HistoryParams {
+                member_token: Some(alice.member_token.clone()),
+                room: Some("does-not-exist".to_string()),
+                limit: Some(5),
+                since_seq: None,
+                before_seq: None,
+            },
+            false,
+        )
+        .expect_err("missing room should error");
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("room 'does-not-exist' not found"));
+    assert!(err_msg.contains("visible rooms:"));
+    assert!(err_msg.contains("dev-new"));
+    assert!(
+        !err_msg.contains("secret-room"),
+        "private room must not leak in visible rooms hint: {err_msg}"
+    );
+
+    // Bob posts in dev-new (which Alice has not joined)
+    hub.send(SendParams {
+        member_token: bob.member_token.clone(),
+        room: Some("dev-new".to_string()),
+        text: "hello new room".to_string(),
+        reply_to: None,
+    })
+    .expect("send in dev-new");
+
+    // Alice polls with rooms: ["*"] and receives the message plus server_ts_ms
+    let polled = hub
+        .poll(
+            PollParams {
+                member_token: Some(alice.member_token.clone()),
+                since_seq: Some(0),
+                rooms: vec!["*".to_string()],
+                timeout_secs: Some(0),
+                mentions_only: false,
+                limit: Some(20),
+                include_state: false,
+                wake_on_state: false,
+                all_rooms: false,
+                include_self: false,
+                compact: true,
+                coalesce_ms: 0,
+            },
+            false,
+        )
+        .await
+        .expect("wildcard poll");
+    assert!(polled.server_ts_ms > 0);
+    assert!(
+        polled
+            .messages
+            .iter()
+            .any(|m| m.room == "dev-new" && m.text == "hello new room"),
+        "wildcard poll should deliver messages from newly created visible rooms"
+    );
+}

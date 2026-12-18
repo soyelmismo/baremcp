@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::Ipv6Addr;
@@ -325,6 +325,161 @@ pub async fn read_capped_cancelable<R: AsyncRead + Unpin>(
     }
 
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CappedRead {
+    pub text: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
+fn trim_incomplete_utf8_head(buf: &mut Vec<u8>) {
+    let mut drop_n = 0usize;
+    while drop_n < buf.len() && drop_n < 3 && (buf[drop_n] & 0b1100_0000) == 0b1000_0000 {
+        drop_n += 1;
+    }
+    if drop_n > 0 {
+        buf.drain(..drop_n);
+    }
+}
+
+pub async fn read_head_tail_cancelable<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<CappedRead> {
+    let mut head_buf: Vec<u8> = Vec::new();
+    let mut tail_buf: VecDeque<u8> = VecDeque::new();
+    let mut overflowed = false;
+    let mut canceled = false;
+    let mut total_bytes: usize = 0;
+    let mut chunk = [0u8; 8192];
+
+    let head_cap = max_bytes / 4;
+    let tail_cap = max_bytes.saturating_sub(head_cap);
+
+    let push_tail = |tail: &mut VecDeque<u8>, bytes: &[u8], cap: usize| {
+        if cap == 0 || bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= cap {
+            tail.clear();
+            tail.extend(&bytes[bytes.len() - cap..]);
+            return;
+        }
+        let excess = (tail.len() + bytes.len()).saturating_sub(cap);
+        if excess > 0 {
+            tail.drain(..excess);
+        }
+        tail.extend(bytes);
+    };
+
+    loop {
+        if *stop_rx.borrow() {
+            canceled = true;
+            break;
+        }
+        let n = tokio::select! {
+            biased;
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    canceled = true;
+                    break;
+                }
+                continue;
+            }
+            res = reader.read(&mut chunk) => res?,
+        };
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n);
+        let data = &chunk[..n];
+
+        if max_bytes == 0 {
+            overflowed = true;
+            continue;
+        }
+
+        if !overflowed {
+            if head_buf.len() + n <= max_bytes {
+                head_buf.extend_from_slice(data);
+            } else {
+                overflowed = true;
+                if tail_cap > 0 {
+                    tail_buf.reserve(tail_cap.min(64 * 1024));
+                }
+                if head_buf.len() > head_cap {
+                    push_tail(&mut tail_buf, &head_buf[head_cap..], tail_cap);
+                    head_buf.truncate(head_cap);
+                } else {
+                    let need_head = head_cap - head_buf.len();
+                    let take = need_head.min(n);
+                    head_buf.extend_from_slice(&data[..take]);
+                    push_tail(&mut tail_buf, &data[take..], tail_cap);
+                    continue;
+                }
+                push_tail(&mut tail_buf, data, tail_cap);
+            }
+        } else {
+            push_tail(&mut tail_buf, data, tail_cap);
+        }
+    }
+
+    let truncated = overflowed || canceled;
+    if !overflowed {
+        if truncated {
+            trim_incomplete_utf8_tail(&mut head_buf);
+        }
+        return Ok(CappedRead {
+            text: String::from_utf8_lossy(&head_buf).into_owned(),
+            truncated,
+            total_bytes,
+        });
+    }
+
+    if max_bytes == 0 {
+        return Ok(CappedRead {
+            text: String::new(),
+            truncated: true,
+            total_bytes,
+        });
+    }
+
+    trim_incomplete_utf8_tail(&mut head_buf);
+    let mut tail_vec: Vec<u8> = tail_buf.into_iter().collect();
+    trim_incomplete_utf8_head(&mut tail_vec);
+    let omitted = total_bytes.saturating_sub(head_buf.len() + tail_vec.len());
+
+    let head_str = String::from_utf8_lossy(&head_buf);
+    let tail_str = String::from_utf8_lossy(&tail_vec);
+
+    let text = if omitted == 0 {
+        format!("{head_str}{tail_str}")
+    } else if head_buf.is_empty() {
+        format!(
+            "[... {omitted} bytes omitted ...]
+{tail_str}"
+        )
+    } else if tail_vec.is_empty() {
+        format!(
+            "{head_str}
+[... {omitted} bytes omitted ...]"
+        )
+    } else {
+        format!(
+            "{head_str}
+[... {omitted} bytes omitted ...]
+{tail_str}"
+        )
+    };
+
+    Ok(CappedRead {
+        text,
+        truncated: true,
+        total_bytes,
+    })
 }
 
 pub fn ssh_strict_host_key_checking_from(val: Option<&str>) -> &'static str {

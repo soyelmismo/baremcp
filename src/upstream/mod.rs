@@ -55,6 +55,8 @@ impl UpstreamManager {
                         ("timeout_secs", req.timeout_secs.is_some()),
                         ("tool", req.tool.is_some()),
                         ("arguments", req.arguments.is_some()),
+                        ("query", req.query.is_some()),
+                        ("names_only", req.names_only.is_some()),
                     ],
                 )?;
                 if let Some(host) = req.host.as_deref() {
@@ -74,6 +76,8 @@ impl UpstreamManager {
                     &[
                         ("tool", req.tool.is_some()),
                         ("arguments", req.arguments.is_some()),
+                        ("query", req.query.is_some()),
+                        ("names_only", req.names_only.is_some()),
                     ],
                 )?;
                 let name = req
@@ -178,6 +182,8 @@ impl UpstreamManager {
                         ("timeout_secs", req.timeout_secs.is_some()),
                         ("tool", req.tool.is_some()),
                         ("arguments", req.arguments.is_some()),
+                        ("query", req.query.is_some()),
+                        ("names_only", req.names_only.is_some()),
                     ],
                 )?;
                 let name = req
@@ -238,10 +244,54 @@ impl UpstreamManager {
                     .dispatch_upstream(&entry, "tools/list", json!({}))
                     .await
                     .map_err(McpActionError::Execution)?;
+                let raw_tools = result
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total_tools = raw_tools.len();
+                let query_lc = req
+                    .query
+                    .as_deref()
+                    .map(|q| q.trim().to_ascii_lowercase())
+                    .filter(|q| !q.is_empty());
+                let names_only = req.names_only.unwrap_or(false);
+                let filtered: Vec<Value> = raw_tools
+                    .into_iter()
+                    .filter(|t| {
+                        let Some(ref q) = query_lc else {
+                            return true;
+                        };
+                        let name_match = t
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(q));
+                        let desc_match = t
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(q));
+                        name_match || desc_match
+                    })
+                    .map(|t| {
+                        if names_only {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(n) = t.get("name") {
+                                obj.insert("name".to_string(), n.clone());
+                            }
+                            if let Some(d) = t.get("description") {
+                                obj.insert("description".to_string(), d.clone());
+                            }
+                            Value::Object(obj)
+                        } else {
+                            t
+                        }
+                    })
+                    .collect();
                 Ok(json!({
                     "mcp": entry.name,
                     "host": entry.host,
-                    "tools": result.get("tools").cloned().unwrap_or_else(|| json!([]))
+                    "total_tools": total_tools,
+                    "tools": filtered
                 }))
             }
             "call" => {
@@ -254,6 +304,8 @@ impl UpstreamManager {
                         ("env", req.env.is_some()),
                         ("headers", req.headers.is_some()),
                         ("timeout_secs", req.timeout_secs.is_some()),
+                        ("query", req.query.is_some()),
+                        ("names_only", req.names_only.is_some()),
                     ],
                 )?;
                 let name = req
@@ -351,6 +403,10 @@ pub struct McpActionRequest {
     pub tool: Option<String>,
     #[serde(default)]
     pub arguments: Option<Value>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub names_only: Option<bool>,
 }
 
 fn reject_disallowed_fields(

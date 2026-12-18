@@ -494,6 +494,7 @@ pub struct PollParams {
 pub struct PollResult {
     pub messages: Vec<Message>,
     pub next_seq: u64,
+    pub server_ts_ms: u64,
     pub online_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rooms: Option<Vec<RoomInfo>>,
@@ -977,9 +978,9 @@ impl ExchangeHub {
                         prior_pending_notices: existing.pending_notices.clone(),
                     }
                 } else {
+                    let rem = existing.expires_at_ms().saturating_sub(now) / 1000;
                     return Err(ExchangeError::Conflict(format!(
-                        "nick '{nick}' is already claimed by an active session (expires in {}s)",
-                        existing.expires_at_ms().saturating_sub(now) / 1000
+                        "nick '{nick}' is already claimed by an active session (expires in {rem}s); wait {rem}s or register with a different nick"
                     )));
                 }
             } else {
@@ -1242,7 +1243,7 @@ impl ExchangeHub {
             guard.prune_expired(now);
             let Some(nick) = guard.token_to_nick.remove(&hash) else {
                 return Err(ExchangeError::Unauthorized(
-                    "invalid or expired member_token".to_string(),
+                    "invalid or expired member_token; register again".to_string(),
                 ));
             };
             let session_removed = if let Some(session) = guard.members.get_mut(&nick) {
@@ -2227,8 +2228,13 @@ impl ExchangeHub {
         };
 
         let Some(room) = guard.rooms.get(&room_name) else {
+            let hint = if is_dm_room_name(&room_name) {
+                String::new()
+            } else {
+                visible_rooms_suffix(&guard, viewer.as_deref(), is_admin)
+            };
             return Err(ExchangeError::NotFound(format!(
-                "room '{room_name}' not found"
+                "room '{room_name}' not found{hint}"
             )));
         };
         if room.is_dm {
@@ -2359,11 +2365,15 @@ impl ExchangeHub {
                 "rooms filter cannot exceed {MAX_POLL_ROOMS_FILTER} entries"
             )));
         }
+        let wildcard_rooms = params.rooms.iter().any(|r| r.trim() == "*");
         let mut requested_rooms = BTreeSet::new();
-        for r in &params.rooms {
-            requested_rooms.insert(normalize_room(r)?);
+        if !wildcard_rooms {
+            for r in &params.rooms {
+                requested_rooms.insert(normalize_room(r)?);
+            }
         }
-        let has_explicit_room_filter = !requested_rooms.is_empty();
+        let has_explicit_room_filter = !wildcard_rooms && !requested_rooms.is_empty();
+        let effective_all_rooms = params.all_rooms || wildcard_rooms;
 
         let mut rx = self.events.subscribe();
         let mut shutdown_rx = self.shutdown.subscribe();
@@ -2435,9 +2445,7 @@ impl ExchangeHub {
                     }
                 }
                 (set, true)
-            } else if !params.all_rooms
-                && let Some(mrooms) = member_rooms
-            {
+            } else if !effective_all_rooms && let Some(mrooms) = member_rooms {
                 (mrooms, true)
             } else {
                 (BTreeSet::new(), false)
@@ -2783,6 +2791,7 @@ impl ExchangeHub {
         Ok(PollResult {
             messages: msgs,
             next_seq,
+            server_ts_ms: now_ms(),
             online_count,
             rooms,
             members,
@@ -3325,10 +3334,26 @@ struct CollectQuery<'a> {
     is_admin: bool,
 }
 
+fn visible_rooms_suffix(state: &HubState, viewer: Option<&str>, is_admin: bool) -> String {
+    let mut visible: Vec<&str> = state
+        .rooms
+        .values()
+        .filter(|r| !r.is_dm && r.can_access(viewer, is_admin))
+        .map(|r| r.name.as_str())
+        .take(20)
+        .collect();
+    if visible.is_empty() {
+        return String::new();
+    }
+    visible.sort_unstable();
+    format!(" (visible rooms: {})", visible.join(", "))
+}
+
 fn empty_poll_result(next_seq: u64) -> PollResult {
     PollResult {
         messages: Vec::new(),
         next_seq,
+        server_ts_ms: now_ms(),
         online_count: 0,
         rooms: None,
         members: None,

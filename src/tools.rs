@@ -23,6 +23,8 @@ const ALLOWED_MCP_KEYS: &[&str] = &[
     "timeout_secs",
     "tool",
     "arguments",
+    "query",
+    "names_only",
 ];
 
 const ALLOWED_EXCHANGE_KEYS: &[&str] = &[
@@ -202,6 +204,14 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
                     "arguments": {
                         "type": "object",
                         "description": "For action 'call': JSON object of arguments forwarded to the upstream MCP tool."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "For action 'tools': optional case-insensitive substring filter matching tool name or description."
+                    },
+                    "names_only": {
+                        "type": "boolean",
+                        "description": "For action 'tools': if true, return only tool name and description without full inputSchema."
                     }
                 },
                 "required": ["action"],
@@ -277,7 +287,7 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
                     "rooms": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional list of rooms for 'register' or 'poll'."
+                        "description": "Optional list of rooms for 'register' or 'poll' (pass ['*'] in 'poll' to watch all visible rooms)."
                     },
                     "new_name": {
                         "type": "string",
@@ -382,7 +392,7 @@ fn mcp_action_hint(action: Option<&str>) -> &'static str {
             "for action 'add': required [name, command|url], optional [host, cwd, env, headers, timeout_secs] (no 'transport' field)"
         }
         Some("remove") => "for action 'remove': required [name], optional [host]",
-        Some("tools") => "for action 'tools': required [name], optional [host]",
+        Some("tools") => "for action 'tools': required [name], optional [host, query, names_only]",
         Some("call") => "for action 'call': required [name, tool], optional [host, arguments]",
         _ => "valid actions: list, add, remove, tools, call",
     }
