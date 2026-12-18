@@ -288,24 +288,23 @@ impl AgentKeyStore {
             revoked_at_ms: None,
         };
 
-        let snapshot = {
-            let mut guard = self
-                .records
-                .write()
-                .map_err(|_| ExchangeError::Internal("agent key store lock poisoned".into()))?;
-            let active_count = guard.iter().filter(|r| !r.is_revoked()).count();
-            if active_count >= MAX_AGENT_KEYS {
-                return Err(ExchangeError::TooManyRequests(format!(
-                    "maximum active agent keys ({MAX_AGENT_KEYS}) reached"
-                )));
-            }
-            guard.push(record.clone());
-            guard.clone()
-        };
-
-        if let Some(path) = self.file_path.as_deref() {
-            save_keys_to_disk(path, &snapshot)?;
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| ExchangeError::Internal("agent key store lock poisoned".into()))?;
+        let active_count = guard.iter().filter(|r| !r.is_revoked()).count();
+        if active_count >= MAX_AGENT_KEYS {
+            return Err(ExchangeError::TooManyRequests(format!(
+                "maximum active agent keys ({MAX_AGENT_KEYS}) reached"
+            )));
         }
+        let mut next = guard.clone();
+        next.push(record.clone());
+        if let Some(path) = self.file_path.as_deref() {
+            save_keys_to_disk(path, &next)?;
+        }
+        *guard = next;
+        drop(guard);
         Ok((record, plaintext))
     }
 
@@ -367,24 +366,25 @@ impl AgentKeyStore {
                 "key id must not be empty".to_string(),
             ));
         }
-        let (updated, snapshot) = {
-            let mut guard = self
-                .records
-                .write()
-                .map_err(|_| ExchangeError::Internal("agent key store lock poisoned".into()))?;
-            let Some(rec) = guard.iter_mut().find(|r| r.id == target) else {
-                return Err(ExchangeError::NotFound(format!(
-                    "agent key '{target}' not found"
-                )));
-            };
-            if rec.revoked_at_ms.is_none() {
-                rec.revoked_at_ms = Some(now_ms());
-            }
-            (rec.clone(), guard.clone())
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| ExchangeError::Internal("agent key store lock poisoned".into()))?;
+        let mut next = guard.clone();
+        let Some(rec) = next.iter_mut().find(|r| r.id == target) else {
+            return Err(ExchangeError::NotFound(format!(
+                "agent key '{target}' not found"
+            )));
         };
-        if let Some(path) = self.file_path.as_deref() {
-            save_keys_to_disk(path, &snapshot)?;
+        if rec.revoked_at_ms.is_none() {
+            rec.revoked_at_ms = Some(now_ms());
         }
+        let updated = rec.clone();
+        if let Some(path) = self.file_path.as_deref() {
+            save_keys_to_disk(path, &next)?;
+        }
+        *guard = next;
+        drop(guard);
         Ok(updated)
     }
 }

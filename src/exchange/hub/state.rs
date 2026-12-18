@@ -71,6 +71,7 @@ impl MemberSession {
             last_seen_ms: self.last_seen_ms,
             ttl_secs: self.ttl_secs,
             last_poll_seq: self.last_poll_seq,
+            agent_key_id: self.agent_key_id.clone(),
         }
     }
 

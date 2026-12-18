@@ -225,7 +225,7 @@ impl ExchangeHub {
                     active_tool_calls: 0,
                     active_tools: Vec::new(),
                     client_key: None,
-                    agent_key_id: None,
+                    agent_key_id: ps.agent_key_id,
                     pending_notices: VecDeque::new(),
                 },
             );

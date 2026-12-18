@@ -142,6 +142,8 @@ pub struct PersistedSession {
     pub last_seen_ms: u64,
     pub ttl_secs: u64,
     pub last_poll_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
