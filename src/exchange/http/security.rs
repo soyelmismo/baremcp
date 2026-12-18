@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::super::keys::KeyScope;
 use super::super::model::{ExchangeError, now_ms};
 use super::super::store;
 use super::{
@@ -120,11 +121,25 @@ pub(super) fn gate_csp() -> &'static str {
         .as_str()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AuthKind {
     Cookie,
     Token,
+    AgentKey { key_id: String },
     Open,
+}
+
+impl AuthKind {
+    pub(super) fn agent_key_id(&self) -> Option<&str> {
+        match self {
+            Self::AgentKey { key_id } => Some(key_id.as_str()),
+            Self::Cookie | Self::Token | Self::Open => None,
+        }
+    }
+
+    pub(super) fn is_bearer(&self) -> bool {
+        matches!(self, Self::Token | Self::AgentKey { .. })
+    }
 }
 
 fn origin_matches_host(origin: &str, headers: &HeaderMap, require_https: bool) -> bool {
@@ -172,9 +187,9 @@ pub(super) fn is_https_request(
 pub(super) fn is_allowed_exchange_origin(
     state: &ExchangeHttpState,
     headers: &HeaderMap,
-    auth: Option<AuthKind>,
+    auth: Option<&AuthKind>,
 ) -> bool {
-    if auth != Some(AuthKind::Token)
+    if !auth.is_some_and(AuthKind::is_bearer)
         && headers
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
@@ -349,10 +364,17 @@ pub(super) fn authenticate(
     if expected.trim().is_empty() {
         return None;
     }
-    if let Some(provided) = extract_request_token(headers)
-        && constant_time_eq(provided.as_bytes(), expected.as_bytes())
-    {
-        return Some(AuthKind::Token);
+    if let Some(provided) = extract_request_token(headers) {
+        if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return Some(AuthKind::Token);
+        }
+        if let Some(agent_key) = state.hub.authenticate_agent_key(&provided)
+            && agent_key.has_scope(KeyScope::Exchange)
+        {
+            return Some(AuthKind::AgentKey {
+                key_id: agent_key.id,
+            });
+        }
     }
     if extract_cookie(headers, SESSION_COOKIE_NAME)
         .into_iter()
@@ -386,13 +408,13 @@ pub(super) fn check_api_access(
     let Some(auth) = authenticate(state, headers, uri) else {
         return Err(AccessRejection::Unauthorized);
     };
-    if !is_allowed_exchange_origin(state, headers, Some(auth)) {
+    if !is_allowed_exchange_origin(state, headers, Some(&auth)) {
         return Err(AccessRejection::ForbiddenOrigin);
     }
     Ok(auth)
 }
 
-pub(super) fn is_admin_caller(auth: AuthKind) -> bool {
+pub(super) fn is_admin_caller(auth: &AuthKind) -> bool {
     matches!(auth, AuthKind::Cookie | AuthKind::Open)
 }
 

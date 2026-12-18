@@ -1870,21 +1870,37 @@ async fn poll_returns_unauthorized_when_member_leaves_or_kicked_mid_poll() {
         hub_bg2.kick("kicked-bot", None, true).expect("kick");
     });
 
-    let err2 = hub
+    let res2 = hub
         .poll(
             PollParams {
-                member_token: Some(token2),
+                member_token: Some(token2.clone()),
                 timeout_secs: Some(2),
                 ..Default::default()
             },
             false,
         )
         .await
-        .expect_err("poll must fail with Unauthorized after member is kicked mid-poll");
+        .expect("poll must wake with kicked signal when member is kicked mid-poll");
     kicker.await.expect("kicker task");
+    assert!(res2.kicked, "expected kicked=true, got: {res2:?}");
+    assert_eq!(
+        res2.kick_reason.as_deref(),
+        Some(baremcp::exchange::DEFAULT_KICK_REASON)
+    );
+    let err_after = hub
+        .poll(
+            PollParams {
+                member_token: Some(token2),
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect_err("subsequent poll with revoked token must fail with Unauthorized");
     assert!(
-        matches!(err2, ExchangeError::Unauthorized(_)),
-        "expected Unauthorized, got: {err2:?}"
+        matches!(err_after, ExchangeError::Unauthorized(_)),
+        "expected Unauthorized after kick, got: {err_after:?}"
     );
 }
 
@@ -3886,6 +3902,7 @@ async fn poll_wakes_immediately_on_shutdown_and_empty_target_nick_rejected() {
         recent_limit: None,
         limit: None,
         target_nick: Some("   ".into()),
+        reason: None,
         query: None,
         from: None,
     };

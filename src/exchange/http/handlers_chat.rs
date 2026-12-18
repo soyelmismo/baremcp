@@ -39,7 +39,7 @@ pub(super) async fn rooms_handler(
         Err(rej) => return rej.into_response(),
     };
     let member_token = extract_member_token(&headers);
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.list_rooms(member_token.as_deref(), is_admin) {
         Ok(rooms) => Json(json!({ "rooms": rooms })).into_response(),
         Err(e) => err_response(e),
@@ -68,7 +68,7 @@ pub(super) async fn create_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     let res = state.hub.create_room(
         CreateRoomParams {
             name: body.name,
@@ -102,7 +102,7 @@ pub(super) async fn rename_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     let member_token = resolve_member_token(body.member_token, &headers);
     match state
         .hub
@@ -123,7 +123,7 @@ pub(super) async fn delete_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     let member_token = extract_member_token(&headers);
     match state
         .hub
@@ -183,7 +183,7 @@ pub(super) async fn invite_room_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.invite(
         &room,
         &body.target_nick,
@@ -214,7 +214,7 @@ pub(super) async fn history_handler(
         Err(rej) => return rej.into_response(),
     };
     let member_token = extract_member_token(&headers);
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     let res = state.hub.history(
         HistoryParams {
             member_token,
@@ -254,7 +254,7 @@ pub(super) async fn send_message_handler(
     let Some(member_token) = resolve_member_token(body.member_token, &headers) else {
         return unauthorized();
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.send_with_access(
         SendParams {
             member_token,
@@ -450,7 +450,7 @@ pub(super) async fn poll_get_handler(
         .unwrap_or_default();
 
     let member_token = extract_member_token(&headers);
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     let compact = q.compact.unwrap_or(false);
     let params = PollParams {
         member_token,
@@ -493,7 +493,7 @@ pub(super) async fn poll_post_handler(
         params.member_token = extract_member_token(&headers);
     }
     let compact = params.compact;
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.poll(params, is_admin).await {
         Ok(res) => match res.to_json(compact, None) {
             Ok(val) => Json(val).into_response(),
@@ -538,7 +538,7 @@ pub(super) async fn send_and_poll_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     let sent = match state.hub.send_with_access(
         SendParams {
             member_token: body.member_token.clone(),
@@ -595,7 +595,7 @@ pub(super) async fn search_handler(
         Err(rej) => return rej.into_response(),
     };
     let member_token = extract_member_token(&headers);
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.search(
         SearchParams {
             member_token,

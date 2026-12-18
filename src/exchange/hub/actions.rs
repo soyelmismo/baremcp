@@ -284,8 +284,13 @@ impl ExchangeHub {
                 let target = req.target_nick.ok_or_else(|| {
                     ExchangeError::InvalidParams("kick requires 'target_nick'".to_string())
                 })?;
-                let removed = self.kick(&target, req.member_token.as_deref(), false)?;
-                Ok(json!({ "kicked": removed }))
+                let (removed, reason) = self.kick_with_reason(
+                    &target,
+                    req.member_token.as_deref(),
+                    false,
+                    req.reason.as_deref(),
+                )?;
+                Ok(json!({ "kicked": removed, "reason": reason }))
             }
             other => Err(ExchangeError::InvalidParams(format!(
                 "unknown exchange action: {other}"

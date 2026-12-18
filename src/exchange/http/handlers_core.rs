@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::super::hub::RegisterParams;
 use super::security::{
-    GATE_HTML, UI_HTML, authenticate, check_api_access, err_response, extract_cookie,
+    AuthKind, GATE_HTML, UI_HTML, authenticate, check_api_access, err_response, extract_cookie,
     extract_member_token, forbidden_origin, gate_csp, is_admin_caller, is_allowed_exchange_origin,
     is_https_request, issue_session_cookie, revoke_session_cookie, ui_csp,
 };
@@ -33,7 +33,10 @@ pub(super) async fn ui_handler(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let is_authed = authenticate(&state, &headers, &uri).is_some();
+    let is_authed = matches!(
+        authenticate(&state, &headers, &uri),
+        Some(AuthKind::Cookie | AuthKind::Token | AuthKind::Open)
+    );
     let (body, csp) = if is_authed {
         (UI_HTML, ui_csp())
     } else {
@@ -62,12 +65,14 @@ pub(super) async fn auth_status_handler(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(rej) = check_api_access(&state, &headers, &uri) {
-        return rej.into_response();
-    }
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
     Json(json!({
         "auth_required": state.token.is_some(),
         "authenticated": true,
+        "is_admin": is_admin_caller(&auth),
     }))
     .into_response()
 }
@@ -161,7 +166,7 @@ pub(super) async fn state_handler(
         Err(rej) => return rej.into_response(),
     };
     let member_token = extract_member_token(&headers);
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.snapshot(member_token.as_deref(), is_admin) {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => err_response(e),
@@ -178,9 +183,15 @@ pub(super) async fn register_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
+    let key_id = auth.agent_key_id().map(str::to_string);
     match state.hub.register_with_options(params, is_admin, is_admin) {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            if let Some(kid) = key_id.as_deref() {
+                state.hub.bind_agent_key_by_token(&res.member_token, kid);
+            }
+            Json(res).into_response()
+        }
         Err(e) => err_response(e),
     }
 }
@@ -196,8 +207,12 @@ pub(super) async fn heartbeat_handler(
     uri: Uri,
     Json(body): Json<MemberTokenBody>,
 ) -> Response {
-    if let Err(rej) = check_api_access(&state, &headers, &uri) {
-        return rej.into_response();
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
+    if let Some(kid) = auth.agent_key_id() {
+        state.hub.bind_agent_key_by_token(&body.member_token, kid);
     }
     match state.hub.heartbeat(&body.member_token) {
         Ok(info) => Json(info).into_response(),
@@ -236,7 +251,7 @@ pub(super) async fn who_handler(
         Err(rej) => return rej.into_response(),
     };
     let member_token = extract_member_token(&headers);
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state
         .hub
         .who_with_access(q.room.as_deref(), member_token.as_deref(), is_admin)
@@ -250,6 +265,8 @@ pub(super) async fn who_handler(
 pub(super) struct KickBody {
     target_nick: String,
     member_token: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 pub(super) async fn kick_handler(
@@ -262,12 +279,14 @@ pub(super) async fn kick_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
-    match state
-        .hub
-        .kick(&body.target_nick, body.member_token.as_deref(), is_admin)
-    {
-        Ok(nick) => Json(json!({ "kicked": nick })).into_response(),
+    let is_admin = is_admin_caller(&auth);
+    match state.hub.kick_with_reason(
+        &body.target_nick,
+        body.member_token.as_deref(),
+        is_admin,
+        body.reason.as_deref(),
+    ) {
+        Ok((nick, reason)) => Json(json!({ "kicked": nick, "reason": reason })).into_response(),
         Err(e) => err_response(e),
     }
 }
@@ -289,7 +308,7 @@ pub(super) async fn set_role_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
-    let is_admin = is_admin_caller(auth);
+    let is_admin = is_admin_caller(&auth);
     match state.hub.set_role(
         body.target_nick.as_deref(),
         &body.assigned_role,

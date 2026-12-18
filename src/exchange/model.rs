@@ -38,6 +38,8 @@ pub const MAX_PROFILES: usize = 512;
 pub const MAX_ALLOWED_MEMBERS: usize = 256;
 pub const MAX_CONCURRENT_POLLERS: usize = 256;
 pub const MAX_SEARCH_QUERY_LEN: usize = 256;
+pub const MAX_KICK_REASON_LEN: usize = 256;
+pub const DEFAULT_KICK_REASON: &str = "te pidieron que salgas, puedes terminar tu turno";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -147,8 +149,17 @@ pub enum HubEvent {
     Message(Message),
     RoomChanged,
     PresenceChanged,
-    ActivityChanged { role: Role },
-    Notice { target_nicks: Vec<String> },
+    ActivityChanged {
+        role: Role,
+    },
+    Notice {
+        target_nicks: Vec<String>,
+    },
+    MemberKicked {
+        nick: String,
+        session_uid: u64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -4,9 +4,10 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 use super::super::model::{
-    DEFAULT_RECENT_LIMIT, DEFAULT_ROOM, ExchangeError, HubEvent, MAX_HUMAN_DEVICE_TOKENS,
-    MAX_MEMBERS, MAX_PROFILES, MAX_RECENT_LIMIT, MemberInfo, Message, Role, is_dm_room_name,
-    normalize_assigned_role, normalize_nick, normalize_room, normalize_tags, normalize_ttl, now_ms,
+    DEFAULT_KICK_REASON, DEFAULT_RECENT_LIMIT, DEFAULT_ROOM, ExchangeError, HubEvent,
+    MAX_HUMAN_DEVICE_TOKENS, MAX_KICK_REASON_LEN, MAX_MEMBERS, MAX_PROFILES, MAX_RECENT_LIMIT,
+    MemberInfo, Message, Role, is_dm_room_name, normalize_assigned_role, normalize_nick,
+    normalize_room, normalize_tags, normalize_ttl, now_ms,
 };
 use super::state::MemberSession;
 use super::types::{RegisterParams, RegisterResult, StateSnapshot};
@@ -293,6 +294,7 @@ impl ExchangeHub {
                 active_tool_calls: prepared.prior_active_tool_calls,
                 active_tools: prepared.prior_active_tools,
                 client_key: prepared.prior_client_key,
+                agent_key_id: None,
                 pending_notices: prepared.prior_pending_notices,
             };
             let expires_at_ms = session.expires_at_ms();
@@ -463,9 +465,29 @@ impl ExchangeHub {
         member_token: Option<&str>,
         is_admin: bool,
     ) -> Result<String, ExchangeError> {
+        let (nick, _) = self.kick_with_reason(target_nick, member_token, is_admin, None)?;
+        Ok(nick)
+    }
+
+    pub fn kick_with_reason(
+        &self,
+        target_nick: &str,
+        member_token: Option<&str>,
+        is_admin: bool,
+        reason: Option<&str>,
+    ) -> Result<(String, String), ExchangeError> {
         let target = normalize_nick(target_nick)?;
+        let effective_reason = match reason.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) if r.chars().count() > MAX_KICK_REASON_LEN => {
+                return Err(ExchangeError::InvalidParams(format!(
+                    "kick reason exceeds {MAX_KICK_REASON_LEN} characters"
+                )));
+            }
+            Some(r) => r.to_string(),
+            None => DEFAULT_KICK_REASON.to_string(),
+        };
         let now = now_ms();
-        let removed_nick = {
+        let (removed_nick, removed_uid) = {
             let mut guard = self.lock_write()?;
             guard.prune_expired(now);
             if !is_admin {
@@ -486,11 +508,16 @@ impl ExchangeHub {
             };
             guard.remove_session_tokens(&session);
             guard.mcp_session_to_nick.retain(|_, n| n != &session.nick);
-            session.nick
+            (session.nick, session.session_uid)
         };
         self.persist_sessions_latest();
+        let _ = self.events.send(HubEvent::MemberKicked {
+            nick: removed_nick.clone(),
+            session_uid: removed_uid,
+            reason: effective_reason.clone(),
+        });
         let _ = self.events.send(HubEvent::PresenceChanged);
-        Ok(removed_nick)
+        Ok((removed_nick, effective_reason))
     }
 
     pub fn who(&self, room_filter: Option<&str>) -> Result<Vec<MemberInfo>, ExchangeError> {

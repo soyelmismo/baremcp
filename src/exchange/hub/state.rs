@@ -24,6 +24,7 @@ pub(super) struct MemberSession {
     pub(super) active_tool_calls: usize,
     pub(super) active_tools: Vec<String>,
     pub(super) client_key: Option<String>,
+    pub(super) agent_key_id: Option<String>,
     pub(super) pending_notices: VecDeque<Message>,
 }
 

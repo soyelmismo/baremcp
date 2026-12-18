@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::exchange::AuthContext;
 use crate::mcp::{JsonRpcRequest, JsonRpcResponse, McpServer};
 
 pub const MAX_BATCH_SIZE: usize = 64;
@@ -68,6 +69,16 @@ pub async fn dispatch_payload_with_context(
     mcp_session_id: Option<&str>,
     client_key: Option<&str>,
 ) -> DispatchOutcome {
+    dispatch_payload_with_auth(server, payload, mcp_session_id, client_key, None).await
+}
+
+pub async fn dispatch_payload_with_auth(
+    server: &McpServer,
+    payload: Value,
+    mcp_session_id: Option<&str>,
+    client_key: Option<&str>,
+    auth: Option<&AuthContext>,
+) -> DispatchOutcome {
     match payload {
         Value::Array(items) => {
             if items.is_empty() {
@@ -98,7 +109,7 @@ pub async fn dispatch_payload_with_context(
                     Ok(req) => {
                         let is_init = req.method == "initialize";
                         if let Some(resp) = server
-                            .handle_request_with_context(req, mcp_session_id, client_key)
+                            .handle_request_with_auth(req, mcp_session_id, client_key, auth)
                             .await
                         {
                             if is_init && resp.result.is_some() && resp.error.is_none() {
@@ -129,7 +140,7 @@ pub async fn dispatch_payload_with_context(
             Ok(req) => {
                 let is_init = req.method == "initialize";
                 match server
-                    .handle_request_with_context(req, mcp_session_id, client_key)
+                    .handle_request_with_auth(req, mcp_session_id, client_key, auth)
                     .await
                 {
                     Some(resp) => {

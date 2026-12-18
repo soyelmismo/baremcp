@@ -335,6 +335,19 @@ pub(super) async fn run_chat(
                 &mut sess,
                 data.get("next_seq").and_then(Value::as_u64),
             );
+            if data.get("kicked").and_then(Value::as_bool) == Some(true) {
+                let _ = std::fs::remove_file(session_path);
+                if as_json {
+                    print_json(&data)?;
+                } else {
+                    let reason = data
+                        .get("kick_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("te pidieron que salgas, puedes terminar tu turno");
+                    println!("[kicked] {reason}");
+                }
+                return Ok(0);
+            }
             let msgs = data
                 .get("messages")
                 .and_then(Value::as_array)
@@ -443,12 +456,24 @@ pub(super) async fn run_chat(
                 &mut sess,
                 data.get("next_seq").and_then(Value::as_u64),
             );
+            let was_kicked = data.get("kicked").and_then(Value::as_bool) == Some(true);
+            if was_kicked {
+                let _ = std::fs::remove_file(session_path);
+            }
             if as_json {
                 print_json(&data)?;
                 return Ok(0);
             }
             if let Some(sent) = data.get("sent") {
                 println!("{}", format_chat_message(sent));
+            }
+            if was_kicked {
+                let reason = data
+                    .get("kick_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("te pidieron que salgas, puedes terminar tu turno");
+                println!("[kicked] {reason}");
+                return Ok(0);
             }
             let msgs = data
                 .get("messages")

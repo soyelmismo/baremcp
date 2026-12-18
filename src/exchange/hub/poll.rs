@@ -13,7 +13,7 @@ use super::types::{PollParams, PollResult};
 use super::{
     AGENT_POLL_NEXT_ACTION_BRIEF, ExchangeHub, MAX_POLL_ROOMS_FILTER, MAX_POLLERS_PER_MEMBER,
     POLL_LEASE_MARGIN_SECS, POLL_SESSION_PERSIST_INTERVAL_MS, effective_max_poll_timeout_secs,
-    empty_poll_result, matches_mention,
+    empty_poll_result, kicked_poll_result, matches_mention,
 };
 
 impl ExchangeHub {
@@ -197,7 +197,7 @@ impl ExchangeHub {
             }
             PollLeaseGuard {
                 hub: self,
-                session: poll_session,
+                session: poll_session.clone(),
             }
         };
 
@@ -328,6 +328,19 @@ impl ExchangeHub {
                                 .is_some_and(|v| target_nicks.iter().any(|n| n == v))
                             {
                                 break;
+                            }
+                        }
+                        Ok(HubEvent::MemberKicked {
+                            nick,
+                            session_uid,
+                            reason,
+                        }) => {
+                            if let Some((ref my_nick, my_uid)) = poll_session
+                                && my_nick == &nick
+                                && (session_uid == 0 || my_uid == session_uid)
+                            {
+                                drop(lease_guard);
+                                return Ok(kicked_poll_result(effective_since, reason));
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -474,6 +487,8 @@ impl ExchangeHub {
             lease_expires_at_ms: None,
             next_action: (!q.compact && q.is_agent)
                 .then(|| AGENT_POLL_NEXT_ACTION_BRIEF.to_string()),
+            kicked: false,
+            kick_reason: None,
         })
     }
 

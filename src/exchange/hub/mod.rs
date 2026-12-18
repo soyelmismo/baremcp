@@ -16,6 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast, watch};
 
+use super::keys::{AgentKeyRecord, AgentKeyStore, AgentKeyView, AuthenticatedAgentKey};
 use super::model::{
     DEFAULT_RETENTION_DAYS, DEFAULT_ROOM, ExchangeError, HubEvent, MAX_CONCURRENT_POLLERS,
     MAX_HUMAN_DEVICE_TOKENS, MAX_MEMBERS, MAX_MESSAGE_LEN, MAX_POLL_TIMEOUT_ENV_CAP_SECS,
@@ -69,6 +70,7 @@ pub struct ExchangeHub {
     pub(super) last_sessions_persist_ms: AtomicU64,
     pub(super) next_session_uid: AtomicU64,
     pub(super) store_dir: Option<PathBuf>,
+    pub(super) agent_keys: AgentKeyStore,
 }
 
 impl ExchangeHub {
@@ -223,11 +225,13 @@ impl ExchangeHub {
                     active_tool_calls: 0,
                     active_tools: Vec::new(),
                     client_key: None,
+                    agent_key_id: None,
                     pending_notices: VecDeque::new(),
                 },
             );
         }
 
+        let agent_keys = AgentKeyStore::new(store_dir.as_deref());
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown, _) = watch::channel(false);
         Self {
@@ -247,6 +251,7 @@ impl ExchangeHub {
             last_sessions_persist_ms: AtomicU64::new(0),
             next_session_uid: AtomicU64::new(next_uid),
             store_dir,
+            agent_keys,
         }
     }
 
@@ -260,6 +265,94 @@ impl ExchangeHub {
 
     pub fn store_dir(&self) -> Option<&std::path::Path> {
         self.store_dir.as_deref()
+    }
+
+    pub fn authenticate_agent_key(&self, raw_token: &str) -> Option<AuthenticatedAgentKey> {
+        self.agent_keys.authenticate(raw_token)
+    }
+
+    pub fn create_agent_key(
+        &self,
+        label: &str,
+        scopes: &[String],
+    ) -> Result<(AgentKeyRecord, String), ExchangeError> {
+        self.agent_keys.create_key(label, scopes)
+    }
+
+    pub fn list_agent_keys(&self) -> Vec<AgentKeyView> {
+        let mut by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let now = now_ms();
+        if let Ok(guard) = self.lock_read() {
+            for session in guard.members.values() {
+                if session.is_expired(now) {
+                    continue;
+                }
+                if let Some(ref key_id) = session.agent_key_id {
+                    by_key
+                        .entry(key_id.clone())
+                        .or_default()
+                        .push(session.nick.clone());
+                }
+            }
+        }
+        for nicks in by_key.values_mut() {
+            nicks.sort_unstable();
+        }
+        self.agent_keys.list_views(&by_key)
+    }
+
+    pub fn revoke_agent_key(
+        &self,
+        key_id: &str,
+    ) -> Result<(AgentKeyRecord, Vec<String>), ExchangeError> {
+        let rec = self.agent_keys.revoke_key(key_id)?;
+        let kicked_nicks = self.kick_by_agent_key_id(
+            &rec.id,
+            "tu clave de acceso fue revocada, puedes terminar tu turno",
+        );
+        Ok((rec, kicked_nicks))
+    }
+
+    pub fn bind_agent_key_by_token(&self, member_token: &str, key_id: &str) {
+        if key_id.is_empty() || member_token.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.lock_write()
+            && let Ok(session) = guard.resolve_token_mut(member_token)
+        {
+            session.agent_key_id = Some(key_id.to_string());
+        }
+    }
+
+    fn kick_by_agent_key_id(&self, key_id: &str, reason: &str) -> Vec<String> {
+        let mut removed = Vec::new();
+        if let Ok(mut guard) = self.lock_write() {
+            let nicks: Vec<String> = guard
+                .members
+                .values()
+                .filter(|s| s.agent_key_id.as_deref() == Some(key_id))
+                .map(|s| s.nick.clone())
+                .collect();
+            for nick in nicks {
+                if let Some(session) = guard.members.remove(&nick) {
+                    guard.remove_session_tokens(&session);
+                    guard.mcp_session_to_nick.retain(|_, n| n != &session.nick);
+                    removed.push((session.nick, session.session_uid));
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.persist_sessions_latest();
+            for (nick, session_uid) in &removed {
+                let _ = self.events.send(HubEvent::MemberKicked {
+                    nick: nick.clone(),
+                    session_uid: *session_uid,
+                    reason: reason.to_string(),
+                });
+            }
+            let _ = self.events.send(HubEvent::PresenceChanged);
+        }
+        removed.into_iter().map(|(n, _)| n).collect()
     }
 
     pub fn notify_shutdown(&self) {
@@ -351,6 +444,25 @@ pub(super) fn empty_poll_result(next_seq: u64) -> PollResult {
         members: None,
         lease_expires_at_ms: None,
         next_action: None,
+        kicked: false,
+        kick_reason: None,
+    }
+}
+
+pub(super) fn kicked_poll_result(next_seq: u64, reason: String) -> PollResult {
+    let next_action =
+        format!("You were kicked: {reason}. Do NOT re-register; end your turn cleanly.");
+    PollResult {
+        messages: Vec::new(),
+        next_seq,
+        server_ts_ms: now_ms(),
+        online_count: 0,
+        rooms: None,
+        members: None,
+        lease_expires_at_ms: None,
+        next_action: Some(next_action),
+        kicked: true,
+        kick_reason: Some(reason),
     }
 }
 

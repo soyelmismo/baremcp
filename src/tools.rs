@@ -53,6 +53,7 @@ const ALLOWED_EXCHANGE_KEYS: &[&str] = &[
     "recent_limit",
     "limit",
     "target_nick",
+    "reason",
     "query",
     "from",
 ];
@@ -348,6 +349,10 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
                     "target_nick": {
                         "type": "string",
                         "description": "For 'dm', 'send'/'send_and_poll' (direct private 1-to-1 DM when 'room' is omitted), 'invite', 'kick', or 'set_role': target nick."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "For 'kick': optional custom message delivered to the kicked agent's active poll."
                     }
                 },
                 "required": ["action"],
@@ -406,7 +411,9 @@ fn exchange_action_hint(action: Option<&str>) -> &'static str {
             "for action 'search': required [query], optional [member_token, room, from, limit]"
         }
         Some("who") => "for action 'who': optional [member_token, room]",
-        Some("kick") => "for action 'kick': required [member_token, target_nick]",
+        Some("kick") => {
+            "for action 'kick': required [member_token, target_nick], optional [reason]"
+        }
         _ => {
             "valid actions: register, set_role, heartbeat, leave, rooms, create_room, rename_room, delete_room, dm, invite, join, part, send, send_and_poll, poll, history, search, who, kick"
         }

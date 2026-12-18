@@ -422,6 +422,20 @@ pub(super) async fn run_watch(
                 if let Some(exp) = data.get("lease_expires_at_ms").and_then(Value::as_u64) {
                     lease_expires_at_ms = Some(exp);
                 }
+                if data.get("kicked").and_then(Value::as_bool) == Some(true) {
+                    let _ = std::fs::remove_file(session_path);
+                    if as_json {
+                        let _ = writeln!(stdout, "{data}");
+                    } else {
+                        let reason = data
+                            .get("kick_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("te pidieron que salgas, puedes terminar tu turno");
+                        let _ = writeln!(stdout, "[kicked] {reason}");
+                    }
+                    let _ = stdout.flush();
+                    break Ok(0);
+                }
                 let next_seq = data.get("next_seq").and_then(Value::as_u64);
                 update_session_last_seq(session_path, &mut sess, next_seq);
 

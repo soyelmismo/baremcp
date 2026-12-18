@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::exchange::ExchangeHub;
+use crate::exchange::{AuthContext, ExchangeHub};
 use crate::executor::ExecConfig;
 use crate::tools;
 use crate::upstream::UpstreamManager;
@@ -140,6 +140,17 @@ impl McpServer {
         mcp_session_id: Option<&str>,
         client_key: Option<&str>,
     ) -> Option<JsonRpcResponse> {
+        self.handle_request_with_auth(req, mcp_session_id, client_key, None)
+            .await
+    }
+
+    pub async fn handle_request_with_auth(
+        &self,
+        req: JsonRpcRequest,
+        mcp_session_id: Option<&str>,
+        client_key: Option<&str>,
+        auth: Option<&AuthContext>,
+    ) -> Option<JsonRpcResponse> {
         let id = match req.id {
             RequestIdField::Absent => return None,
             RequestIdField::Present(id) => id,
@@ -187,12 +198,20 @@ impl McpServer {
                 }),
             ),
             "ping" => JsonRpcResponse::ok(id, json!({})),
-            "tools/list" => JsonRpcResponse::ok(
-                id,
-                json!({
-                    "tools": tools::tool_definitions_for(&self.cfg)
-                }),
-            ),
+            "tools/list" => {
+                let mut defs = tools::tool_definitions_for(&self.cfg);
+                if let Some(ctx) = auth
+                    && !ctx.is_master
+                    && let Some(arr) = defs.as_array_mut()
+                {
+                    arr.retain(|item| {
+                        item.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| ctx.allows_tool(name))
+                    });
+                }
+                JsonRpcResponse::ok(id, json!({ "tools": defs }))
+            }
             "tools/call" => {
                 let params = req.params.unwrap_or_else(|| json!({}));
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -213,6 +232,16 @@ impl McpServer {
                         ));
                     }
                 };
+                if let Some(ctx) = auth
+                    && !ctx.allows_tool(name)
+                {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        format!("access denied: agent key lacks required scope '{name}'"),
+                    ));
+                }
+                let agent_key_id = auth.and_then(|ctx| ctx.key_id.as_deref());
                 let is_exchange_register = name == "exchange"
                     && args.get("action").and_then(Value::as_str) == Some("register");
                 if name == "exchange"
@@ -220,6 +249,9 @@ impl McpServer {
                 {
                     self.exchange
                         .bind_mcp_caller_by_token(mcp_session_id, client_key, tok);
+                    if let Some(kid) = agent_key_id {
+                        self.exchange.bind_agent_key_by_token(tok, kid);
+                    }
                 }
                 let _work_guard = if name != "exchange" {
                     self.exchange
@@ -243,6 +275,9 @@ impl McpServer {
                         {
                             self.exchange
                                 .bind_mcp_caller_by_token(mcp_session_id, client_key, tok);
+                            if let Some(kid) = agent_key_id {
+                                self.exchange.bind_agent_key_by_token(tok, kid);
+                            }
                         }
                         JsonRpcResponse::ok(id, result)
                     }

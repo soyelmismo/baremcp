@@ -50,8 +50,19 @@ impl PollResult {
                 "next_seq": self.next_seq,
                 "online": self.online_count
             });
-            if let (Some(exp), Some(map)) = (self.lease_expires_at_ms, obj.as_object_mut()) {
-                map.insert("lease_expires_at_ms".to_string(), json!(exp));
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(exp) = self.lease_expires_at_ms {
+                    map.insert("lease_expires_at_ms".to_string(), json!(exp));
+                }
+                if self.kicked {
+                    map.insert("kicked".to_string(), json!(true));
+                    if let Some(ref reason) = self.kick_reason {
+                        map.insert("kick_reason".to_string(), json!(reason));
+                    }
+                    if let Some(ref next_action) = self.next_action {
+                        map.insert("next_action".to_string(), json!(next_action));
+                    }
+                }
             }
             obj
         } else {
@@ -122,6 +133,10 @@ pub struct PollResult {
     pub lease_expires_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kicked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kick_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,6 +192,7 @@ pub struct ExchangeActionRequest {
     pub recent_limit: Option<usize>,
     pub limit: Option<usize>,
     pub target_nick: Option<String>,
+    pub reason: Option<String>,
     pub query: Option<String>,
     pub from: Option<String>,
 }

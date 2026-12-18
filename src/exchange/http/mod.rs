@@ -1,5 +1,6 @@
 mod handlers_chat;
 mod handlers_core;
+mod handlers_keys;
 mod security;
 
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ use handlers_core::{
     kick_handler, leave_handler, register_handler, set_role_handler, state_handler, ui_handler,
     who_handler,
 };
+use handlers_keys::{create_key_handler, list_keys_handler, revoke_key_handler};
 use security::with_api_security_headers;
 
 const SESSION_COOKIE_NAME: &str = "baremcp_exchange_session";
@@ -124,6 +126,11 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .route("/exchange/api/kick", post(kick_handler))
         .route("/exchange/api/roles", post(set_role_handler))
         .route("/exchange/api/search", get(search_handler))
+        .route(
+            "/exchange/api/keys",
+            get(list_keys_handler).post(create_key_handler),
+        )
+        .route("/exchange/api/keys/{id}/revoke", post(revoke_key_handler))
         .layer(middleware::from_fn(with_api_security_headers))
         .layer(DefaultBodyLimit::max(MAX_EXCHANGE_BODY_BYTES))
         .with_state(state)

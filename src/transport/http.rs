@@ -11,11 +11,11 @@ use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::dispatch::{
-    DispatchBody, dispatch_payload_with_context, is_pure_initialize, parse_jsonrpc_payload,
+    DispatchBody, dispatch_payload_with_auth, is_pure_initialize, parse_jsonrpc_payload,
 };
 pub use super::session::SessionStore;
 use super::session::{is_allowed_cors_origin, is_allowed_host, is_allowed_origin};
-use crate::exchange::{ExchangeHttpConfig, ExchangeHub, exchange_routes};
+use crate::exchange::{AuthContext, ExchangeHttpConfig, ExchangeHub, exchange_routes};
 use crate::mcp::McpServer;
 use crate::oauth::{
     OAuthConfig, constant_time_eq, extract_request_token, oauth_routes, www_authenticate_header,
@@ -191,30 +191,38 @@ async fn shutdown_signal(exchange: Arc<ExchangeHub>) {
     exchange.notify_shutdown();
 }
 
-fn check_auth(state: &HttpState, headers: &HeaderMap) -> bool {
+fn authenticate_request(state: &HttpState, headers: &HeaderMap) -> Option<AuthContext> {
     let Some(expected) = state.token.as_deref() else {
-        return true;
+        return Some(AuthContext::master());
     };
     if expected.trim().is_empty() {
-        return false;
+        return None;
     }
-    let Some(provided) = extract_request_token(headers) else {
-        return false;
-    };
-    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    let provided = extract_request_token(headers)?;
+    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Some(AuthContext::master());
+    }
+    state
+        .server
+        .exchange
+        .authenticate_agent_key(&provided)
+        .map(AuthContext::from_agent_key)
 }
 
-fn check_request_guards(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
-    if !check_auth(state, headers) {
-        return Some(unauthorized_response(state));
-    }
+fn check_request_guards(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Result<AuthContext, Box<Response>> {
+    let Some(auth) = authenticate_request(state, headers) else {
+        return Err(Box::new(unauthorized_response(state)));
+    };
     if !is_allowed_host(headers, state.public_url.as_deref(), state.token.is_some()) {
-        return Some(forbidden_host_response());
+        return Err(Box::new(forbidden_host_response()));
     }
     if !is_allowed_origin(headers, state.public_url.as_deref(), state.token.is_some()) {
-        return Some(forbidden_origin_response());
+        return Err(Box::new(forbidden_origin_response()));
     }
-    None
+    Ok(auth)
 }
 
 fn forbidden_host_response() -> Response {
@@ -269,7 +277,7 @@ async fn health_handler(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !check_auth(&state, &headers) {
+    if authenticate_request(&state, &headers).is_none() {
         return Json(json!({ "status": "ok" }));
     }
     let sessions = state.sessions.active_count().await;
@@ -285,15 +293,15 @@ async fn health_handler(
 }
 
 async fn mcp_get_handler(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
-    if let Some(resp) = check_request_guards(&state, &headers) {
-        return resp;
+    if let Err(resp) = check_request_guards(&state, &headers) {
+        return *resp;
     }
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
 async fn mcp_delete_handler(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
-    if let Some(resp) = check_request_guards(&state, &headers) {
-        return resp;
+    if let Err(resp) = check_request_guards(&state, &headers) {
+        return *resp;
     }
     if let Some(sid) = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
         state.sessions.remove(sid).await;
@@ -307,9 +315,10 @@ async fn mcp_post_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if let Some(resp) = check_request_guards(&state, &headers) {
-        return resp;
-    }
+    let auth = match check_request_guards(&state, &headers) {
+        Ok(auth) => auth,
+        Err(resp) => return *resp,
+    };
 
     let payload = match parse_jsonrpc_payload(&body) {
         Ok(v) => v,
@@ -367,11 +376,12 @@ async fn mcp_post_handler(
     };
 
     let active_sid = validated_sid.then_some(incoming_sid.as_deref()).flatten();
-    let outcome = dispatch_payload_with_context(
+    let outcome = dispatch_payload_with_auth(
         &state.server,
         payload,
         active_sid,
         effective_client_key.as_deref(),
+        Some(&auth),
     )
     .await;
 

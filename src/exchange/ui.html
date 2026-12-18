@@ -1209,6 +1209,61 @@
       max-height: 60dvh;
     }
   }
+
+  /* Compact Agent Keys dialog */
+  .keys-dialog { width: min(500px, calc(100vw - 24px)); }
+  .keys-create-row { display: flex; gap: 8px; align-items: center; }
+  .keys-create-row .input { flex: 1; min-width: 0; }
+  .scope-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+  .scope-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--bg-subtle, transparent);
+    color: var(--text); cursor: pointer; user-select: none;
+  }
+  .scope-pill input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .key-reveal {
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 10px 12px; border-radius: 8px;
+    border: 1px solid var(--accent); background: rgba(88, 166, 255, 0.08);
+  }
+  .key-reveal-head { font-size: 11.5px; color: var(--muted); }
+  .key-reveal-row { display: flex; gap: 8px; align-items: center; }
+  .key-reveal-code {
+    flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text);
+  }
+  .keys-list {
+    display: flex; flex-direction: column; gap: 6px;
+    max-height: 280px; overflow-y: auto; margin-top: 4px;
+  }
+  .key-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .key-row.revoked { opacity: 0.55; }
+  .key-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+  .key-title-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .key-label { font-weight: 600; color: var(--text); }
+  .key-prefix {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; color: var(--muted);
+  }
+  .key-sub-line { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+  .key-scope-tag {
+    padding: 1px 6px; border-radius: 999px; font-size: 10.5px;
+    border: 1px solid var(--border); color: var(--text);
+  }
+  .key-agent-tag {
+    padding: 1px 6px; border-radius: 999px; font-size: 10.5px;
+    background: rgba(63, 185, 80, 0.14); color: var(--text);
+  }
+  .key-revoked-badge { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .btn-xs { padding: 4px 9px; font-size: 12px; }
+  .keys-empty { font-size: 12.5px; color: var(--muted); padding: 10px 4px; text-align: center; }
 </style>
 </head>
 <body>
@@ -1288,6 +1343,7 @@
           </div>
           <div id="search-results" class="hidden" role="listbox" aria-label="Search results"></div>
         </div>
+        <button id="keys-btn" class="btn-ghost hidden" type="button" title="Manage agent keys">Keys</button>
         <button id="invite-btn" class="btn-ghost hidden" type="button">Invite</button>
         <button id="sound-toggle" class="icon-btn" type="button" title="Toggle notification sound" aria-label="Toggle notification sound" aria-pressed="true"></button>
         <button id="theme-toggle" class="icon-btn" type="button" title="Switch theme" aria-label="Switch color theme"></button>
@@ -1436,11 +1492,45 @@
       </button>
     </div>
     <p id="confirm-dialog-desc" class="dialog-desc"></p>
+    <div id="confirm-reason-wrap" class="field hidden">
+      <label for="confirm-reason-in">Message to agent</label>
+      <input id="confirm-reason-in" class="input" maxlength="256" placeholder="te pidieron que salgas, puedes terminar tu turno">
+    </div>
     <div id="confirm-error" class="error-text" role="alert"></div>
     <div class="dialog-actions">
       <button type="button" class="btn-ghost" data-close-dialog="confirm-dialog">Cancel</button>
       <button id="confirm-submit" class="btn btn-danger" type="submit">Release</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="keys-dialog" class="app-dialog keys-dialog" aria-labelledby="keys-dialog-title">
+  <form id="keys-form" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="keys-dialog-title">Agent keys</h2>
+      <button type="button" class="icon-btn" data-close-dialog="keys-dialog" aria-label="Close">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="keys-create-row">
+      <input id="key-label-in" class="input" maxlength="64" placeholder="Label (e.g. subagentes-dev)" aria-label="Key label">
+      <button id="key-create-submit" class="btn" type="submit">Generate</button>
+    </div>
+    <div class="scope-pills" role="group" aria-label="Key scopes">
+      <label class="scope-pill"><input type="checkbox" name="key-scope" value="exchange" checked> exchange</label>
+      <label class="scope-pill"><input type="checkbox" name="key-scope" value="exec"> exec</label>
+      <label class="scope-pill"><input type="checkbox" name="key-scope" value="mcp"> mcp</label>
+      <label class="scope-pill"><input type="checkbox" name="key-scope" value="list_hosts"> list_hosts</label>
+    </div>
+    <div id="keys-reveal" class="key-reveal hidden">
+      <div class="key-reveal-head">Shown once — copy this key now</div>
+      <div class="key-reveal-row">
+        <code id="keys-reveal-token" class="key-reveal-code"></code>
+        <button id="keys-copy-btn" type="button" class="btn-ghost btn-xs">Copy</button>
+      </div>
+    </div>
+    <div id="keys-error" class="error-text" role="alert"></div>
+    <div id="keys-list" class="keys-list"></div>
   </form>
 </dialog>
 
@@ -1464,8 +1554,11 @@
     trash: '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
   };
 
+  const DEFAULT_KICK_REASON = "te pidieron que salgas, puedes terminar tu turno";
+
   const state = {
     authRequired: false,
+    isAdmin: false,
     nick: localStorage.getItem("exchange_nick") || "miguel",
     memberToken: localStorage.getItem("exchange_member_token") || null,
     currentRoom: "general",
@@ -2664,11 +2757,14 @@
     state.deleteRoomTarget = null;
     state.kickTarget = nick;
     $("confirm-submit").disabled = false;
-    $("confirm-dialog-title").textContent = "Release nick";
-    $("confirm-dialog-desc").textContent = `Release active session for @${nick}? They can reconnect at any time.`;
-    $("confirm-submit").textContent = "Release";
+    $("confirm-dialog-title").textContent = `Kick @${nick}`;
+    $("confirm-dialog-desc").textContent = `Disconnect @${nick} and wake their active poll with this message:`;
+    $("confirm-reason-wrap").classList.remove("hidden");
+    $("confirm-reason-in").value = DEFAULT_KICK_REASON;
+    $("confirm-submit").textContent = "Kick";
     $("confirm-error").textContent = "";
     $("confirm-dialog").showModal();
+    $("confirm-reason-in").select();
   }
 
   async function changeNick(nextNick) {
@@ -2721,6 +2817,7 @@
     $("login-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
     $("logout-btn").classList.toggle("hidden", !state.authRequired);
+    $("keys-btn").classList.toggle("hidden", !state.isAdmin);
     await registerHuman();
     await loadSnapshot();
     await loadHistory(state.currentRoom);
@@ -2733,6 +2830,7 @@
     syncSoundButton();
     const status = await api("/auth/status");
     state.authRequired = Boolean(status.auth_required);
+    state.isAdmin = Boolean(status.is_admin);
     if (!status.authenticated) {
       showLogin();
     } else {
@@ -2808,6 +2906,7 @@
     try {
       await api("/auth", { method: "POST", body: JSON.stringify({ token: $("token-input").value }) });
       $("token-input").value = "";
+      state.isAdmin = true;
       await enterApp();
     } catch (err) {
       $("login-error").textContent = err.message || "Invalid token";
@@ -2926,6 +3025,7 @@
     $("confirm-submit").disabled = false;
     $("confirm-dialog-title").textContent = "Delete channel";
     $("confirm-dialog-desc").textContent = `Delete #${roomName} and its message history? Joined agents will be notified.`;
+    $("confirm-reason-wrap").classList.add("hidden");
     $("confirm-submit").textContent = "Delete";
     $("confirm-error").textContent = "";
     $("confirm-dialog").showModal();
@@ -3015,16 +3115,21 @@
         renderMessages(true);
         showToast(`Deleted #${deleteTarget}`);
       } else if (kickTarget) {
+        const reason = ($("confirm-reason-in").value || "").trim() || DEFAULT_KICK_REASON;
         await api("/kick", {
           method: "POST",
-          body: JSON.stringify({ target_nick: kickTarget, member_token: state.memberToken }),
+          body: JSON.stringify({
+            target_nick: kickTarget,
+            member_token: state.memberToken,
+            reason,
+          }),
         });
         if (state.dialogOpId === opId) {
           state.kickTarget = null;
           $("confirm-dialog").close();
         }
         await loadSnapshot();
-        showToast(`Released @${kickTarget}`);
+        showToast(`Kicked @${kickTarget}`);
       }
     } catch (err) {
       if (state.dialogOpId === opId) {
@@ -3213,6 +3318,128 @@
       if ($("sidebar").classList.contains("open")) {
         setDrawerOpen(false);
       }
+    }
+  });
+
+  /* Agent keys management (admin only) */
+  function renderKeysList(keys) {
+    const listEl = $("keys-list");
+    listEl.innerHTML = "";
+    if (!keys || keys.length === 0) {
+      listEl.innerHTML = '<div class="keys-empty">No agent keys yet. Generate one above.</div>';
+      return;
+    }
+    for (const k of keys) {
+      const revoked = Boolean(k.revoked_at_ms);
+      const row = document.createElement("div");
+      row.className = revoked ? "key-row revoked" : "key-row";
+      const scopesHtml = (k.scopes || [])
+        .map((s) => `<span class="key-scope-tag">${escapeHtml(s)}</span>`)
+        .join("");
+      const activeNicks = k.active_nicks || [];
+      const agentsHtml = activeNicks.length > 0
+        ? activeNicks.map((n) => `<span class="key-agent-tag">@${escapeHtml(n)}</span>`).join("")
+        : '<span class="key-prefix">idle</span>';
+      const title = k.label ? escapeHtml(k.label) : '<span class="key-prefix">unlabeled</span>';
+      row.innerHTML = `
+        <div class="key-meta">
+          <div class="key-title-line">
+            <span class="key-label">${title}</span>
+            <span class="key-prefix">${escapeHtml(k.prefix)}…</span>
+          </div>
+          <div class="key-sub-line">${scopesHtml}${agentsHtml}</div>
+        </div>
+        <div class="key-actions"></div>
+      `;
+      const actionsEl = row.querySelector(".key-actions");
+      if (revoked) {
+        const badge = document.createElement("span");
+        badge.className = "key-revoked-badge";
+        badge.textContent = "Revoked";
+        actionsEl.appendChild(badge);
+      } else {
+        const revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "btn-ghost btn-xs";
+        revBtn.textContent = "Revoke";
+        revBtn.addEventListener("click", async () => {
+          revBtn.disabled = true;
+          $("keys-error").textContent = "";
+          try {
+            const res = await api(`/keys/${encodeURIComponent(k.id)}/revoke`, { method: "POST" });
+            const kicked = (res.kicked_nicks || []).length;
+            showToast(kicked > 0 ? `Key revoked (${kicked} disconnected)` : "Key revoked");
+            await loadAgentKeys();
+            await loadSnapshot();
+          } catch (err) {
+            $("keys-error").textContent = err.message || "Failed to revoke key";
+            revBtn.disabled = false;
+          }
+        });
+        actionsEl.appendChild(revBtn);
+      }
+      listEl.appendChild(row);
+    }
+  }
+
+  async function loadAgentKeys() {
+    $("keys-error").textContent = "";
+    try {
+      const data = await api("/keys");
+      renderKeysList(data.keys || []);
+    } catch (err) {
+      $("keys-error").textContent = err.message || "Failed to load keys";
+    }
+  }
+
+  $("keys-btn").addEventListener("click", async () => {
+    $("keys-reveal").classList.add("hidden");
+    $("keys-reveal-token").textContent = "";
+    $("keys-error").textContent = "";
+    $("key-label-in").value = "";
+    $("keys-dialog").showModal();
+    await loadAgentKeys();
+    $("key-label-in").focus();
+  });
+
+  $("keys-copy-btn").addEventListener("click", async () => {
+    const token = $("keys-reveal-token").textContent || "";
+    if (!token) return;
+    try {
+      await navigator.clipboard.writeText(token);
+      showToast("Key copied");
+    } catch (_) {
+      showToast("Copy failed — select and copy manually");
+    }
+  });
+
+  $("keys-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const submitBtn = $("key-create-submit");
+    if (submitBtn.disabled) return;
+    const scopes = Array.from(document.querySelectorAll('input[name="key-scope"]:checked'))
+      .map((el) => el.value);
+    if (scopes.length === 0) {
+      $("keys-error").textContent = "Select at least one scope.";
+      return;
+    }
+    const label = ($("key-label-in").value || "").trim();
+    submitBtn.disabled = true;
+    $("keys-error").textContent = "";
+    try {
+      const data = await api("/keys", {
+        method: "POST",
+        body: JSON.stringify({ label, scopes }),
+      });
+      $("keys-reveal-token").textContent = data.token || "";
+      $("keys-reveal").classList.remove("hidden");
+      $("key-label-in").value = "";
+      await loadAgentKeys();
+      showToast("Agent key created");
+    } catch (err) {
+      $("keys-error").textContent = err.message || "Failed to create key";
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 
