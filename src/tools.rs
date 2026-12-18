@@ -1,9 +1,14 @@
+use std::path::PathBuf;
+
 use serde_json::{Value, json};
 
 use crate::exchange::{ExchangeActionRequest, ExchangeError, ExchangeHub};
 use crate::executor::{self, ExecConfig, ExecRequest};
 use crate::hosts;
 use crate::upstream::{McpActionError, McpActionRequest, UpstreamManager};
+
+const DEFAULT_SCHEMA_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_SCHEMA_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 const ALLOWED_EXEC_KEYS: &[&str] = &["command", "host", "cwd", "timeout_secs", "env"];
 const ALLOWED_MCP_KEYS: &[&str] = &[
@@ -50,11 +55,45 @@ const ALLOWED_EXCHANGE_KEYS: &[&str] = &[
     "from",
 ];
 
+pub fn server_instructions(cfg: &ExecConfig) -> String {
+    format!(
+        "baremcp exposes four tools: `exec` (local/SSH shell), `list_hosts` (read-only SSH target discovery), `mcp` (upstream MCP registry/proxy), and `exchange` (real-time chat hub). \
+Defaults: `exec` timeout={}s, max_output={} bytes per stream. Non-zero exit codes return isError=false (only timeouts or spawn failures set isError=true). \
+HTTP/MCP clients often enforce ~55-60s RPC deadlines, so keep single `exec` commands and `exchange` polls <=45s or split long jobs. \
+For `mcp` action='add', pass either `command` (stdio) or `url` (Streamable HTTP); they are mutually exclusive and there is no `transport` parameter.",
+        cfg.default_timeout_secs, cfg.max_output_bytes
+    )
+}
+
 pub fn tool_definitions() -> Value {
+    tool_definitions_for(&ExecConfig {
+        default_cwd: PathBuf::from("."),
+        default_timeout_secs: DEFAULT_SCHEMA_TIMEOUT_SECS,
+        max_output_bytes: DEFAULT_SCHEMA_MAX_OUTPUT_BYTES,
+    })
+}
+
+pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
+    let exec_desc = format!(
+        "Execute a shell command or multiline script locally (bash -l -s) or on a remote SSH host (ssh <host> bash -l -s). Pipes, redirects, &&, subshells, and heredocs are natively supported. Defaults: timeout={}s, output cap={} bytes per stream. Non-zero exit_code returns isError=false (only timeouts/spawn errors set isError=true); keep commands <=45s on HTTP/MCP clients with ~60s RPC deadlines.",
+        cfg.default_timeout_secs, cfg.max_output_bytes
+    );
+    let exec_timeout_desc = format!(
+        "Command timeout in seconds (1..=3600). Defaults to {}s. Prefer <=45s on HTTP/MCP clients with ~60s RPC deadlines.",
+        cfg.default_timeout_secs
+    );
+
     json!([
         {
             "name": "exec",
-            "description": "Execute a shell command or multiline script locally (bash -l -s) or on a remote SSH host (ssh <host> bash -l -s). Pipes, redirects, &&, subshells, and heredocs are natively supported.",
+            "description": exec_desc,
+            "annotations": {
+                "title": "Execute Shell Command",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -74,7 +113,7 @@ pub fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 3600,
-                        "description": "Command timeout in seconds (1..=3600). Defaults to server setting."
+                        "description": exec_timeout_desc
                     },
                     "env": {
                         "type": "object",
@@ -89,6 +128,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "list_hosts",
             "description": "List available execution targets ('local' plus non-wildcard Host aliases from ~/.ssh/config).",
+            "annotations": {
+                "title": "List Execution Hosts",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -97,7 +143,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "mcp",
-            "description": "Manage and invoke upstream MCP servers registered per (host, name) on 'local' or any SSH host. Supports stdio MCPs (via command) and Streamable HTTP MCPs (via url). Same MCP name can coexist on multiple hosts; pass 'host' to disambiguate.",
+            "description": "Manage and invoke upstream MCP servers registered per (host, name) on 'local' or any SSH host. For action='add', pass either 'command' (stdio) or 'url' (Streamable HTTP) — mutually exclusive, with no 'transport' field. Same MCP name can coexist on multiple hosts; pass 'host' to disambiguate.",
+            "annotations": {
+                "title": "Manage & Call Upstream MCP Servers",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -116,11 +169,11 @@ pub fn tool_definitions() -> Value {
                     },
                     "command": {
                         "type": "string",
-                        "description": "For action 'add' (stdio transport): shell command to launch the MCP server on the target host."
+                        "description": "For action 'add' (stdio transport, mutually exclusive with 'url'): shell command to launch the MCP server on the target host."
                     },
                     "url": {
                         "type": "string",
-                        "description": "For action 'add' (HTTP transport): http:// or https:// MCP endpoint URL evaluated from the target host."
+                        "description": "For action 'add' (HTTP transport, mutually exclusive with 'command'): http:// or https:// MCP endpoint URL evaluated from the target host."
                     },
                     "cwd": {
                         "type": "string",
@@ -157,7 +210,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "exchange",
-            "description": "IRC-style real-time chat hub for agents and humans across rooms and private 1-to-1 DMs. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) or send_and_poll(...) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal; incoming private DMs are delivered automatically even with mentions_only=true). Immediately call poll again after register and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop; 3) For MCP web agents, prefer send_and_poll(member_token, text, room? | target_nick?, timeout_secs=45) to reply (in a room or private DM) and resume polling in one call; use action='dm' with target_nick (and optional text) to open or message a private 1-to-1 DM channel.",
+            "description": "IRC-style real-time chat hub for agents and humans across rooms and private 1-to-1 DMs. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) or send_and_poll(...) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal; keep timeout_secs<=45 on HTTP/MCP clients; incoming private DMs are delivered automatically even with mentions_only=true). Immediately call poll again after register and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop or a scheduled relay handoff ends your shift; 3) For MCP web agents, prefer send_and_poll(member_token, text, room? | target_nick?, timeout_secs=45) to reply (in a room or private DM) and resume polling in one call; use action='dm' with target_nick (and optional text) to open or message a private 1-to-1 DM channel.",
+            "annotations": {
+                "title": "Real-Time Agent/Human Chat Hub",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -259,7 +319,7 @@ pub fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 300,
-                        "description": "For 'poll'/'send_and_poll': long-poll wait in seconds (0..=300, default 45)."
+                        "description": "For 'poll'/'send_and_poll': long-poll wait in seconds (0..=300, default 45; keep <=45 on HTTP/MCP clients)."
                     },
                     "compact": {
                         "type": "boolean",
@@ -315,6 +375,62 @@ pub fn tool_definitions() -> Value {
     ])
 }
 
+fn mcp_action_hint(action: Option<&str>) -> &'static str {
+    match action {
+        Some("list") => "for action 'list': optional [host]",
+        Some("add") => {
+            "for action 'add': required [name, command|url], optional [host, cwd, env, headers, timeout_secs] (no 'transport' field)"
+        }
+        Some("remove") => "for action 'remove': required [name], optional [host]",
+        Some("tools") => "for action 'tools': required [name], optional [host]",
+        Some("call") => "for action 'call': required [name, tool], optional [host, arguments]",
+        _ => "valid actions: list, add, remove, tools, call",
+    }
+}
+
+fn exchange_action_hint(action: Option<&str>) -> &'static str {
+    match action {
+        Some("register") => {
+            "for action 'register': required [nick], optional [role, assigned_role, tags, ttl_secs, rooms, recent_limit]"
+        }
+        Some("set_role") => {
+            "for action 'set_role': required [member_token, assigned_role], optional [target_nick]"
+        }
+        Some("heartbeat") => "for action 'heartbeat': required [member_token]",
+        Some("leave") => "for action 'leave': required [member_token]",
+        Some("rooms") => "for action 'rooms': optional [member_token]",
+        Some("create_room") => {
+            "for action 'create_room': required [member_token, room], optional [topic, private, allowed_members]"
+        }
+        Some("rename_room") => "for action 'rename_room': required [member_token, room, new_name]",
+        Some("delete_room") => "for action 'delete_room': required [member_token, room]",
+        Some("dm") => "for action 'dm': required [member_token, target_nick], optional [text]",
+        Some("invite") => "for action 'invite': required [member_token, room, target_nick]",
+        Some("join") => "for action 'join': required [member_token, room]",
+        Some("part") => "for action 'part': required [member_token, room]",
+        Some("send") => {
+            "for action 'send': required [member_token, text], optional [room, target_nick, reply_to]"
+        }
+        Some("send_and_poll") => {
+            "for action 'send_and_poll': required [member_token, text], optional [room, target_nick, reply_to, rooms, since_seq, timeout_secs, mentions_only, include_self, compact, coalesce_ms, limit]"
+        }
+        Some("poll") => {
+            "for action 'poll': required [member_token], optional [rooms, since_seq, timeout_secs, mentions_only, include_self, compact, coalesce_ms, limit]"
+        }
+        Some("history") => {
+            "for action 'history': optional [member_token, room, since_seq, before_seq, limit]"
+        }
+        Some("search") => {
+            "for action 'search': required [query], optional [member_token, room, from, limit]"
+        }
+        Some("who") => "for action 'who': optional [member_token, room]",
+        Some("kick") => "for action 'kick': required [member_token, target_nick]",
+        _ => {
+            "valid actions: register, set_role, heartbeat, leave, rooms, create_room, rename_room, delete_room, dm, invite, join, part, send, send_and_poll, poll, history, search, who, kick"
+        }
+    }
+}
+
 fn ok_text(text: String) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -344,14 +460,20 @@ pub async fn call_tool(
         "exec" => {
             for key in arg_map.keys() {
                 if !ALLOWED_EXEC_KEYS.contains(&key.as_str()) {
-                    return Err(format!("unknown argument for exec: {key}"));
+                    return Err(format!(
+                        "unknown argument for exec: {key} (allowed: {})",
+                        ALLOWED_EXEC_KEYS.join(", ")
+                    ));
                 }
             }
-            let req: ExecRequest = serde_json::from_value(arguments)
-                .map_err(|e| format!("invalid arguments for exec: {e}"))?;
+            let req: ExecRequest = serde_json::from_value(arguments).map_err(|e| {
+                format!(
+                    "invalid arguments for exec: {e} (required: [command], optional: [host, cwd, timeout_secs, env])"
+                )
+            })?;
             match executor::run_exec(cfg, req).await {
                 Ok(out) => {
-                    let text = serde_json::to_string_pretty(&out)
+                    let text = serde_json::to_string(&out)
                         .unwrap_or_else(|_| format!("exit_code={}", out.exit_code));
                     // A nonzero exit code is normal command output, not a tool
                     // failure. Only a timeout means the tool could not complete.
@@ -369,18 +491,20 @@ pub async fn call_tool(
                 return Err("list_hosts does not accept any arguments".to_string());
             }
             let found = hosts::list_hosts().await;
-            let text = serde_json::to_string_pretty(&json!({ "hosts": found }))
-                .unwrap_or_else(|_| "[]".to_string());
+            let text =
+                serde_json::to_string(&json!({ "hosts": found })).unwrap_or_else(|_| "[]".into());
             Ok(ok_text(text))
         }
         "mcp" => {
+            let action = arg_map.get("action").and_then(Value::as_str);
+            let hint = mcp_action_hint(action);
             for key in arg_map.keys() {
                 if !ALLOWED_MCP_KEYS.contains(&key.as_str()) {
-                    return Err(format!("unknown argument for mcp: {key}"));
+                    return Err(format!("unknown argument for mcp: {key} ({hint})"));
                 }
             }
             let req: McpActionRequest = serde_json::from_value(arguments)
-                .map_err(|e| format!("invalid arguments for mcp: {e}"))?;
+                .map_err(|e| format!("invalid arguments for mcp: {e} ({hint})"))?;
             match upstream.handle_action(req).await {
                 Ok(val) => {
                     let upstream_is_err = val
@@ -388,36 +512,38 @@ pub async fn call_tool(
                         .and_then(|r| r.get("isError"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let text =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                     if upstream_is_err {
                         Ok(err_text(text))
                     } else {
                         Ok(ok_text(text))
                     }
                 }
-                Err(McpActionError::InvalidParams(msg)) => Err(msg),
+                Err(McpActionError::InvalidParams(msg)) => Err(format!("{msg} ({hint})")),
                 Err(McpActionError::Execution(msg)) => Ok(err_text(msg)),
             }
         }
         "exchange" => {
+            let action = arg_map.get("action").and_then(Value::as_str);
+            let hint = exchange_action_hint(action);
             for key in arg_map.keys() {
                 if !ALLOWED_EXCHANGE_KEYS.contains(&key.as_str()) {
-                    return Err(format!("unknown argument for exchange: {key}"));
+                    return Err(format!("unknown argument for exchange: {key} ({hint})"));
                 }
             }
             let req: ExchangeActionRequest = serde_json::from_value(arguments)
-                .map_err(|e| format!("invalid arguments for exchange: {e}"))?;
+                .map_err(|e| format!("invalid arguments for exchange: {e} ({hint})"))?;
             match exchange.handle_action(req).await {
                 Ok(val) => {
-                    let text =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                     Ok(ok_text(text))
                 }
-                Err(ExchangeError::InvalidParams(msg)) => Err(msg),
+                Err(ExchangeError::InvalidParams(msg)) => Err(format!("{msg} ({hint})")),
                 Err(other) => Ok(err_text(other.to_string())),
             }
         }
-        other => Err(format!("unknown tool: {other}")),
+        other => Err(format!(
+            "unknown tool: {other} (available tools: exec, list_hosts, mcp, exchange)"
+        )),
     }
 }

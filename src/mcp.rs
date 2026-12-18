@@ -182,14 +182,15 @@ impl McpServer {
                     "serverInfo": {
                         "name": "baremcp",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": tools::server_instructions(&self.cfg)
                 }),
             ),
             "ping" => JsonRpcResponse::ok(id, json!({})),
             "tools/list" => JsonRpcResponse::ok(
                 id,
                 json!({
-                    "tools": tools::tool_definitions()
+                    "tools": tools::tool_definitions_for(&self.cfg)
                 }),
             ),
             "tools/call" => {
