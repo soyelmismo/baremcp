@@ -279,6 +279,7 @@ pub async fn run_exec(cfg: &ExecConfig, req: ExecRequest) -> Result<ExecOutput, 
         })?;
         c.current_dir(&canonical_cwd);
         local_cwd = Some(canonical_cwd);
+        c.env_remove("BAREMCP_ADMIN_TOKEN");
         if let Some(vars) = &req.env {
             for (k, v) in vars {
                 if is_valid_env_key(k) {

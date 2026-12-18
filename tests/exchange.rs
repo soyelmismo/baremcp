@@ -5500,3 +5500,249 @@ async fn http_multi_device_logout_isolation_and_evicted_member_token_poll_401() 
 
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn admin_token_separates_web_ui_login_from_agent_bearer_token() {
+    use baremcp::exchange::{ExchangeHttpConfig, exchange_routes};
+
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+    let app = exchange_routes(
+        hub,
+        ExchangeHttpConfig {
+            token: Some("agent-secret-token".to_string()),
+            admin_token: Some("admin-only-secret".to_string()),
+            public_url: Some("https://mcp.example.com".to_string()),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Agent Bearer token must be REJECTED at /exchange/api/auth (prevents Token -> Admin Cookie escalation).
+    let (st_agent, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        r#"{"token":"agent-secret-token"}"#,
+    )
+    .await;
+    assert_eq!(st_agent, 401);
+
+    // 2. Dedicated admin_token succeeds and issues an HttpOnly Secure cookie.
+    let (st_admin, h_admin, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://mcp.example.com"),
+        ],
+        r#"{"token":"admin-only-secret"}"#,
+    )
+    .await;
+    assert_eq!(st_admin, 200);
+    let h_lower = h_admin.to_ascii_lowercase();
+    assert!(h_lower.contains("set-cookie: baremcp_exchange_session="));
+    assert!(h_lower.contains("httponly"));
+    assert!(h_lower.contains("; secure"));
+
+    // 3. Agent Bearer token still works for non-admin agent endpoints.
+    let (st_status, _, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange/api/auth/status",
+        &[("Authorization", "Bearer agent-secret-token")],
+        "",
+    )
+    .await;
+    assert_eq!(st_status, 200);
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn exchange_origin_strict_with_public_url_and_csp_uses_script_hashes() {
+    use baremcp::exchange::{ExchangeHttpConfig, exchange_routes};
+
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+    let app = exchange_routes(
+        hub,
+        ExchangeHttpConfig {
+            token: Some("tok-csp-origin".to_string()),
+            admin_token: None,
+            public_url: Some("https://mcp.example.com".to_string()),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Spoofed Origin matching client-supplied Host must be rejected when public_url is set.
+    let (st_bad, _, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("Host", "evil.example"),
+            ("Origin", "https://evil.example"),
+        ],
+        r#"{"token":"tok-csp-origin"}"#,
+    )
+    .await;
+    assert_eq!(st_bad, 403);
+
+    // 2. Unauthenticated gate HTML CSP uses sha256 script hashes (no script-src 'unsafe-inline').
+    let (st_gate, h_gate, _) = raw_http_request(addr, "GET", "/exchange", &[], "").await;
+    assert_eq!(st_gate, 200);
+    let gate_lower = h_gate.to_ascii_lowercase();
+    assert!(
+        gate_lower.contains("script-src 'sha256-"),
+        "gate csp missing sha256 hash: {h_gate}"
+    );
+    assert!(
+        !gate_lower.contains("script-src 'unsafe-inline'"),
+        "gate csp must not allow script-src unsafe-inline: {h_gate}"
+    );
+
+    // 3. Authenticated UI HTML CSP uses sha256 script hashes (no script-src 'unsafe-inline').
+    let (st_ui, h_ui, _) = raw_http_request(
+        addr,
+        "GET",
+        "/exchange",
+        &[("Authorization", "Bearer tok-csp-origin")],
+        "",
+    )
+    .await;
+    assert_eq!(st_ui, 200);
+    let ui_lower = h_ui.to_ascii_lowercase();
+    assert!(
+        ui_lower.contains("script-src 'sha256-"),
+        "ui csp missing sha256 hash: {h_ui}"
+    );
+    assert!(
+        !ui_lower.contains("script-src 'unsafe-inline'"),
+        "ui csp must not allow script-src unsafe-inline: {h_ui}"
+    );
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn exchange_auth_ignores_spoofed_proxy_headers_from_non_loopback_peer() {
+    use axum::extract::{ConnectInfo, Request};
+    use axum::middleware::{self, Next};
+    use baremcp::exchange::{ExchangeHttpConfig, exchange_routes};
+    use std::net::SocketAddr;
+
+    let remote_peer: SocketAddr = "203.0.113.10:43210".parse().expect("addr");
+    let hub = Arc::new(ExchangeHub::new_in_memory());
+    let app = exchange_routes(
+        hub,
+        ExchangeHttpConfig {
+            token: Some("peer-test-token".to_string()),
+            admin_token: None,
+            public_url: None,
+        },
+    )
+    .layer(middleware::from_fn(
+        move |mut req: Request, next: Next| async move {
+            req.extensions_mut().insert(ConnectInfo(remote_peer));
+            next.run(req).await
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. X-Forwarded-Proto: https from a non-loopback peer must NOT set Secure cookie.
+    let (st_ok, h_ok, _) = raw_http_request(
+        addr,
+        "POST",
+        "/exchange/api/auth",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-Proto", "https"),
+        ],
+        r#"{"token":"peer-test-token"}"#,
+    )
+    .await;
+    assert_eq!(st_ok, 200);
+    let h_lower = h_ok.to_ascii_lowercase();
+    assert!(
+        !h_lower.contains("; secure"),
+        "non-loopback X-Forwarded-Proto must not be trusted: {h_ok}"
+    );
+
+    // 2. Rotating X-Real-IP from a non-loopback peer must NOT bypass the 30/min auth limiter.
+    let mut got_429 = false;
+    for i in 0..35 {
+        let fake_ip = format!("198.51.100.{i}");
+        let (st, _, _) = raw_http_request(
+            addr,
+            "POST",
+            "/exchange/api/auth",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Real-IP", fake_ip.as_str()),
+            ],
+            r#"{"token":"wrong-token"}"#,
+        )
+        .await;
+        if st == 429 {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(
+        got_429,
+        "rotating X-Real-IP from non-loopback peer must still trigger 429"
+    );
+
+    srv_task.abort();
+}
+
+#[test]
+fn open_dm_enforces_per_member_quota() {
+    let hub = ExchangeHub::new_in_memory();
+    let bot = hub
+        .register(RegisterParams {
+            nick: "quota-bot".to_string(),
+            role: Role::Agent,
+            assigned_role: None,
+            tags: vec![],
+            ttl_secs: None,
+            rooms: vec![],
+            member_token: None,
+            recent_limit: Some(0),
+        })
+        .expect("register");
+
+    for i in 0..32 {
+        let target = format!("peer-{i}");
+        hub.open_dm(&bot.member_token, &target)
+            .expect("within per-member DM quota");
+    }
+    let over = hub.open_dm(&bot.member_token, "peer-32");
+    assert!(
+        matches!(over, Err(ExchangeError::Conflict(_))),
+        "expected Conflict when exceeding per-member DM quota, got: {over:?}"
+    );
+}

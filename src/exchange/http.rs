@@ -1,9 +1,10 @@
 use super::model::now_ms;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -19,7 +20,7 @@ use super::hub::{
 use super::model::{DEFAULT_HISTORY_LIMIT, ExchangeError, is_dm_room_name, normalize_room};
 use super::store;
 use crate::oauth::{
-    FixedWindowRateLimiter, constant_time_eq, extract_request_token, rate_limit_bucket_key,
+    FixedWindowRateLimiter, constant_time_eq, extract_request_token, rate_limit_bucket_key_for_peer,
 };
 use crate::transport::session::{extract_origin, is_loopback_origin};
 
@@ -62,17 +63,83 @@ document.getElementById("f").onsubmit=async(ev)=>{
 </body>
 </html>"#;
 
-const UI_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+fn base64_std_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn build_script_hash_csp(html: &str) -> String {
+    let mut hashes = Vec::new();
+    let mut rest = html;
+    while let Some(start_idx) = rest.find("<script>") {
+        let after_open = &rest[start_idx + "<script>".len()..];
+        let Some(end_idx) = after_open.find("</script>") else {
+            break;
+        };
+        let body = &after_open[..end_idx];
+        let digest = Sha256::digest(body.as_bytes());
+        hashes.push(format!("'sha256-{}'", base64_std_encode(&digest)));
+        rest = &after_open[end_idx + "</script>".len()..];
+    }
+    let script_src = if hashes.is_empty() {
+        "'none'".to_string()
+    } else {
+        hashes.join(" ")
+    };
+    format!(
+        "default-src 'none'; script-src {script_src}; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+}
+
+fn ui_csp() -> &'static str {
+    static CSP: OnceLock<String> = OnceLock::new();
+    CSP.get_or_init(|| build_script_hash_csp(UI_HTML)).as_str()
+}
+
+fn gate_csp() -> &'static str {
+    static CSP: OnceLock<String> = OnceLock::new();
+    CSP.get_or_init(|| build_script_hash_csp(GATE_HTML))
+        .as_str()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ExchangeHttpConfig {
     pub token: Option<String>,
+    pub admin_token: Option<String>,
     pub public_url: Option<String>,
 }
 
 struct ExchangeHttpState {
     hub: Arc<ExchangeHub>,
     token: Option<String>,
+    admin_token: Option<String>,
     public_origin: Option<String>,
     secure_cookie: bool,
     cookie_sessions: Mutex<HashMap<String, u64>>,
@@ -107,9 +174,16 @@ fn origin_matches_host(origin: &str, headers: &HeaderMap, require_https: bool) -
     }
 }
 
-fn is_https_request(state: &ExchangeHttpState, headers: &HeaderMap) -> bool {
+fn is_https_request(
+    state: &ExchangeHttpState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> bool {
     if state.secure_cookie {
         return true;
+    }
+    if peer.is_some_and(|addr| !addr.ip().is_loopback()) {
+        return false;
     }
     headers
         .get("x-forwarded-proto")
@@ -141,12 +215,15 @@ fn is_allowed_exchange_origin(
         return false;
     };
     let trimmed = origin.trim();
-    if !state.secure_cookie && is_loopback_origin(trimmed) {
-        return true;
+    if let Some(ref public_origin) = state.public_origin {
+        if trimmed.eq_ignore_ascii_case(public_origin) {
+            return true;
+        }
+        return !state.secure_cookie
+            && is_loopback_origin(public_origin)
+            && is_loopback_origin(trimmed);
     }
-    if let Some(ref public_origin) = state.public_origin
-        && trimmed.eq_ignore_ascii_case(public_origin)
-    {
+    if !state.secure_cookie && is_loopback_origin(trimmed) {
         return true;
     }
     origin_matches_host(trimmed, headers, state.secure_cookie)
@@ -162,9 +239,14 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
         .store_dir()
         .map(|dir| store::load_cookie_sessions(dir, now_ms()))
         .unwrap_or_default();
+    let admin_token = cfg
+        .admin_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     let state = Arc::new(ExchangeHttpState {
         hub,
         token: cfg.token,
+        admin_token,
         public_origin,
         secure_cookie,
         cookie_sessions: Mutex::new(initial_cookies),
@@ -501,10 +583,11 @@ async fn ui_handler(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let body = if authenticate(&state, &headers, &uri).is_some() {
-        UI_HTML
+    let is_authed = authenticate(&state, &headers, &uri).is_some();
+    let (body, csp) = if is_authed {
+        (UI_HTML, ui_csp())
     } else {
-        GATE_HTML
+        (GATE_HTML, gate_csp())
     };
     let mut resp = Html(body).into_response();
     let resp_headers = resp.headers_mut();
@@ -518,10 +601,9 @@ async fn ui_handler(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    resp_headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(UI_CSP),
-    );
+    if let Ok(csp_hv) = HeaderValue::from_str(csp) {
+        resp_headers.insert(header::CONTENT_SECURITY_POLICY, csp_hv);
+    }
     resp
 }
 
@@ -547,20 +629,23 @@ struct AuthLoginBody {
 
 async fn auth_login_handler(
     State(state): State<Arc<ExchangeHttpState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     Json(body): Json<AuthLoginBody>,
 ) -> Response {
     if !is_allowed_exchange_origin(&state, &headers, None) {
         return forbidden_origin();
     }
-    if !state.auth_limiter.check(&rate_limit_bucket_key(&headers)) {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let bucket = rate_limit_bucket_key_for_peer(&headers, peer);
+    if !state.auth_limiter.check(&bucket) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": "too many login attempts" })),
         )
             .into_response();
     }
-    let Some(expected) = state.token.as_deref() else {
+    let Some(expected) = state.admin_token.as_deref().or(state.token.as_deref()) else {
         return Json(json!({ "authenticated": true })).into_response();
     };
     if expected.trim().is_empty()
@@ -574,7 +659,7 @@ async fn auth_login_handler(
     }
 
     let cookie_val = issue_session_cookie(&state);
-    let secure = if is_https_request(&state, &headers) {
+    let secure = if is_https_request(&state, &headers, peer) {
         "; Secure"
     } else {
         ""
@@ -591,15 +676,17 @@ async fn auth_login_handler(
 
 async fn auth_logout_handler(
     State(state): State<Arc<ExchangeHttpState>>,
+    extensions: Extensions,
     headers: HeaderMap,
 ) -> Response {
     if !is_allowed_exchange_origin(&state, &headers, None) {
         return forbidden_origin();
     }
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
     for cookie in extract_cookie(&headers, SESSION_COOKIE_NAME) {
         revoke_session_cookie(&state, &cookie);
     }
-    let secure = if is_https_request(&state, &headers) {
+    let secure = if is_https_request(&state, &headers, peer) {
         "; Secure"
     } else {
         ""

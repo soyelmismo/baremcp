@@ -112,6 +112,7 @@ pub async fn stdio_request(
             c.current_dir(&exec_cfg.default_cwd);
         }
         c.env_remove("BAREMCP_TOKEN");
+        c.env_remove("BAREMCP_ADMIN_TOKEN");
         for (k, v) in &entry.env {
             if is_valid_env_key(k) {
                 c.env(k, v);

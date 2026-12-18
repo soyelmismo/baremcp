@@ -30,6 +30,7 @@ const POLL_LEASE_MARGIN_SECS: u64 = 15;
 const POLL_SESSION_PERSIST_INTERVAL_MS: u64 = 60_000;
 const MAX_POLLERS_PER_MEMBER: usize = 8;
 const MAX_POLL_ROOMS_FILTER: usize = 64;
+const MAX_DM_ROOMS_PER_MEMBER: usize = 32;
 pub const AGENT_POLL_NEXT_ACTION: &str = "Stay online: call poll(member_token, timeout_secs=45) or send_and_poll(...) immediately in a continuous loop (omit since_seq); do not end your turn unless a human explicitly tells you to leave/stop.";
 pub const AGENT_POLL_NEXT_ACTION_BRIEF: &str =
     "Stay online: call poll(member_token, timeout_secs=45) or send_and_poll(...) next.";
@@ -1869,6 +1870,21 @@ impl ExchangeHub {
                     false,
                 )
             } else {
+                let caller_dm_count = guard
+                    .rooms
+                    .values()
+                    .filter(|r| {
+                        r.is_dm
+                            && r.dm_participants
+                                .as_ref()
+                                .is_some_and(|[a, b]| a == &caller_nick || b == &caller_nick)
+                    })
+                    .count();
+                if caller_dm_count >= MAX_DM_ROOMS_PER_MEMBER {
+                    return Err(ExchangeError::Conflict(format!(
+                        "per-member DM room limit reached ({MAX_DM_ROOMS_PER_MEMBER})"
+                    )));
+                }
                 let dm_count = guard.rooms.values().filter(|r| r.is_dm).count();
                 if dm_count >= MAX_DM_ROOMS {
                     return Err(ExchangeError::Conflict(format!(

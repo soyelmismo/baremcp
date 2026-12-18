@@ -69,10 +69,15 @@ pub fn build_router_with_sessions(
         None
     };
 
+    let admin_token = std::env::var("BAREMCP_ADMIN_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     let exchange_router = exchange_routes(
         Arc::clone(&server.exchange),
         ExchangeHttpConfig {
             token: cfg.token.clone(),
+            admin_token,
             public_url: cfg.public_url.clone(),
         },
     );
@@ -354,7 +359,7 @@ async fn mcp_post_handler(
     }
 
     let effective_client_key = if validated_sid {
-        session_client_key.or_else(|| build_client_key(None, user_agent.as_deref()))
+        session_client_key
     } else if pure_init {
         init_client_key.clone()
     } else {
