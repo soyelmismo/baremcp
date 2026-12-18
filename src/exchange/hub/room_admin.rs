@@ -1,7 +1,10 @@
+use std::sync::atomic::Ordering;
+
 use super::super::model::{
-    ExchangeError, HubEvent, Role, RoomInfo, normalize_nick, normalize_room, normalize_topic,
-    now_ms,
+    ExchangeError, HubEvent, Role, RoomInfo, is_dm_room_name, normalize_nick, normalize_room,
+    normalize_topic, now_ms,
 };
+use super::super::store;
 use super::ExchangeHub;
 
 impl ExchangeHub {
@@ -160,5 +163,98 @@ impl ExchangeHub {
         }
         let _ = self.events.send(HubEvent::RoomChanged);
         Ok(info)
+    }
+
+    pub fn delete_dm(
+        &self,
+        dm_id_raw: &str,
+        member_token: Option<&str>,
+        is_admin: bool,
+    ) -> Result<String, ExchangeError> {
+        let dm_id = normalize_room(dm_id_raw)?;
+        if !is_dm_room_name(&dm_id) {
+            return Err(ExchangeError::InvalidParams(format!(
+                "'{dm_id_raw}' is not a direct message channel"
+            )));
+        }
+
+        let now = now_ms();
+        let _io_guard = self.disk_lock.lock();
+        let (rooms_meta, sessions, sessions_changed) = {
+            let mut guard = self.lock_write()?;
+            guard.prune_expired(now);
+
+            let caller = if let Some(tok) = member_token {
+                let session = guard.resolve_token_mut(tok)?;
+                session.last_seen_ms = now;
+                Some((session.nick.clone(), session.role))
+            } else if is_admin {
+                None
+            } else {
+                return Err(ExchangeError::Unauthorized(
+                    "delete_dm requires member_token".to_string(),
+                ));
+            };
+
+            let Some(room) = guard.rooms.get(&dm_id) else {
+                return Err(ExchangeError::NotFound(format!(
+                    "direct message '{dm_id}' not found"
+                )));
+            };
+            if !room.is_dm {
+                return Err(ExchangeError::InvalidParams(format!(
+                    "'{dm_id_raw}' is not a direct message channel"
+                )));
+            }
+
+            if !is_admin {
+                let Some((nick, role)) = caller.as_ref() else {
+                    return Err(ExchangeError::Unauthorized(
+                        "delete_dm requires member_token".to_string(),
+                    ));
+                };
+                if !room.can_access(Some(nick.as_str()), false) {
+                    return Err(ExchangeError::NotFound(format!(
+                        "direct message '{dm_id}' not found"
+                    )));
+                }
+                if *role != Role::Human {
+                    return Err(ExchangeError::Forbidden(
+                        "only human participants or admins can delete a direct message".to_string(),
+                    ));
+                }
+            }
+
+            guard.rooms.remove(&dm_id);
+            let mut sessions_changed = false;
+            for session in guard.members.values_mut() {
+                if session.rooms.remove(&dm_id) {
+                    sessions_changed = true;
+                }
+            }
+            let rooms_meta = guard.persisted_rooms();
+            let sessions = if sessions_changed {
+                guard.persisted_sessions()
+            } else {
+                Vec::new()
+            };
+            (rooms_meta, sessions, sessions_changed)
+        };
+
+        if let Some(dir) = &self.store_dir {
+            if let Err(e) = store::save_rooms_meta(dir, &rooms_meta) {
+                eprintln!("[baremcp:exchange] failed to persist rooms meta: {e}");
+            }
+            if let Err(e) = store::delete_room_log(dir, &dm_id) {
+                eprintln!("[baremcp:exchange] failed to delete dm log: {e}");
+            }
+            if sessions_changed && store::save_sessions(dir, &sessions).is_ok() {
+                self.last_sessions_persist_ms
+                    .store(now_ms(), Ordering::Relaxed);
+            }
+        }
+        drop(_io_guard);
+        let _ = self.events.send(HubEvent::RoomChanged);
+        Ok(dm_id)
     }
 }

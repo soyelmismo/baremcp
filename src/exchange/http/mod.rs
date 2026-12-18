@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 
 use super::hub::ExchangeHub;
 use super::model::now_ms;
@@ -18,10 +18,10 @@ use crate::oauth::FixedWindowRateLimiter;
 use crate::transport::session::extract_origin;
 
 use handlers_chat::{
-    create_room_handler, delete_room_handler, dm_history_handler, dm_send_handler,
-    dm_send_to_nick_handler, history_handler, invite_room_handler, join_room_handler,
-    list_dms_handler, open_dm_handler, part_room_handler, poll_get_handler, poll_post_handler,
-    rename_room_handler, rooms_handler, search_handler, send_and_poll_handler,
+    create_room_handler, delete_dm_handler, delete_room_handler, dm_history_handler,
+    dm_send_handler, dm_send_to_nick_handler, history_handler, invite_room_handler,
+    join_room_handler, list_dms_handler, open_dm_handler, part_room_handler, poll_get_handler,
+    poll_post_handler, rename_room_handler, rooms_handler, search_handler, send_and_poll_handler,
     send_message_handler, uninvite_room_handler,
 };
 use handlers_core::{
@@ -117,6 +117,7 @@ pub fn exchange_routes(hub: Arc<ExchangeHub>, cfg: ExchangeHttpConfig) -> Router
             get(list_dms_handler).post(open_dm_handler),
         )
         .route("/exchange/api/dms/send", post(dm_send_to_nick_handler))
+        .route("/exchange/api/dms/{dm_id}", delete(delete_dm_handler))
         .route(
             "/exchange/api/dms/{dm_id}/messages",
             get(dm_history_handler).post(dm_send_handler),

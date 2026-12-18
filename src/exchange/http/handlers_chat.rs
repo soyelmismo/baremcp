@@ -370,6 +370,27 @@ pub(super) async fn list_dms_handler(
     }
 }
 
+pub(super) async fn delete_dm_handler(
+    State(state): State<Arc<ExchangeHttpState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(dm_id): Path<String>,
+) -> Response {
+    let auth = match check_api_access(&state, &headers, &uri) {
+        Ok(a) => a,
+        Err(rej) => return rej.into_response(),
+    };
+    let is_admin = is_admin_caller(&auth);
+    let member_token = extract_member_token(&headers);
+    match state
+        .hub
+        .delete_dm(&dm_id, member_token.as_deref(), is_admin)
+    {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
 pub(super) async fn dm_history_handler(
     State(state): State<Arc<ExchangeHttpState>>,
     headers: HeaderMap,

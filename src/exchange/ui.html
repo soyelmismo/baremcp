@@ -1880,6 +1880,8 @@
     kickTarget: null,
     renameRoomTarget: null,
     deleteRoomTarget: null,
+    deleteDmTarget: null,
+    deleteDmPeer: null,
     nickDialogResolver: null,
     replyTarget: null,
     drafts: new Map(),
@@ -2610,16 +2612,30 @@
         const peer = getDmPeer(r);
         const isOnline = onlineSet.has(peer);
         const unread = state.unread.get(r.name) || 0;
+        const row = document.createElement("div");
+        row.className = "nav-row";
+        row.setAttribute("role", "listitem");
+
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `nav-item${r.name === state.currentRoom ? " active" : ""}`;
-        btn.setAttribute("role", "listitem");
         if (r.name === state.currentRoom) btn.setAttribute("aria-current", "page");
         btn.innerHTML =
           `<span class="nav-item-main">${ICONS.lock}<span class="presence-dot${isOnline ? "" : " away"}" title="${isOnline ? "Online" : "Offline"}"></span><span class="nav-name">@${escapeHtml(peer)}</span></span>` +
           (unread > 0 ? `<span class="unread-badge">${escapeHtml(String(unread))}</span>` : "");
         btn.onclick = () => selectRoom(r.name);
-        dl.appendChild(btn);
+        row.appendChild(btn);
+
+        const acts = document.createElement("div");
+        acts.className = "nav-actions";
+        acts.innerHTML =
+          `<button type="button" class="member-act-btn danger" data-act="delete-dm" title="Delete DM with @${escapeHtml(peer)}" aria-label="Delete DM with @${escapeHtml(peer)}">${ICONS.trash}</button>`;
+        acts.querySelector('[data-act="delete-dm"]').onclick = (ev) => {
+          ev.stopPropagation();
+          openDeleteDmDialog(r.name, peer);
+        };
+        row.appendChild(acts);
+        dl.appendChild(row);
       }
     }
 
@@ -3298,6 +3314,8 @@
   function openKickDialog(nick) {
     state.dialogOpId += 1;
     state.deleteRoomTarget = null;
+    state.deleteDmTarget = null;
+    state.deleteDmPeer = null;
     state.kickTarget = nick;
     $("confirm-submit").disabled = false;
     $("confirm-dialog-title").textContent = `Kick @${nick}`;
@@ -3562,6 +3580,8 @@
   $("confirm-dialog").addEventListener("close", () => {
     state.dialogOpId += 1;
     state.deleteRoomTarget = null;
+    state.deleteDmTarget = null;
+    state.deleteDmPeer = null;
     state.kickTarget = null;
   });
   $("rename-room-dialog").addEventListener("close", () => {
@@ -3625,10 +3645,27 @@
   function openDeleteRoomDialog(roomName) {
     state.dialogOpId += 1;
     state.kickTarget = null;
+    state.deleteDmTarget = null;
+    state.deleteDmPeer = null;
     state.deleteRoomTarget = roomName;
     $("confirm-submit").disabled = false;
     $("confirm-dialog-title").textContent = "Delete channel";
     $("confirm-dialog-desc").textContent = `Delete #${roomName} and its message history? Joined agents will be notified.`;
+    $("confirm-reason-wrap").classList.add("hidden");
+    $("confirm-submit").textContent = "Delete";
+    $("confirm-error").textContent = "";
+    $("confirm-dialog").showModal();
+  }
+
+  function openDeleteDmDialog(dmId, peer) {
+    state.dialogOpId += 1;
+    state.kickTarget = null;
+    state.deleteRoomTarget = null;
+    state.deleteDmTarget = dmId;
+    state.deleteDmPeer = peer;
+    $("confirm-submit").disabled = false;
+    $("confirm-dialog-title").textContent = "Delete direct message";
+    $("confirm-dialog-desc").textContent = `Delete your direct message conversation with @${peer} and its message history?`;
     $("confirm-reason-wrap").classList.add("hidden");
     $("confirm-submit").textContent = "Delete";
     $("confirm-error").textContent = "";
@@ -3714,8 +3751,10 @@
     const submitBtn = $("confirm-submit");
     if (submitBtn.disabled) return;
     const deleteTarget = state.deleteRoomTarget;
+    const deleteDmTarget = state.deleteDmTarget;
+    const deleteDmPeer = state.deleteDmPeer || "user";
     const kickTarget = state.kickTarget;
-    if (!deleteTarget && !kickTarget) return;
+    if (!deleteTarget && !deleteDmTarget && !kickTarget) return;
     const opId = ++state.dialogOpId;
     submitBtn.disabled = true;
     $("confirm-error").textContent = "";
@@ -3728,6 +3767,8 @@
         state.messagesByRoom.delete(deleteTarget);
         state.historyLoadedRooms.delete(deleteTarget);
         state.unread.delete(deleteTarget);
+        state.drafts.delete(deleteTarget);
+        state.hasOlderByRoom.delete(deleteTarget);
         if (state.currentRoom === deleteTarget) state.currentRoom = "general";
         state.lastSidebarSig = "";
         state.lastStatusBarSig = "";
@@ -3739,6 +3780,28 @@
         await loadHistory(state.currentRoom);
         renderMessages(true);
         showToast(`Deleted #${deleteTarget}`);
+      } else if (deleteDmTarget) {
+        await api(`/dms/${encodeURIComponent(deleteDmTarget)}`, {
+          method: "DELETE",
+          headers: state.memberToken ? { "x-exchange-member-token": state.memberToken } : {},
+        });
+        state.messagesByRoom.delete(deleteDmTarget);
+        state.historyLoadedRooms.delete(deleteDmTarget);
+        state.unread.delete(deleteDmTarget);
+        state.drafts.delete(deleteDmTarget);
+        state.hasOlderByRoom.delete(deleteDmTarget);
+        if (state.currentRoom === deleteDmTarget) state.currentRoom = "general";
+        state.lastSidebarSig = "";
+        state.lastStatusBarSig = "";
+        if (state.dialogOpId === opId) {
+          state.deleteDmTarget = null;
+          state.deleteDmPeer = null;
+          $("confirm-dialog").close();
+        }
+        await loadSnapshot();
+        await loadHistory(state.currentRoom);
+        renderMessages(true);
+        showToast(`Deleted DM with @${deleteDmPeer}`);
       } else if (kickTarget) {
         const reason = ($("confirm-reason-in").value || "").trim() || DEFAULT_KICK_REASON;
         await api("/kick", {

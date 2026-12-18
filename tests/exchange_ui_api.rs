@@ -368,3 +368,143 @@ async fn room_and_dm_history_support_before_seq_pagination() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn delete_dm_conversation_enforces_access_and_clears_history() {
+    let (base, hub, handle) = spawn_exchange_server().await;
+    let client = Client::new();
+    let cookie = admin_cookie(&client, &base).await;
+    let bearer = "Bearer master-secret";
+
+    let human = hub
+        .register_with_options(
+            RegisterParams {
+                nick: "miguel".to_string(),
+                role: Role::Human,
+                tags: vec![],
+                rooms: vec!["general".to_string()],
+                assigned_role: None,
+                ttl_secs: None,
+                member_token: None,
+                recent_limit: None,
+            },
+            true,
+            true,
+        )
+        .expect("register human");
+    let agent = hub
+        .register(RegisterParams {
+            nick: "siroco".to_string(),
+            role: Role::Agent,
+            tags: vec![],
+            rooms: vec!["general".to_string()],
+            assigned_role: None,
+            ttl_secs: None,
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register agent");
+    let outsider = hub
+        .register(RegisterParams {
+            nick: "outsider".to_string(),
+            role: Role::Agent,
+            tags: vec![],
+            rooms: vec!["general".to_string()],
+            assigned_role: None,
+            ttl_secs: None,
+            member_token: None,
+            recent_limit: None,
+        })
+        .expect("register outsider");
+
+    let (dm_room, _) = hub
+        .send_dm(&human.member_token, "siroco", "secret dm msg", None)
+        .expect("send dm");
+    let dm_id = dm_room.name;
+
+    // Non-participant agent gets 404 (no existence leak)
+    let (status, _, _) = api_call(
+        &client,
+        &base,
+        Method::DELETE,
+        &format!("/exchange/api/dms/{dm_id}"),
+        Some(bearer),
+        None,
+        Some(&outsider.member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Participant agent (non-admin) gets 403
+    let (status, _, _) = api_call(
+        &client,
+        &base,
+        Method::DELETE,
+        &format!("/exchange/api/dms/{dm_id}"),
+        Some(bearer),
+        None,
+        Some(&agent.member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Non-DM room name rejected with 400
+    let (status, _, _) = api_call(
+        &client,
+        &base,
+        Method::DELETE,
+        "/exchange/api/dms/general",
+        None,
+        Some(&cookie),
+        Some(&human.member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Human participant (admin cookie) deletes DM -> 200
+    let (status, _, body) = api_call(
+        &client,
+        &base,
+        Method::DELETE,
+        &format!("/exchange/api/dms/{dm_id}"),
+        None,
+        Some(&cookie),
+        Some(&human.member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["deleted"], dm_id);
+
+    // DM is gone from list_dms and history returns 404
+    let dms = hub.list_dms(&human.member_token).expect("list dms");
+    assert!(dms.is_empty(), "expected no DMs left, got {dms:?}");
+
+    let (status, _, _) = api_call(
+        &client,
+        &base,
+        Method::GET,
+        &format!("/exchange/api/dms/{dm_id}/messages"),
+        None,
+        Some(&cookie),
+        Some(&human.member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Re-opening DM starts fresh with empty history
+    let reopened = hub
+        .open_dm(&human.member_token, "siroco")
+        .expect("reopen dm");
+    assert_eq!(reopened.name, dm_id);
+    let hist = hub
+        .dm_history(&human.member_token, &dm_id, 20, None, None)
+        .expect("reopened history");
+    assert!(hist.is_empty());
+
+    handle.abort();
+}
