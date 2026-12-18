@@ -23,6 +23,21 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+clone_on_ref_ptr = "deny"
+todo = "deny"
+unimplemented = "deny"
+redundant_clone = "deny"
+uninlined_format_args = "deny"
+explicit_iter_loop = "deny"
+manual_split_once = "deny"
+needless_collect = "deny"
+manual_let_else = "deny"
+manual_is_variant_and = "deny"
+manual_string_new = "deny"
+manual_strip = "deny"
+map_unwrap_or = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 
 [profile.release]
 opt-level = "z"

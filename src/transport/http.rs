@@ -430,8 +430,7 @@ fn extract_initialize_client_info(payload: &serde_json::Value) -> Option<String>
     let version = info
         .get("version")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let combined = if version.is_empty() {
         name.to_string()
     } else {

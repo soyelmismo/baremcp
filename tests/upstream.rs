@@ -11,8 +11,7 @@ fn temp_registry_path(tag: &str) -> PathBuf {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     std::env::temp_dir()
         .join(format!("baremcp-test-upstream-{tag}-{pid}-{nanos}"))
         .join("mcps.json")
@@ -112,7 +111,7 @@ async fn composite_host_name_keys_disambiguation_and_persistence() {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o600, "mcps.json must be 0600, got {:o}", mode);
+        assert_eq!(mode, 0o600, "mcps.json must be 0600, got {mode:o}");
     }
 
     // Add same name 'blender' on remote host 'pc' with query secret

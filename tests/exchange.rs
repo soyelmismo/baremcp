@@ -307,7 +307,7 @@ fn persistence_survives_restart_with_monotonic_seq() {
         .expect("create room");
         let m1 = hub
             .send(SendParams {
-                member_token: human.member_token.clone(),
+                member_token: human.member_token,
                 room: Some("baremcp".into()),
                 text: "first persisted message".into(),
                 reply_to: None,
@@ -881,7 +881,7 @@ fn retention_hard_cap_purges_expired_jsonl_and_search_respects_privacy() {
     hub.create_room(
         CreateRoomParams {
             name: "vault".into(),
-            topic: "".into(),
+            topic: String::new(),
             private: true,
             allowed_members: vec![],
         },
@@ -2985,7 +2985,7 @@ async fn cookie_sessions_persist_across_restart_and_auth_rate_limits() {
         .and_then(|l| l.split_once(':'))
         .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
         .expect("set-cookie");
-    let raw_val = cookie.split_once('=').map(|(_, v)| v).unwrap_or("");
+    let raw_val = cookie.split_once('=').map_or("", |(_, v)| v);
     let cookie_file = dir.join("cookie_sessions.json");
     let raw_disk = std::fs::read_to_string(&cookie_file).expect("cookie_sessions.json exists");
     assert!(
@@ -4072,7 +4072,7 @@ async fn delete_room_notifies_joined_polling_agents_and_cleans_up() {
     hub.create_room(
         CreateRoomParams {
             name: "ephemeral".to_string(),
-            topic: "".to_string(),
+            topic: String::new(),
             private: false,
             allowed_members: vec![],
         },
@@ -4199,7 +4199,7 @@ async fn cross_channel_explicit_nick_mention_wakes_unjoined_agent_safely() {
     hub.create_room(
         CreateRoomParams {
             name: "deploy".to_string(),
-            topic: "".to_string(),
+            topic: String::new(),
             private: false,
             allowed_members: vec![],
         },
@@ -4210,7 +4210,7 @@ async fn cross_channel_explicit_nick_mention_wakes_unjoined_agent_safely() {
     hub.create_room(
         CreateRoomParams {
             name: "secret".to_string(),
-            topic: "".to_string(),
+            topic: String::new(),
             private: true,
             allowed_members: vec!["alice".to_string()],
         },
@@ -4785,13 +4785,14 @@ async fn http_admin_human_multi_device_attach_shares_dms_private_rooms_and_concu
         .to_string();
     assert_ne!(tok_pc, tok_phone, "each device must get a distinct token");
     // Attached session preserves previously joined private room.
-    let phone_rooms: Vec<&str> = reg_phone["rooms"]
-        .as_array()
-        .expect("rooms array")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert!(phone_rooms.contains(&"secret-ops"));
+    assert!(
+        reg_phone["rooms"]
+            .as_array()
+            .expect("rooms array")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|r| r == "secret-ops")
+    );
 
     // Both devices see the same private room and DM room.
     for tok in [&tok_pc, &tok_phone] {

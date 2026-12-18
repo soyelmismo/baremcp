@@ -73,12 +73,9 @@ pub async fn http_request(
         .await;
     }
 
-    let call_timeout = match remaining_secs(deadline) {
-        Some(rem) => rem,
-        None => {
-            cleanup_session(exec_cfg, entry, url, session_id.as_deref(), deadline).await;
-            return Err(format!("upstream HTTP MCP '{}' timed out", entry.name));
-        }
+    let Some(call_timeout) = remaining_secs(deadline) else {
+        cleanup_session(exec_cfg, entry, url, session_id.as_deref(), deadline).await;
+        return Err(format!("upstream HTTP MCP '{}' timed out", entry.name));
     };
     let call_payload = json!({
         "jsonrpc": "2.0",

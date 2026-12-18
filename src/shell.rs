@@ -157,8 +157,10 @@ pub fn ssh_control_socket_path(host: &str) -> Result<PathBuf, String> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| is_owned_dir(p, uid))
-            .map(|p| p.join("baremcp-ssh"))
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("baremcp-ssh-{uid}")));
+            .map_or_else(
+                || std::env::temp_dir().join(format!("baremcp-ssh-{uid}")),
+                |p| p.join("baremcp-ssh"),
+            );
 
         let primary_sock = primary_dir.join(&sock_name);
         let (dir, sock_path) = if is_valid_socket_path(&primary_sock) {

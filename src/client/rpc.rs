@@ -407,11 +407,7 @@ fn is_session_expired(reply: &HttpReply) -> bool {
 }
 
 fn extract_rpc_object(reply: &HttpReply, expected_id: u64) -> Result<Value, String> {
-    let ctype = reply
-        .headers
-        .get("content-type")
-        .map(String::as_str)
-        .unwrap_or("");
+    let ctype = reply.headers.get("content-type").map_or("", String::as_str);
     if ctype.contains("text/event-stream") {
         for line in reply.body.lines() {
             let trimmed = line.trim();

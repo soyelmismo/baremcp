@@ -244,13 +244,15 @@ fn tokenize_rust(content: &str) -> Vec<Token> {
             } else {
                 false
             };
+            let mut scan_line = line;
             while j < len && bytes[j].is_ascii_whitespace() {
                 if bytes[j] == b'\n' {
-                    line += 1;
+                    scan_line += 1;
                 }
                 j += 1;
             }
             if j < len && bytes[j] == b'[' {
+                line = scan_line;
                 let (body, end) = read_attribute(content, bytes, j, &mut line);
                 tokens.push(Token::Attr {
                     is_inner,
@@ -497,7 +499,8 @@ fn check_file_guards(path: &Path, content: &str) {
                 {
                     match tokens.get(after_vis + 2) {
                         Some(Token::Punct { ch: '{', .. }) => {
-                            if mod_name == "tests"
+                            if pending_cfg_test_line.is_some()
+                                || mod_name == "tests"
                                 || mod_name.ends_with("_tests")
                                 || mod_name.ends_with("_test")
                             {
@@ -586,6 +589,13 @@ fn verify_src_dir(src_dir: &Path) {
 
             let content = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
+            const MAX_SRC_FILE_LINES: usize = 800;
+            let line_count = content.lines().count();
+            assert!(
+                line_count <= MAX_SRC_FILE_LINES,
+                "FILE TOO LARGE IN SRC: `{}` has {line_count} lines (max {MAX_SRC_FILE_LINES}). Split it into focused submodules.",
+                path.display(),
+            );
             check_file_guards(&path, &content);
         }
     }

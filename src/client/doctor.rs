@@ -150,8 +150,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         report
             .url
             .as_deref()
-            .map(redact_url_credentials)
-            .unwrap_or_else(|| "<unset>".to_string())
+            .map_or_else(|| "<unset>".to_string(), redact_url_credentials)
     ));
     lines.push(format!(
         "client_env: {} ({})",

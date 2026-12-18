@@ -269,12 +269,9 @@ pub(super) async fn run_watch_control(args: &WatchArgs) -> Result<i32, String> {
         .ok_or_else(|| "chat watch --status / --stop requires --pid-file <path>".to_string())?;
 
     if args.status {
-        let raw = match std::fs::read_to_string(pid_path) {
-            Ok(s) => s,
-            Err(_) => {
-                println!("stopped (no pid file at {})", pid_path.display());
-                return Ok(1);
-            }
+        let Ok(raw) = std::fs::read_to_string(pid_path) else {
+            println!("stopped (no pid file at {})", pid_path.display());
+            return Ok(1);
         };
         let pid = raw.trim().parse::<u32>().unwrap_or(0);
         let running = is_pid_alive(pid);
@@ -301,12 +298,9 @@ pub(super) async fn run_watch_control(args: &WatchArgs) -> Result<i32, String> {
         return Ok(if running { 0 } else { 1 });
     }
 
-    let raw = match std::fs::read_to_string(pid_path) {
-        Ok(s) => s,
-        Err(_) => {
-            println!("not running (no pid file at {})", pid_path.display());
-            return Ok(0);
-        }
+    let Ok(raw) = std::fs::read_to_string(pid_path) else {
+        println!("not running (no pid file at {})", pid_path.display());
+        return Ok(0);
     };
     let pid = raw.trim().parse::<u32>().unwrap_or(0);
     if !is_pid_alive(pid) {

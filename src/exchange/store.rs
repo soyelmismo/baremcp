@@ -72,10 +72,10 @@ fn ensure_private_dir(path: &Path, label: &str) -> Result<(), String> {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    let mut tmp_name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("exchange"));
+    let mut tmp_name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("exchange"),
+        |n| n.to_os_string(),
+    );
     tmp_name.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let tmp_path = path.with_file_name(tmp_name);
 
