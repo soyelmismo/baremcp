@@ -404,7 +404,7 @@ fn skip_visibility(tokens: &[Token], start: usize) -> usize {
     i
 }
 
-fn check_file_guards(path: &Path, content: &str) {
+pub fn check_file_guards(path: &Path, content: &str) {
     let tokens = tokenize_rust(content);
     let mut i = 0usize;
     let mut pending_cfg_test_line: Option<usize> = None;
@@ -557,7 +557,7 @@ fn is_forbidden_test_file(file_name: &str) -> bool {
         || file_name == "testutil.rs"
 }
 
-fn verify_src_dir(src_dir: &Path) {
+pub fn verify_src_dir(src_dir: &Path) {
     fn walk(dir: &Path) {
         println!("cargo:rerun-if-changed={}", dir.display());
         let entries =
