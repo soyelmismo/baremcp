@@ -135,14 +135,14 @@ pub fn extract_request_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub(crate) fn rate_limit_bucket_key(headers: &HeaderMap) -> String {
+fn extract_forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
     if let Some(real_ip) = headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
     {
-        return real_ip.to_string();
+        return Some(real_ip.to_string());
     }
     if let Some(xff) = headers
         .get("x-forwarded-for")
@@ -151,12 +151,30 @@ pub(crate) fn rate_limit_bucket_key(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
     {
-        return xff.to_string();
+        return Some(xff.to_string());
     }
-    "default".to_string()
+    None
 }
 
-pub(crate) struct FixedWindowRateLimiter {
+pub(crate) fn rate_limit_bucket_key(headers: &HeaderMap) -> String {
+    extract_forwarded_client_ip(headers).unwrap_or_else(|| "default".to_string())
+}
+
+/// Derives a rate-limit bucket key from the TCP peer address and, only when the peer is
+/// a trusted loopback reverse proxy (e.g. local nginx), from `X-Real-IP` / `X-Forwarded-For`.
+/// Direct non-loopback peers cannot spoof proxy headers to bypass throttling.
+pub fn rate_limit_bucket_key_for_peer(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> String {
+    match peer {
+        Some(addr) if !addr.ip().is_loopback() => addr.ip().to_string(),
+        Some(addr) => extract_forwarded_client_ip(headers).unwrap_or_else(|| addr.ip().to_string()),
+        None => rate_limit_bucket_key(headers),
+    }
+}
+
+pub struct FixedWindowRateLimiter {
     window: std::time::Duration,
     max_requests: usize,
     max_buckets: usize,
@@ -164,16 +182,24 @@ pub(crate) struct FixedWindowRateLimiter {
 }
 
 impl FixedWindowRateLimiter {
-    pub(crate) fn new(window: std::time::Duration, max_requests: usize) -> Self {
+    pub fn new(window: std::time::Duration, max_requests: usize) -> Self {
+        Self::with_max_buckets(window, max_requests, 2048)
+    }
+
+    pub fn with_max_buckets(
+        window: std::time::Duration,
+        max_requests: usize,
+        max_buckets: usize,
+    ) -> Self {
         Self {
             window,
             max_requests,
-            max_buckets: 2048,
+            max_buckets,
             buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    pub(crate) fn check(&self, key: &str) -> bool {
+    pub fn check(&self, key: &str) -> bool {
         let now = std::time::Instant::now();
         let Ok(mut map) = self.buckets.lock() else {
             return false;
@@ -191,8 +217,20 @@ impl FixedWindowRateLimiter {
             *count += 1;
             return true;
         }
-        if map.len() >= self.max_buckets {
+        if self.max_buckets == 0 {
             return false;
+        }
+        while map.len() >= self.max_buckets {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
         }
         map.insert(key.to_string(), (now, 1));
         true

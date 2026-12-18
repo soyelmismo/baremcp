@@ -77,6 +77,7 @@ pub(crate) struct OAuthState {
     clients: RwLock<HashMap<String, ClientEntry>>,
     register_limiter: FixedWindowRateLimiter,
     authorize_limiter: FixedWindowRateLimiter,
+    token_limiter: FixedWindowRateLimiter,
 }
 
 impl OAuthState {
@@ -90,6 +91,7 @@ impl OAuthState {
             clients: RwLock::new(HashMap::new()),
             register_limiter: FixedWindowRateLimiter::new(Duration::from_secs(60), 60),
             authorize_limiter: FixedWindowRateLimiter::new(Duration::from_secs(60), 60),
+            token_limiter: FixedWindowRateLimiter::new(Duration::from_secs(60), 60),
         }
     }
 
@@ -99,6 +101,10 @@ impl OAuthState {
 
     pub(crate) fn allow_authorize(&self, key: &str) -> bool {
         self.authorize_limiter.check(key)
+    }
+
+    pub(crate) fn allow_token(&self, key: &str) -> bool {
+        self.token_limiter.check(key)
     }
 
     pub(crate) fn issuer(&self) -> &str {
@@ -245,12 +251,15 @@ impl OAuthState {
         let now = Instant::now();
         let mut refresh_tokens = self.refresh_tokens.write().await;
         refresh_tokens.retain(|_, v| v.expires_at > now);
+        let Some(existing) = refresh_tokens.get(token) else {
+            return Err(RefreshRotateError::InvalidOrExpired);
+        };
+        if client_id != existing.client_id {
+            return Err(RefreshRotateError::ClientMismatch);
+        }
         let Some(entry) = refresh_tokens.remove(token) else {
             return Err(RefreshRotateError::InvalidOrExpired);
         };
-        if client_id != entry.client_id {
-            return Err(RefreshRotateError::ClientMismatch);
-        }
         if refresh_tokens.len() >= MAX_REFRESH_TOKENS {
             return Err(RefreshRotateError::StoreFull);
         }

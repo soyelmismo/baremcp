@@ -449,3 +449,44 @@ async fn http_upstream_e2e_lists_and_calls_tools() {
         let _ = std::fs::remove_dir_all(parent);
     }
 }
+
+#[tokio::test]
+async fn upstream_http_blocks_metadata_urls_and_reserved_headers() {
+    let reg_path = temp_registry_path("upstream_ssrf_headers");
+    let server = server_with_registry(reg_path.clone());
+
+    for blocked_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+    ] {
+        assert_invalid_params(
+            &server,
+            json!({
+                "action": "add",
+                "name": "meta-blocked",
+                "url": blocked_url
+            }),
+            "blocked metadata url",
+        )
+        .await;
+    }
+
+    for reserved_header in ["Host", "Content-Type", "Accept", "Content-Length"] {
+        assert_invalid_params(
+            &server,
+            json!({
+                "action": "add",
+                "name": "hdr-blocked",
+                "url": "http://127.0.0.1:9999/mcp",
+                "headers": { reserved_header: "evil" }
+            }),
+            "reserved upstream header",
+        )
+        .await;
+    }
+
+    if let Some(parent) = reg_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}

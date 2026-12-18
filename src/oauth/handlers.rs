@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -10,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::crypto::{
     constant_time_eq, html_escape, is_safe_redirect_uri, is_valid_pkce_token, percent_decode,
-    percent_encode, rate_limit_bucket_key, verify_pkce,
+    percent_encode, rate_limit_bucket_key_for_peer, verify_pkce,
 };
 use crate::transport::session::{extract_origin, is_loopback_origin};
 
@@ -87,10 +89,13 @@ struct RegisterPayload {
 
 async fn register_handler(
     State(state): State<Arc<OAuthState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !state.allow_register(&rate_limit_bucket_key(&headers)) {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let bucket = rate_limit_bucket_key_for_peer(&headers, peer);
+    if !state.allow_register(&bucket) {
         return no_store_json(
             StatusCode::TOO_MANY_REQUESTS,
             json!({
@@ -176,10 +181,13 @@ struct AuthorizeParams {
 
 async fn authorize_get_handler(
     State(state): State<Arc<OAuthState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     Query(params): Query<AuthorizeParams>,
 ) -> Response {
-    if !state.allow_authorize(&rate_limit_bucket_key(&headers)) {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let bucket = rate_limit_bucket_key_for_peer(&headers, peer);
+    if !state.allow_authorize(&bucket) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "Too many authorization requests",
@@ -344,7 +352,7 @@ fn is_allowed_oauth_post_origin(issuer: &str, headers: &HeaderMap) -> bool {
     };
     let trimmed = origin.trim();
     let issuer_is_https = issuer.trim().starts_with("https://");
-    if !issuer_is_https && is_loopback_origin(trimmed) {
+    if !issuer_is_https && is_loopback_origin(issuer.trim()) && is_loopback_origin(trimmed) {
         return true;
     }
     if let Some(expected_origin) = extract_origin(issuer)
@@ -357,10 +365,13 @@ fn is_allowed_oauth_post_origin(issuer: &str, headers: &HeaderMap) -> bool {
 
 async fn authorize_post_handler(
     State(state): State<Arc<OAuthState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !state.allow_authorize(&rate_limit_bucket_key(&headers)) {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let bucket = rate_limit_bucket_key_for_peer(&headers, peer);
+    if !state.allow_authorize(&bucket) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "Too many authorization requests",
@@ -424,7 +435,23 @@ struct TokenParams {
     refresh_token: String,
 }
 
-async fn token_handler(State(state): State<Arc<OAuthState>>, body: String) -> Response {
+async fn token_handler(
+    State(state): State<Arc<OAuthState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let bucket = rate_limit_bucket_key_for_peer(&headers, peer);
+    if !state.allow_token(&bucket) {
+        return no_store_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "error": "temporarily_unavailable",
+                "error_description": "Too many token requests"
+            }),
+        );
+    }
     let params = parse_token_params(&body);
 
     if params.grant_type == "authorization_code" {

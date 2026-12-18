@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use axum::http::{HeaderMap, HeaderValue};
 use baremcp::executor::ExecConfig;
 use baremcp::mcp::McpServer;
 use baremcp::oauth::{
-    base64url_encode, constant_time_eq, html_escape, is_safe_redirect_uri, verify_pkce,
+    FixedWindowRateLimiter, base64url_encode, constant_time_eq, html_escape, is_safe_redirect_uri,
+    rate_limit_bucket_key_for_peer, verify_pkce,
 };
 use baremcp::transport::{HttpConfig, build_router};
 use serde_json::{Value, json};
@@ -516,6 +518,128 @@ async fn oauth_v091_hardening_fail_closed_origin_body_limit_and_no_query_token()
     let qs_key = "GET /mcp?api_key=test-oauth-secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     let (st, _, _) = raw_http_request(addr, qs_key).await;
     assert_eq!(st, 401);
+
+    handle.abort();
+}
+
+#[test]
+fn rate_limit_bucket_key_ignores_spoofed_headers_from_non_loopback_peer() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.99"));
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.42"));
+
+    let remote_peer: std::net::SocketAddr = "192.0.2.10:54321".parse().expect("remote addr");
+    assert_eq!(
+        rate_limit_bucket_key_for_peer(&headers, Some(remote_peer)),
+        "192.0.2.10"
+    );
+
+    let loopback_peer: std::net::SocketAddr = "127.0.0.1:54321".parse().expect("loopback addr");
+    assert_eq!(
+        rate_limit_bucket_key_for_peer(&headers, Some(loopback_peer)),
+        "203.0.113.99"
+    );
+}
+
+#[test]
+fn rate_limiter_evicts_oldest_bucket_instead_of_global_lockout() {
+    let limiter =
+        FixedWindowRateLimiter::with_max_buckets(std::time::Duration::from_secs(60), 2, 2);
+    assert!(limiter.check("ip-a"));
+    assert!(limiter.check("ip-b"));
+    // Filling beyond max_buckets must evict the oldest bucket instead of globally locking out ip-c.
+    assert!(limiter.check("ip-c"));
+    assert!(limiter.check("ip-c"));
+    assert!(!limiter.check("ip-c"));
+}
+
+#[tokio::test]
+async fn refresh_token_client_mismatch_preserves_token_and_token_endpoint_is_rate_limited() {
+    let (addr, handle) = spawn_test_app().await;
+
+    // Register client
+    let reg_body = r#"{"client_name":"Test","redirect_uris":["https://client.test/cb"]}"#;
+    let reg_req = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.11\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reg_body}",
+        reg_body.len()
+    );
+    let (st, _, body) = raw_http_request(addr, &reg_req).await;
+    assert_eq!(st, 201);
+    let client_id = serde_json::from_str::<Value>(&body).expect("json")["client_id"]
+        .as_str()
+        .expect("client_id")
+        .to_string();
+
+    // GET + POST /oauth/authorize
+    let get_auth = format!(
+        "GET /oauth/authorize?client_id={client_id}&redirect_uri=https://client.test/cb&code_challenge={VALID_CHALLENGE}&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.11\r\nConnection: close\r\n\r\n"
+    );
+    let (st, _, html) = raw_http_request(addr, &get_auth).await;
+    assert_eq!(st, 200);
+    let csrf = extract_csrf_token(&html);
+
+    let approve_form = format!("csrf_token={csrf}&owner_token=test-secret-key");
+    let post_auth = format!(
+        "POST /oauth/authorize HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.11\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_form}",
+        approve_form.len()
+    );
+    let (st, head, _) = raw_http_request(addr, &post_auth).await;
+    assert_eq!(st, 303);
+    let code = extract_code_from_location(&head);
+
+    // Exchange code for refresh token
+    let tok_form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri=https://client.test/cb&client_id={client_id}&code_verifier={VALID_VERIFIER}"
+    );
+    let tok_req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.11\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tok_form}",
+        tok_form.len()
+    );
+    let (st, _, body) = raw_http_request(addr, &tok_req).await;
+    assert_eq!(st, 200);
+    let refresh_1 = serde_json::from_str::<Value>(&body).expect("json")["refresh_token"]
+        .as_str()
+        .expect("refresh_token")
+        .to_string();
+
+    // Wrong client_id must fail (400) WITHOUT destroying refresh_1
+    let bad_client =
+        format!("grant_type=refresh_token&refresh_token={refresh_1}&client_id=wrong-client-id");
+    let bad_req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.11\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_client}",
+        bad_client.len()
+    );
+    let (st, _, _) = raw_http_request(addr, &bad_req).await;
+    assert_eq!(st, 400);
+
+    // Correct client_id must still succeed with refresh_1
+    let good_client =
+        format!("grant_type=refresh_token&refresh_token={refresh_1}&client_id={client_id}");
+    let good_req = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.11\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{good_client}",
+        good_client.len()
+    );
+    let (st, _, _) = raw_http_request(addr, &good_req).await;
+    assert_eq!(
+        st, 200,
+        "valid refresh token must survive a mismatched client_id attempt"
+    );
+
+    // Burst on /oauth/token from a single IP must trigger 429
+    let mut got_429 = false;
+    let probe = "grant_type=refresh_token&refresh_token=ref_probe&client_id=c";
+    for _ in 0..70 {
+        let req = format!(
+            "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.88\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe}",
+            probe.len()
+        );
+        let (st, _, _) = raw_http_request(addr, &req).await;
+        if st == 429 {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "expected 429 rate-limit on /oauth/token burst");
 
     handle.abort();
 }

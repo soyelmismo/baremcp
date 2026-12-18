@@ -109,8 +109,36 @@ pub fn validate_upstream_url(raw: &str) -> Result<(), String> {
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
         return Err("invalid MCP url: embedded credentials are not allowed".to_string());
     }
-    if uri.host().unwrap_or("").is_empty() {
+    let host = uri.host().unwrap_or("");
+    if host.is_empty() {
         return Err("invalid MCP url: missing host".to_string());
+    }
+    let normalized_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_blocked_metadata = matches!(
+        normalized_host.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "fd00:ec2::254"
+    ) || normalized_host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unicast_link_local()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+            }
+        }
+    });
+    if is_blocked_metadata {
+        return Err(format!(
+            "invalid MCP url: link-local/metadata host '{host}' is blocked"
+        ));
     }
     Ok(())
 }
@@ -147,7 +175,16 @@ pub fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), String
         let lower = k.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection"
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "content-type"
+                | "accept"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade"
         ) {
             return Err(format!("forbidden HTTP framing header '{k}'"));
         }
