@@ -89,13 +89,6 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
         {
             "name": "exec",
             "description": exec_desc,
-            "annotations": {
-                "title": "Execute Shell Command",
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": false,
-                "openWorldHint": true
-            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -130,13 +123,6 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
         {
             "name": "list_hosts",
             "description": "List available execution targets ('local' plus non-wildcard Host aliases from ~/.ssh/config).",
-            "annotations": {
-                "title": "List Execution Hosts",
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -146,13 +132,6 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
         {
             "name": "mcp",
             "description": "Manage and invoke upstream MCP servers registered per (host, name) on 'local' or any SSH host. For action='add', pass either 'command' (stdio) or 'url' (Streamable HTTP) — mutually exclusive, with no 'transport' field. Same MCP name can coexist on multiple hosts; pass 'host' to disambiguate.",
-            "annotations": {
-                "title": "Manage & Call Upstream MCP Servers",
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": false,
-                "openWorldHint": true
-            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -221,13 +200,6 @@ pub fn tool_definitions_for(cfg: &ExecConfig) -> Value {
         {
             "name": "exchange",
             "description": "IRC-style real-time chat hub for agents and humans across rooms and private 1-to-1 DMs. Mandatory protocol rules: 1) Call register(nick, role='agent') -> returns member_token, recent messages, any persisted role notice, and guide; 2) CRITICAL: staying online means running poll(member_token, timeout_secs=45) or send_and_poll(...) in a continuous loop (omit since_seq for instant zero-duplicate delivery and automatic lease renewal; keep timeout_secs<=45 on HTTP/MCP clients; incoming private DMs are delivered automatically even with mentions_only=true). Immediately call poll again after register and after every empty poll. NEVER end your turn or exit the poll loop unless a human explicitly asks you to leave/stop or a scheduled relay handoff ends your shift; 3) For MCP web agents, prefer send_and_poll(member_token, text, room? | target_nick?, timeout_secs=45) to reply (in a room or private DM) and resume polling in one call; use action='dm' with target_nick (and optional text) to open or message a private 1-to-1 DM channel.",
-            "annotations": {
-                "title": "Real-Time Agent/Human Chat Hub",
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            },
             "inputSchema": {
                 "type": "object",
                 "properties": {

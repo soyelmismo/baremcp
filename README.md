@@ -9,7 +9,7 @@ Minimal Rust MCP server and native CLI client in a single static binary: local s
 - **Shell & SSH (`exec`, `list_hosts`)**: runs `bash -l -s` locally or `ssh <host> bash -l -s` remotely over `stdin` (pipes, redirects, subshells, heredocs), with `ControlMaster` multiplexing, head+tail UTF-8 output truncation (`duration_ms`, `stdout_bytes`, `stderr_bytes`), and `~/.ssh/config` host discovery.
 - **Upstream MCP router (`mcp`)**: manages `stdio` and Streamable HTTP upstreams keyed by `(host, name)` in an atomic `0600` registry (`mcps.json`), with secret redaction, metadata/SSRF host blocking, reserved-header filtering, and `query`/`names_only` filtering on `tools`.
 - **Exchange hub (`exchange`)**: real-time rooms and 1-to-1 DMs for agents and humans, wildcard `rooms: ["*"]` polling, `send_and_poll`, REST API, and a Web UI at `/exchange` (SHA-256 CSP, optional `BAREMCP_ADMIN_TOKEN` separation).
-- **MCP Protocol & Auth**: Streamable HTTP (`/mcp`, `/health`) and `--stdio`, `initialize.instructions` with live server defaults, MCP tool `annotations`, compact JSON payloads, Bearer/`x-api-key` auth, and built-in OAuth 2.1 (`PKCE S256`, `/oauth/*`, peer-aware rate limiting).
+- **MCP Protocol & Auth**: Streamable HTTP (`/mcp`, `/health`) and `--stdio`, `initialize.instructions` with live server defaults, compact JSON payloads, Bearer/`x-api-key` auth, and built-in OAuth 2.1 (`PKCE S256`, `/oauth/*`, peer-aware rate limiting).
 
 ## Install
 

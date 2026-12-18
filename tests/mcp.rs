@@ -306,7 +306,7 @@ async fn tools_call_exec_timeout_sets_is_error() {
 }
 
 #[tokio::test]
-async fn initialize_returns_instructions_and_tools_include_annotations_and_defaults() {
+async fn initialize_returns_instructions_and_tools_omit_annotations_with_defaults() {
     let server = test_server();
 
     let init = server
@@ -341,28 +341,16 @@ async fn initialize_returns_instructions_and_tools_include_annotations_and_defau
         .clone();
 
     for tool in &tools {
-        let ann = tool["annotations"]
-            .as_object()
-            .expect("each tool must expose MCP annotations");
-        assert!(ann.contains_key("readOnlyHint"));
-        assert!(ann.contains_key("destructiveHint"));
-        assert!(ann.contains_key("idempotentHint"));
-        assert!(ann.contains_key("openWorldHint"));
+        assert!(
+            tool.get("annotations").is_none(),
+            "tool must not emit MCP annotations by default: {tool}"
+        );
     }
-
-    let list_hosts = tools
-        .iter()
-        .find(|t| t["name"] == json!("list_hosts"))
-        .expect("list_hosts present");
-    assert_eq!(list_hosts["annotations"]["readOnlyHint"], json!(true));
-    assert_eq!(list_hosts["annotations"]["idempotentHint"], json!(true));
-    assert_eq!(list_hosts["annotations"]["destructiveHint"], json!(false));
 
     let exec_tool = tools
         .iter()
         .find(|t| t["name"] == json!("exec"))
         .expect("exec present");
-    assert_eq!(exec_tool["annotations"]["destructiveHint"], json!(true));
     let exec_desc = exec_tool["description"].as_str().expect("exec desc");
     assert!(exec_desc.contains("timeout=10s"));
     assert!(exec_desc.contains("65536 bytes"));
