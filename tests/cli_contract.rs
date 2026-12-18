@@ -1583,3 +1583,269 @@ async fn cli_poll_since_seq_and_watch_e2e_lifecycle() {
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn chat_ux_cli_subcommands_parse_args() {
+    use baremcp::client::{ChatSubcommand, ClientCommand};
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: ClientCommand,
+    }
+
+    let reg = TestCli::try_parse_from([
+        "baremcp",
+        "chat",
+        "register",
+        "sancocho",
+        "--rooms",
+        "general,dev",
+        "--force",
+    ])
+    .expect("parse register");
+    match reg.cmd {
+        ClientCommand::Chat(chat) => match chat.command {
+            ChatSubcommand::Register {
+                nick, rooms, force, ..
+            } => {
+                assert_eq!(nick.as_deref(), Some("sancocho"));
+                assert_eq!(rooms.as_deref(), Some("general,dev"));
+                assert!(force);
+            }
+            other => panic!("expected Register, got {other:?}"),
+        },
+        other => panic!("expected Chat, got {other:?}"),
+    }
+
+    let poll = TestCli::try_parse_from([
+        "baremcp",
+        "chat",
+        "poll",
+        "--mentions-only",
+        "--coalesce-ms",
+        "250",
+        "--compact",
+        "--rooms",
+        "*",
+    ])
+    .expect("parse poll flags");
+    match poll.cmd {
+        ClientCommand::Chat(chat) => match chat.command {
+            ChatSubcommand::Poll {
+                mentions,
+                coalesce_ms,
+                compact,
+                rooms,
+                ..
+            } => {
+                assert!(mentions);
+                assert_eq!(coalesce_ms, Some(250));
+                assert!(compact);
+                assert_eq!(rooms.as_deref(), Some("*"));
+            }
+            other => panic!("expected Poll, got {other:?}"),
+        },
+        other => panic!("expected Chat, got {other:?}"),
+    }
+
+    let sap = TestCli::try_parse_from([
+        "baremcp",
+        "chat",
+        "send-and-poll",
+        "hola",
+        "--room",
+        "dev",
+        "--reply-to",
+        "42",
+        "--timeout",
+        "5",
+        "--coalesce-ms",
+        "100",
+        "--compact",
+    ])
+    .expect("parse send-and-poll");
+    match sap.cmd {
+        ClientCommand::Chat(chat) => match chat.command {
+            ChatSubcommand::SendAndPoll {
+                text,
+                room,
+                reply_to,
+                timeout,
+                coalesce_ms,
+                compact,
+                ..
+            } => {
+                assert_eq!(text, "hola");
+                assert_eq!(room.as_deref(), Some("dev"));
+                assert_eq!(reply_to, Some(42));
+                assert_eq!(timeout, 5);
+                assert_eq!(coalesce_ms, Some(100));
+                assert!(compact);
+            }
+            other => panic!("expected SendAndPoll, got {other:?}"),
+        },
+        other => panic!("expected Chat, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_chat_register_room_parity_and_overwrite_guard_e2e() {
+    use baremcp::executor::ExecConfig;
+    use baremcp::mcp::McpServer;
+    use baremcp::transport::{HttpConfig, build_router};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let server = Arc::new(McpServer::new(ExecConfig {
+        default_cwd: std::env::temp_dir(),
+        default_timeout_secs: 10,
+        max_output_bytes: 32768,
+    }));
+    let app = build_router(
+        server,
+        HttpConfig {
+            token: None,
+            public_url: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let url = format!("http://{addr}/mcp");
+    let xdg_dir =
+        std::env::temp_dir().join(format!("baremcp_cli_ux_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+    let bin = env!("CARGO_BIN_EXE_baremcp");
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .env_remove("BAREMCP_URL")
+            .env_remove("BAREMCP_TOKEN")
+            .env_remove("BAREMCP_CLIENT_ENV")
+            .env_remove("BAREMCP_SESSION")
+            .env_remove("BAREMCP_PROFILE")
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .arg("--url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .expect("spawn baremcp")
+    };
+
+    // 1. chat register creates session for @alice
+    let reg = run_cli(&["--profile", "alice", "chat", "register", "alice"]);
+    assert!(
+        reg.status.success(),
+        "register failed: {}",
+        String::from_utf8_lossy(&reg.stderr)
+    );
+
+    // 2. Accidental `chat join dev` on existing @alice profile is refused without --force
+    let accidental = run_cli(&["--profile", "alice", "chat", "join", "dev"]);
+    assert!(!accidental.status.success());
+    let err_txt = String::from_utf8_lossy(&accidental.stderr);
+    assert!(
+        err_txt.contains("join-room dev") && err_txt.contains("@alice"),
+        "expected overwrite guard hint, got: {err_txt}"
+    );
+
+    // 3. create-room, join-room, rename-room, send --reply-to, send-and-poll, poll rooms=..., part
+    let create = run_cli(&[
+        "--profile",
+        "alice",
+        "chat",
+        "create-room",
+        "dev",
+        "--topic",
+        "UX",
+    ]);
+    assert!(
+        create.status.success(),
+        "create-room failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let poll_empty = run_cli(&[
+        "--profile",
+        "alice",
+        "chat",
+        "poll",
+        "--timeout",
+        "0",
+        "--coalesce-ms",
+        "10",
+        "--compact",
+    ]);
+    assert!(poll_empty.status.success());
+    let poll_out = String::from_utf8_lossy(&poll_empty.stdout);
+    assert!(
+        poll_out.contains("rooms=general,dev"),
+        "expected rooms in empty poll line, got: {poll_out}"
+    );
+
+    let send1 = run_cli(&[
+        "--profile",
+        "alice",
+        "chat",
+        "send",
+        "--room",
+        "dev",
+        "--json",
+        "first msg",
+    ]);
+    assert!(send1.status.success());
+    let send1_json: Value = serde_json::from_slice(&send1.stdout).expect("parse send1 json");
+    let seq1 = send1_json["seq"].as_u64().expect("seq1");
+
+    let sap = run_cli(&[
+        "--profile",
+        "alice",
+        "chat",
+        "send-and-poll",
+        "--room",
+        "dev",
+        "--reply-to",
+        &seq1.to_string(),
+        "--timeout",
+        "0",
+        "--compact",
+        "--json",
+        "reply msg",
+    ]);
+    assert!(
+        sap.status.success(),
+        "send-and-poll failed: {}",
+        String::from_utf8_lossy(&sap.stderr)
+    );
+    let sap_json: Value = serde_json::from_slice(&sap.stdout).expect("parse sap json");
+    assert_eq!(sap_json["sent"]["reply_to"].as_u64(), Some(seq1));
+
+    let rename = run_cli(&["--profile", "alice", "chat", "rename-room", "dev", "dev-ux"]);
+    assert!(!rename.status.success());
+    let rename_err = String::from_utf8_lossy(&rename.stderr);
+    assert!(
+        rename_err.contains("only human members or admin can rename a channel"),
+        "unexpected rename-room stderr: {rename_err}"
+    );
+
+    let part = run_cli(&["--profile", "alice", "chat", "part", "dev"]);
+    assert!(
+        part.status.success(),
+        "part failed: {}",
+        String::from_utf8_lossy(&part.stderr)
+    );
+
+    let rejoin = run_cli(&["--profile", "alice", "chat", "join-room", "dev"]);
+    assert!(
+        rejoin.status.success(),
+        "join-room failed: {}",
+        String::from_utf8_lossy(&rejoin.stderr)
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&xdg_dir);
+}

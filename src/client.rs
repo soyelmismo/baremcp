@@ -138,6 +138,26 @@ pub struct WatchArgs {
 #[derive(Debug, Subcommand)]
 pub enum ChatSubcommand {
     /// Register nick and persist member_token (0600)
+    Register {
+        /// Unique nick ([a-z0-9._-]); optional when --profile / BAREMCP_PROFILE is set
+        nick: Option<String>,
+        /// Optional persistent assigned_role description
+        #[arg(long)]
+        role: Option<String>,
+        /// Session lease TTL in seconds (1..=3600)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ttl: Option<u64>,
+        /// Number of recent messages to display on register (0..=50)
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(0..=50))]
+        recent: u64,
+        /// Comma-separated list of rooms to join on registration
+        #[arg(long)]
+        rooms: Option<String>,
+        /// Overwrite an existing session in this profile/session file even if it belongs to a different nick
+        #[arg(long)]
+        force: bool,
+    },
+    /// Register nick and persist member_token (0600) [alias for 'register'; use 'join-room' to join a room]
     Join {
         /// Unique nick ([a-z0-9._-]); optional when --profile / BAREMCP_PROFILE is set
         nick: Option<String>,
@@ -150,6 +170,43 @@ pub enum ChatSubcommand {
         /// Number of recent messages to display on join (0..=50)
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(0..=50))]
         recent: u64,
+        /// Comma-separated list of rooms to join on registration
+        #[arg(long)]
+        rooms: Option<String>,
+        /// Overwrite an existing session in this profile/session file even if it belongs to a different nick
+        #[arg(long)]
+        force: bool,
+    },
+    /// Join an existing room using your saved session
+    JoinRoom {
+        /// Target room name
+        room: String,
+    },
+    /// Leave a room without disconnecting from exchange
+    Part {
+        /// Target room name
+        room: String,
+    },
+    /// Create a new public or private room
+    CreateRoom {
+        /// Room name (1..=32 chars: [a-z0-9._-])
+        room: String,
+        /// Optional room topic
+        #[arg(long)]
+        topic: Option<String>,
+        /// Create as a private room (only invited/allowed members can access)
+        #[arg(long)]
+        private: bool,
+        /// Comma-separated initial allowed member nicks (for --private rooms)
+        #[arg(long)]
+        allow: Option<String>,
+    },
+    /// Rename an existing room
+    RenameRoom {
+        /// Current room name
+        room: String,
+        /// New room name (1..=32 chars: [a-z0-9._-])
+        new_name: String,
     },
     /// Long-poll for new messages using saved member_token
     Poll {
@@ -160,11 +217,17 @@ pub enum ChatSubcommand {
         #[arg(long)]
         since_seq: Option<u64>,
         /// Wake only on @<nick> or @all mentions
-        #[arg(long)]
+        #[arg(long, alias = "mentions-only")]
         mentions: bool,
-        /// Comma-separated list of rooms to poll
+        /// Comma-separated list of rooms to poll (pass '*' for all visible rooms)
         #[arg(long)]
         rooms: Option<String>,
+        /// Optional burst coalescing window in milliseconds (0..=5000)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=5000))]
+        coalesce_ms: Option<u64>,
+        /// Request minimal compact JSON response from server
+        #[arg(long)]
+        compact: bool,
         /// Suppress output when poll returns no new messages
         #[arg(long)]
         quiet_empty: bool,
@@ -181,6 +244,38 @@ pub enum ChatSubcommand {
         /// Target nick for a private 1-to-1 DM (mutually exclusive with --room)
         #[arg(long, conflicts_with = "room")]
         to: Option<String>,
+        /// Optional sequence number of the message being replied to
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        reply_to: Option<u64>,
+    },
+    /// Send a message and immediately long-poll for replies in one call
+    SendAndPoll {
+        /// Message text, or '-' to read from stdin
+        text: String,
+        /// Target room (default 'general'; mutually exclusive with --to)
+        #[arg(long, conflicts_with = "to")]
+        room: Option<String>,
+        /// Target nick for a private 1-to-1 DM (mutually exclusive with --room)
+        #[arg(long, conflicts_with = "room")]
+        to: Option<String>,
+        /// Optional sequence number of the message being replied to
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        reply_to: Option<u64>,
+        /// Long-poll wait in seconds (0..=300)
+        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(0..=300))]
+        timeout: u64,
+        /// Optional burst coalescing window in milliseconds (0..=5000)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=5000))]
+        coalesce_ms: Option<u64>,
+        /// Request minimal compact JSON response from server
+        #[arg(long)]
+        compact: bool,
+        /// Wake only on @<nick> or @all mentions
+        #[arg(long, alias = "mentions-only")]
+        mentions: bool,
+        /// Suppress empty poll status line when no replies arrive
+        #[arg(long)]
+        quiet_empty: bool,
     },
     /// Open a private 1-to-1 DM channel with a nick and optionally send a message (pass '-' to read text from stdin)
     Dm {
@@ -1853,19 +1948,40 @@ async fn run_chat(
     let url = client.cfg.mcp_url.clone();
     let session_path = session_ctx.path.as_path();
     match sub {
-        ChatSubcommand::Join {
+        ChatSubcommand::Register {
             nick,
             role,
             ttl,
             recent,
+            rooms,
+            force,
+        }
+        | ChatSubcommand::Join {
+            nick,
+            role,
+            ttl,
+            recent,
+            rooms,
+            force,
         } => {
             let nick = nick
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| session_ctx.default_nick.clone())
                 .ok_or_else(|| {
-                    "missing nick: pass `baremcp chat join <nick>` or `--profile <name>`"
+                    "missing nick: pass `baremcp chat register <nick>` or `--profile <name>`"
                         .to_string()
                 })?;
+            let norm_req = nick.trim().trim_start_matches('@').to_ascii_lowercase();
+            let existing_sess = read_exchange_session(session_path, &url);
+            if let Some(existing) = existing_sess.as_ref()
+                && !existing.nick.eq_ignore_ascii_case(&norm_req)
+                && !force
+            {
+                return Err(format!(
+                    "session already registered as '@{}'; refusing to overwrite with '@{norm_req}'. To join a room use `baremcp chat join-room {norm_req}`, or pass `--force` (or run `baremcp chat leave` first) to switch nicks.",
+                    existing.nick
+                ));
+            }
             let mut params = Map::new();
             params.insert("action".to_string(), json!("register"));
             params.insert("nick".to_string(), json!(nick));
@@ -1877,9 +1993,13 @@ async fn run_chat(
             if let Some(ttl_secs) = ttl {
                 params.insert("ttl_secs".to_string(), json!(ttl_secs));
             }
-            let norm_req = nick.trim().trim_start_matches('@').to_ascii_lowercase();
-            let used_existing_token = if let Some(existing) =
-                read_exchange_session(session_path, &url)
+            if let Some(rooms_csv) = rooms.as_deref() {
+                let list = parse_rooms_csv(rooms_csv);
+                if !list.is_empty() {
+                    params.insert("rooms".to_string(), json!(list));
+                }
+            }
+            let used_existing_token = if let Some(existing) = existing_sess.as_ref()
                 && existing.nick.eq_ignore_ascii_case(&norm_req)
             {
                 params.insert("member_token".to_string(), json!(existing.member_token));
@@ -1952,11 +2072,128 @@ async fn run_chat(
             }
             Ok(0)
         }
+        ChatSubcommand::JoinRoom { room } => {
+            let mut sess = require_exchange_session(session_path, &url)?;
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("join"));
+            params.insert("room".to_string(), json!(room));
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
+                .await?;
+            let joined_room = data
+                .get("room")
+                .and_then(Value::as_str)
+                .or_else(|| data.get("name").and_then(Value::as_str))
+                .unwrap_or(&room)
+                .to_string();
+            if !sess.rooms.iter().any(|r| r == &joined_room) {
+                sess.rooms.push(joined_room.clone());
+                let _ = save_exchange_session(session_path, &sess);
+            }
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            println!("joined #{joined_room}");
+            Ok(0)
+        }
+        ChatSubcommand::Part { room } => {
+            let mut sess = require_exchange_session(session_path, &url)?;
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("part"));
+            params.insert("room".to_string(), json!(room));
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
+                .await?;
+            let parted_room = data
+                .get("room")
+                .and_then(Value::as_str)
+                .unwrap_or(&room)
+                .to_string();
+            sess.rooms.retain(|r| !r.eq_ignore_ascii_case(&parted_room));
+            let _ = save_exchange_session(session_path, &sess);
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            println!("left #{parted_room}");
+            Ok(0)
+        }
+        ChatSubcommand::CreateRoom {
+            room,
+            topic,
+            private,
+            allow,
+        } => {
+            let mut sess = require_exchange_session(session_path, &url)?;
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("create_room"));
+            params.insert("room".to_string(), json!(room));
+            if let Some(t) = topic {
+                params.insert("topic".to_string(), json!(t));
+            }
+            if private {
+                params.insert("private".to_string(), json!(true));
+            }
+            if let Some(allow_csv) = allow.as_deref() {
+                let list = parse_rooms_csv(allow_csv);
+                if !list.is_empty() {
+                    params.insert("allowed_members".to_string(), json!(list));
+                }
+            }
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
+                .await?;
+            let created_room = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&room)
+                .to_string();
+            if !sess.rooms.iter().any(|r| r == &created_room) {
+                sess.rooms.push(created_room.clone());
+                let _ = save_exchange_session(session_path, &sess);
+            }
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            println!("created #{created_room}");
+            Ok(0)
+        }
+        ChatSubcommand::RenameRoom { room, new_name } => {
+            let mut sess = require_exchange_session(session_path, &url)?;
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("rename_room"));
+            params.insert("room".to_string(), json!(room));
+            params.insert("new_name".to_string(), json!(new_name));
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
+                .await?;
+            let final_name = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&new_name)
+                .to_string();
+            for r in &mut sess.rooms {
+                if r.eq_ignore_ascii_case(&room) {
+                    *r = final_name.clone();
+                }
+            }
+            let _ = save_exchange_session(session_path, &sess);
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            println!("renamed #{room} -> #{final_name}");
+            Ok(0)
+        }
         ChatSubcommand::Poll {
             timeout,
             since_seq,
             mentions,
             rooms,
+            coalesce_ms,
+            compact,
             quiet_empty,
         } => {
             let mut sess = require_exchange_session(session_path, &url)?;
@@ -1969,11 +2206,15 @@ async fn run_chat(
             if mentions {
                 params.insert("mentions_only".to_string(), json!(true));
             }
-            if let Some(rooms_csv) = rooms {
-                let list = parse_rooms_csv(&rooms_csv);
-                if !list.is_empty() {
-                    params.insert("rooms".to_string(), json!(list));
-                }
+            let explicit_rooms = rooms.as_deref().map(parse_rooms_csv).unwrap_or_default();
+            if !explicit_rooms.is_empty() {
+                params.insert("rooms".to_string(), json!(explicit_rooms));
+            }
+            if let Some(ms) = coalesce_ms {
+                params.insert("coalesce_ms".to_string(), json!(ms));
+            }
+            if compact {
+                params.insert("compact".to_string(), json!(true));
             }
             let req_timeout = timeout.saturating_add(15);
             let data = client
@@ -1999,10 +2240,20 @@ async fn run_chat(
             if msgs.is_empty() {
                 let online = data
                     .get("online_count")
+                    .or_else(|| data.get("online"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 let next_seq = data.get("next_seq").and_then(Value::as_u64).unwrap_or(0);
-                println!("(no new messages; online={online}, next_seq={next_seq})");
+                let rooms_label = if !explicit_rooms.is_empty() {
+                    explicit_rooms.join(",")
+                } else if !sess.rooms.is_empty() {
+                    sess.rooms.join(",")
+                } else {
+                    "general".to_string()
+                };
+                println!(
+                    "(no new messages; online={online}, rooms={rooms_label}, next_seq={next_seq})"
+                );
             } else {
                 for msg in &msgs {
                     println!("{}", format_chat_message(msg));
@@ -2011,7 +2262,12 @@ async fn run_chat(
             Ok(0)
         }
         ChatSubcommand::Watch(args) => run_watch(client, args, as_json, session_ctx).await,
-        ChatSubcommand::Send { text, room, to } => {
+        ChatSubcommand::Send {
+            text,
+            room,
+            to,
+            reply_to,
+        } => {
             let mut sess = require_exchange_session(session_path, &url)?;
             let body_text = if text == "-" {
                 let mut buf = String::new();
@@ -2024,27 +2280,137 @@ async fn run_chat(
             };
             let mut params = Map::new();
             params.insert("action".to_string(), json!("send"));
-            if let Some(target_nick) = to {
+            let target_room = if let Some(target_nick) = to {
                 let trimmed = target_nick.trim();
                 if trimmed.is_empty() {
                     return Err("--to requires a non-empty target nick".to_string());
                 }
                 params.insert("target_nick".to_string(), json!(trimmed));
+                None
             } else {
-                params.insert(
-                    "room".to_string(),
-                    json!(room.unwrap_or_else(|| "general".to_string())),
-                );
+                let r = room.unwrap_or_else(|| "general".to_string());
+                params.insert("room".to_string(), json!(r));
+                Some(r)
+            };
+            if let Some(seq) = reply_to {
+                params.insert("reply_to".to_string(), json!(seq));
             }
             params.insert("text".to_string(), json!(body_text));
             let data = client
                 .call_exchange_with_session(session_path, &mut sess, &mut params, 30)
                 .await?;
+            if let Some(r) = target_room
+                && !r.starts_with(crate::exchange::DM_ROOM_PREFIX)
+                && !sess.rooms.iter().any(|existing| existing == &r)
+            {
+                sess.rooms.push(r);
+                let _ = save_exchange_session(session_path, &sess);
+            }
             if as_json {
                 print_json(&data)?;
                 return Ok(0);
             }
             println!("{}", format_chat_message(&data));
+            Ok(0)
+        }
+        ChatSubcommand::SendAndPoll {
+            text,
+            room,
+            to,
+            reply_to,
+            timeout,
+            coalesce_ms,
+            compact,
+            mentions,
+            quiet_empty,
+        } => {
+            let mut sess = require_exchange_session(session_path, &url)?;
+            let body_text = if text == "-" {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                buf
+            } else {
+                text
+            };
+            let mut params = Map::new();
+            params.insert("action".to_string(), json!("send_and_poll"));
+            params.insert("timeout_secs".to_string(), json!(timeout));
+            let target_room = if let Some(target_nick) = to {
+                let trimmed = target_nick.trim();
+                if trimmed.is_empty() {
+                    return Err("--to requires a non-empty target nick".to_string());
+                }
+                params.insert("target_nick".to_string(), json!(trimmed));
+                None
+            } else {
+                let r = room.unwrap_or_else(|| "general".to_string());
+                params.insert("room".to_string(), json!(r));
+                Some(r)
+            };
+            if let Some(seq) = reply_to {
+                params.insert("reply_to".to_string(), json!(seq));
+            }
+            if let Some(ms) = coalesce_ms {
+                params.insert("coalesce_ms".to_string(), json!(ms));
+            }
+            if compact {
+                params.insert("compact".to_string(), json!(true));
+            }
+            if mentions {
+                params.insert("mentions_only".to_string(), json!(true));
+            }
+            params.insert("text".to_string(), json!(body_text));
+            let req_timeout = timeout.saturating_add(15);
+            let data = client
+                .call_exchange_with_session(session_path, &mut sess, &mut params, req_timeout)
+                .await?;
+            if let Some(r) = target_room
+                && !r.starts_with(crate::exchange::DM_ROOM_PREFIX)
+                && !sess.rooms.iter().any(|existing| existing == &r)
+            {
+                sess.rooms.push(r);
+            }
+            update_session_last_seq(
+                session_path,
+                &mut sess,
+                data.get("next_seq").and_then(Value::as_u64),
+            );
+            if as_json {
+                print_json(&data)?;
+                return Ok(0);
+            }
+            if let Some(sent) = data.get("sent") {
+                println!("{}", format_chat_message(sent));
+            }
+            let msgs = data
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if msgs.is_empty() {
+                if !quiet_empty {
+                    let online = data
+                        .get("online_count")
+                        .or_else(|| data.get("online"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let next_seq = data.get("next_seq").and_then(Value::as_u64).unwrap_or(0);
+                    let rooms_label = if !sess.rooms.is_empty() {
+                        sess.rooms.join(",")
+                    } else {
+                        "general".to_string()
+                    };
+                    println!(
+                        "(no new messages; online={online}, rooms={rooms_label}, next_seq={next_seq})"
+                    );
+                }
+            } else {
+                for msg in &msgs {
+                    println!("{}", format_chat_message(msg));
+                }
+            }
             Ok(0)
         }
         ChatSubcommand::Dm { nick, text } => {
