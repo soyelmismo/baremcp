@@ -61,18 +61,35 @@ fn exit_status_code(status: ExitStatus) -> i32 {
     }
 }
 
+const MAX_SSH_MASTER_LOCKS: usize = 256;
+
 static SSH_MASTER_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
+
+pub fn ssh_master_lock_for_bounded(
+    map: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    key: &str,
+    max_entries: usize,
+) -> Arc<tokio::sync::Mutex<()>> {
+    if let Some(existing) = map.get(key) {
+        return Arc::clone(existing);
+    }
+    if map.len() >= max_entries {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    if map.len() < max_entries {
+        map.insert(key.to_string(), Arc::clone(&lock));
+    }
+    lock
+}
 
 fn ssh_master_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     let map_mutex = SSH_MASTER_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut map = map_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(
-        map.entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
+    ssh_master_lock_for_bounded(&mut map, key, MAX_SSH_MASTER_LOCKS)
 }
 
 async fn remove_stale_ssh_socket(path: &Path) {

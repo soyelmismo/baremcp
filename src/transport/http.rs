@@ -2,19 +2,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::dispatch::{
     DispatchBody, dispatch_payload_with_context, is_pure_initialize, parse_jsonrpc_payload,
 };
 pub use super::session::SessionStore;
-use super::session::is_allowed_origin;
+use super::session::{is_allowed_cors_origin, is_allowed_host, is_allowed_origin};
 use crate::exchange::{ExchangeHttpConfig, ExchangeHub, exchange_routes};
 use crate::mcp::McpServer;
 use crate::oauth::{
@@ -22,6 +22,7 @@ use crate::oauth::{
 };
 
 const SESSION_HEADER: &str = "mcp-session-id";
+pub const MAX_MCP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct HttpConfig {
@@ -76,6 +77,7 @@ pub fn build_router_with_sessions(
         },
     );
 
+    let cors_public_url = cfg.public_url.clone();
     let state = Arc::new(HttpState {
         server,
         sessions,
@@ -86,9 +88,22 @@ pub fn build_router_with_sessions(
     });
 
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(move |origin, _parts| {
+            origin
+                .to_str()
+                .ok()
+                .is_some_and(|val| is_allowed_cors_origin(val, cors_public_url.as_deref()))
+        }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers(Any)
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static(SESSION_HEADER),
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("last-event-id"),
+            HeaderName::from_static("x-api-key"),
+        ])
         .expose_headers([HeaderName::from_static(SESSION_HEADER)]);
 
     let mut app = Router::new()
@@ -106,6 +121,7 @@ pub fn build_router_with_sessions(
                 .get(mcp_get_handler),
         )
         .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
         .layer(cors);
 
     if let Some(oauth) = oauth_router {
@@ -137,10 +153,13 @@ pub async fn run_http(
 
     eprintln!("baremcp listening on http://{bind}/mcp (health: /health, oauth: {oauth_active})");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(exchange))
-        .await
-        .map_err(|e| format!("http server error: {e}"))
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(exchange))
+    .await
+    .map_err(|e| format!("http server error: {e}"))
 }
 
 async fn shutdown_signal(exchange: Arc<ExchangeHub>) {
@@ -184,10 +203,24 @@ fn check_request_guards(state: &HttpState, headers: &HeaderMap) -> Option<Respon
     if !check_auth(state, headers) {
         return Some(unauthorized_response(state));
     }
+    if !is_allowed_host(headers, state.public_url.as_deref(), state.token.is_some()) {
+        return Some(forbidden_host_response());
+    }
     if !is_allowed_origin(headers, state.public_url.as_deref(), state.token.is_some()) {
         return Some(forbidden_origin_response());
     }
     None
+}
+
+fn forbidden_host_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "forbidden_host",
+            "message": "Host header not allowed"
+        })),
+    )
+        .into_response()
 }
 
 fn forbidden_origin_response() -> Response {
@@ -313,15 +346,20 @@ async fn mcp_post_handler(
     let mut session_client_key: Option<String> = None;
     if !pure_init && let Some(ref sid) = incoming_sid {
         let Some(ck) = state.sessions.validate_and_touch_with_client(sid).await else {
+            state.server.exchange.unbind_mcp_session(sid);
             return session_not_found_response();
         };
         session_client_key = ck;
         validated_sid = true;
     }
 
-    let effective_client_key = session_client_key
-        .or_else(|| init_client_key.clone())
-        .or_else(|| build_client_key(None, user_agent.as_deref()));
+    let effective_client_key = if validated_sid {
+        session_client_key.or_else(|| build_client_key(None, user_agent.as_deref()))
+    } else if pure_init {
+        init_client_key.clone()
+    } else {
+        None
+    };
 
     let active_sid = validated_sid.then_some(incoming_sid.as_deref()).flatten();
     let outcome = dispatch_payload_with_context(
@@ -333,7 +371,11 @@ async fn mcp_post_handler(
     .await;
 
     let session_id = if outcome.init_succeeded {
-        let Some(sid) = state.sessions.insert_new_with_client(init_client_key).await else {
+        let Some((sid, evicted_sids)) = state
+            .sessions
+            .insert_new_with_client_and_evicted(init_client_key)
+            .await
+        else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
@@ -344,6 +386,9 @@ async fn mcp_post_handler(
             )
                 .into_response();
         };
+        for evicted in evicted_sids {
+            state.server.exchange.unbind_mcp_session(&evicted);
+        }
         Some(sid)
     } else if validated_sid {
         incoming_sid

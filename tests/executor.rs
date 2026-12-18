@@ -296,3 +296,31 @@ async fn local_exec_signal_termination_returns_128_plus_signal() {
     assert!(!out.timed_out);
     assert_eq!(out.exit_code, 137);
 }
+
+#[test]
+fn ssh_master_lock_map_prunes_idle_entries_at_capacity() {
+    use baremcp::executor::ssh_master_lock_for_bounded;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let mut map: HashMap<String, Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+    let active = ssh_master_lock_for_bounded(&mut map, "active-host", 2);
+    let idle_dropped = ssh_master_lock_for_bounded(&mut map, "idle-host", 2);
+    drop(idle_dropped);
+    assert_eq!(map.len(), 2);
+
+    // Inserting a third key prunes the idle entry while preserving the active one.
+    let _third = ssh_master_lock_for_bounded(&mut map, "third-host", 2);
+    assert_eq!(map.len(), 2);
+    assert!(map.contains_key("active-host"));
+    assert!(!map.contains_key("idle-host"));
+    assert!(map.contains_key("third-host"));
+
+    // If all slots are actively held, map does not grow past max_entries.
+    let _fourth = ssh_master_lock_for_bounded(&mut map, "fourth-host", 2);
+    assert_eq!(map.len(), 2);
+    assert!(Arc::ptr_eq(
+        &active,
+        map.get("active-host").expect("active")
+    ));
+}

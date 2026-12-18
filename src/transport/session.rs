@@ -21,6 +21,8 @@ const SESSION_HASH_PREFIX: &[u8] = b"baremcp-mcp-session-v1:";
 struct PersistedSessions {
     #[serde(default)]
     sessions: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    client_keys: HashMap<String, String>,
 }
 
 fn now_ms() -> u64 {
@@ -49,6 +51,8 @@ fn hash_session_id(sid: &str) -> String {
 struct SessionEntry {
     last_seen_ms: u64,
     client_key: Option<String>,
+    /// In-memory only (never persisted to disk) so LRU/TTL eviction can unbind from ExchangeHub.
+    raw_sid: Option<String>,
 }
 
 fn load_sessions_from_path(path: &Path) -> HashMap<String, SessionEntry> {
@@ -58,6 +62,7 @@ fn load_sessions_from_path(path: &Path) -> HashMap<String, SessionEntry> {
     let Ok(parsed) = serde_json::from_str::<PersistedSessions>(&content) else {
         return HashMap::new();
     };
+    let mut client_keys = parsed.client_keys;
     let now = now_ms();
     let mut valid: Vec<(String, u64)> = parsed
         .sessions
@@ -71,18 +76,23 @@ fn load_sessions_from_path(path: &Path) -> HashMap<String, SessionEntry> {
     valid
         .into_iter()
         .map(|(k, ts)| {
+            let ck = client_keys
+                .remove(&k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             (
                 k,
                 SessionEntry {
                     last_seen_ms: ts,
-                    client_key: None,
+                    client_key: ck,
+                    raw_sid: None,
                 },
             )
         })
         .collect()
 }
 
-fn write_sessions_atomic(path: &Path, snapshot: &HashMap<String, u64>) -> Result<(), String> {
+fn write_sessions_atomic(path: &Path, snapshot: &PersistedSessions) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -95,10 +105,8 @@ fn write_sessions_atomic(path: &Path, snapshot: &HashMap<String, u64>) -> Result
         }
     }
 
-    let payload = serde_json::to_vec_pretty(&PersistedSessions {
-        sessions: snapshot.clone(),
-    })
-    .map_err(|e| format!("failed to serialize mcp sessions: {e}"))?;
+    let payload = serde_json::to_vec_pretty(snapshot)
+        .map_err(|e| format!("failed to serialize mcp sessions: {e}"))?;
 
     let tmp_name = format!(
         "{}.tmp.{}",
@@ -207,11 +215,20 @@ impl SessionStore {
         let snapshot = {
             let now = now_ms();
             let guard = self.sessions.read().await;
-            guard
-                .iter()
-                .filter(|(_, entry)| now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS)
-                .map(|(k, entry)| (k.clone(), entry.last_seen_ms))
-                .collect::<HashMap<String, u64>>()
+            let mut sessions = HashMap::new();
+            let mut client_keys = HashMap::new();
+            for (k, entry) in guard.iter() {
+                if now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS {
+                    sessions.insert(k.clone(), entry.last_seen_ms);
+                    if let Some(ref ck) = entry.client_key {
+                        client_keys.insert(k.clone(), ck.clone());
+                    }
+                }
+            }
+            PersistedSessions {
+                sessions,
+                client_keys,
+            }
         };
         let _ = tokio::task::spawn_blocking(move || write_sessions_atomic(&path, &snapshot)).await;
         self.last_persist_ms.store(now_ms(), Ordering::Relaxed);
@@ -222,12 +239,28 @@ impl SessionStore {
     }
 
     pub async fn insert_new_with_client(&self, client_key: Option<String>) -> Option<String> {
+        self.insert_new_with_client_and_evicted(client_key)
+            .await
+            .map(|(sid, _)| sid)
+    }
+
+    pub async fn insert_new_with_client_and_evicted(
+        &self,
+        client_key: Option<String>,
+    ) -> Option<(String, Vec<String>)> {
         let sid = Uuid::new_v4().to_string();
         let hash = hash_session_id(&sid);
         let now = now_ms();
+        let mut evicted_sids = Vec::new();
         {
             let mut sessions = self.sessions.write().await;
-            sessions.retain(|_, entry| now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS);
+            sessions.retain(|_, entry| {
+                let alive = now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS;
+                if !alive && let Some(raw) = entry.raw_sid.take() {
+                    evicted_sids.push(raw);
+                }
+                alive
+            });
             if self.max_sessions == 0 {
                 return None;
             }
@@ -238,7 +271,11 @@ impl SessionStore {
                     .map(|(k, _)| k.clone());
                 match oldest_key {
                     Some(k) => {
-                        sessions.remove(&k);
+                        if let Some(removed) = sessions.remove(&k)
+                            && let Some(raw) = removed.raw_sid
+                        {
+                            evicted_sids.push(raw);
+                        }
                     }
                     None => break,
                 }
@@ -248,11 +285,12 @@ impl SessionStore {
                 SessionEntry {
                     last_seen_ms: now,
                     client_key,
+                    raw_sid: Some(sid.clone()),
                 },
             );
         }
         self.persist_latest().await;
-        Some(sid)
+        Some((sid, evicted_sids))
     }
 
     pub async fn validate_and_touch(&self, sid: &str) -> bool {
@@ -269,6 +307,9 @@ impl SessionStore {
             if let Some(entry) = sessions.get_mut(&hash) {
                 if now.saturating_sub(entry.last_seen_ms) < SESSION_TTL_MS {
                     entry.last_seen_ms = now;
+                    if entry.raw_sid.is_none() {
+                        entry.raw_sid = Some(sid.to_string());
+                    }
                     client_key = Some(entry.client_key.clone());
                 } else {
                     sessions.remove(&hash);
@@ -353,17 +394,61 @@ pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     false
 }
 
-pub fn is_allowed_origin(headers: &HeaderMap, public_url: Option<&str>, auth_active: bool) -> bool {
+pub(crate) fn extract_authority(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (_, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(authority.to_ascii_lowercase())
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains(['/', '?', '#', '@', ' ']) {
+        return false;
+    }
+    if lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" {
+        return true;
+    }
+    if let Some(port) = lower.strip_prefix("localhost:") {
+        return is_valid_port(port);
+    }
+    if let Some(port) = lower.strip_prefix("127.0.0.1:") {
+        return is_valid_port(port);
+    }
+    if let Some(port) = lower.strip_prefix("[::1]:") {
+        return is_valid_port(port);
+    }
+    false
+}
+
+pub fn is_allowed_host(headers: &HeaderMap, public_url: Option<&str>, auth_active: bool) -> bool {
     // If auth mode is active and check_auth already succeeded, the request carries a valid token.
     if auth_active {
         return true;
     }
-    let Some(raw_origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin) = raw_origin.to_str() else {
+    let Some(raw_host) = headers.get(header::HOST) else {
         return false;
     };
+    let Ok(host) = raw_host.to_str() else {
+        return false;
+    };
+    let trimmed = host.trim();
+    if is_loopback_host(trimmed) {
+        return true;
+    }
+    if let Some(public_url) = public_url
+        && let Some(expected_authority) = extract_authority(public_url)
+        && trimmed.eq_ignore_ascii_case(&expected_authority)
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_allowed_cors_origin(origin: &str, public_url: Option<&str>) -> bool {
     let trimmed = origin.trim();
     if is_loopback_origin(trimmed) {
         return true;
@@ -375,4 +460,18 @@ pub fn is_allowed_origin(headers: &HeaderMap, public_url: Option<&str>, auth_act
         return true;
     }
     false
+}
+
+pub fn is_allowed_origin(headers: &HeaderMap, public_url: Option<&str>, auth_active: bool) -> bool {
+    // If auth mode is active and check_auth already succeeded, the request carries a valid token.
+    if auth_active {
+        return true;
+    }
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = raw_origin.to_str() else {
+        return false;
+    };
+    is_allowed_cors_origin(origin, public_url)
 }

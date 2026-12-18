@@ -571,3 +571,136 @@ async fn session_store_evicts_least_recently_seen_when_full() {
     assert!(!store.validate_and_touch(&sid2).await);
     assert!(store.validate_and_touch(&sid3).await);
 }
+
+#[tokio::test]
+async fn http_host_header_blocks_dns_rebinding_without_auth() {
+    let (addr, handle) = spawn_http(HttpConfig {
+        token: None,
+        public_url: Some("https://trusted.example.test/mcp".into()),
+    })
+    .await;
+
+    let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    // Arbitrary Host header (DNS rebinding) -> 403
+    let rebind_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: evil.attacker.test:8010\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
+        ping_body.len()
+    );
+    let (status, _, body) = raw_http_request(addr, &rebind_req).await;
+    assert_eq!(status, 403, "unexpected body: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("403 json");
+    assert_eq!(parsed["error"], "forbidden_host");
+
+    // Loopback Host with port -> allowed (200)
+    let loopback_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8010\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
+        ping_body.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &loopback_req).await;
+    assert_eq!(status, 200);
+
+    // Matching public_url Host -> allowed (200)
+    let public_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: trusted.example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
+        ping_body.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &public_req).await;
+    assert_eq!(status, 200);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn http_cors_rejects_untrusted_origin_and_allows_loopback_and_public_url() {
+    let (addr, handle) = spawn_http(HttpConfig {
+        token: Some("secret-token".into()),
+        public_url: Some("https://trusted.example.test/mcp".into()),
+    })
+    .await;
+
+    // Untrusted Origin preflight must NOT receive Access-Control-Allow-Origin
+    let evil_preflight = "OPTIONS /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n";
+    let (_status, head, _) = raw_http_request(addr, evil_preflight).await;
+    assert!(
+        extract_header(&head, "access-control-allow-origin").is_none(),
+        "untrusted origin must not receive ACAO header: {head}"
+    );
+
+    // Loopback Origin preflight receives reflected ACAO
+    let local_preflight = "OPTIONS /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:6274\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n";
+    let (_status, head, _) = raw_http_request(addr, local_preflight).await;
+    assert_eq!(
+        extract_header(&head, "access-control-allow-origin").as_deref(),
+        Some("http://127.0.0.1:6274")
+    );
+
+    // Matching public_url Origin preflight receives reflected ACAO
+    let pub_preflight = "OPTIONS /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: https://trusted.example.test\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n";
+    let (_status, head, _) = raw_http_request(addr, pub_preflight).await;
+    assert_eq!(
+        extract_header(&head, "access-control-allow-origin").as_deref(),
+        Some("https://trusted.example.test")
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn session_store_persists_client_key_across_restart_and_returns_evicted_sids() {
+    use baremcp::transport::http::SessionStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baremcp-mcp-client-key-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let path = dir.join("mcp_sessions.json");
+
+    let store1 = SessionStore::with_path(path.clone());
+    let sid = store1
+        .insert_new_with_client(Some("ci:gemini/1.0|ua:test".to_string()))
+        .await
+        .expect("insert");
+
+    // Verify raw sid is never on disk while client_key is persisted across reload
+    let raw_disk = std::fs::read_to_string(&path).expect("read disk");
+    assert!(!raw_disk.contains(&sid));
+
+    let store2 = SessionStore::with_path(path.clone());
+    let restored = store2
+        .validate_and_touch_with_client(&sid)
+        .await
+        .expect("session restored");
+    assert_eq!(restored.as_deref(), Some("ci:gemini/1.0|ua:test"));
+
+    // Verify LRU eviction returns the evicted raw sid for ExchangeHub unbinding
+    let bounded = SessionStore::with_max_sessions(1);
+    let (first, evicted1) = bounded
+        .insert_new_with_client_and_evicted(None)
+        .await
+        .expect("first");
+    assert!(evicted1.is_empty());
+    let (_second, evicted2) = bounded
+        .insert_new_with_client_and_evicted(None)
+        .await
+        .expect("second");
+    assert_eq!(evicted2, vec![first]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn http_mcp_enforces_explicit_body_limit() {
+    use baremcp::transport::http::MAX_MCP_BODY_BYTES;
+
+    let (addr, handle) = spawn_http(HttpConfig::default()).await;
+    let oversized = "x".repeat(MAX_MCP_BODY_BYTES + 1024);
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oversized}",
+        oversized.len()
+    );
+    let (status, _, _) = raw_http_request(addr, &req).await;
+    assert_eq!(status, 413);
+
+    handle.abort();
+}
