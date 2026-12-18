@@ -135,6 +135,30 @@ pub fn extract_request_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+fn normalize_ip_bucket(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            if v6.is_loopback() {
+                return "::1".to_string();
+            }
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+fn normalize_client_ip_str(raw: &str) -> String {
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        normalize_ip_bucket(ip)
+    } else {
+        raw.to_string()
+    }
+}
+
 fn extract_forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
     if let Some(real_ip) = headers
         .get("x-real-ip")
@@ -142,7 +166,7 @@ fn extract_forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
     {
-        return Some(real_ip.to_string());
+        return Some(normalize_client_ip_str(real_ip));
     }
     if let Some(xff) = headers
         .get("x-forwarded-for")
@@ -151,7 +175,7 @@ fn extract_forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
     {
-        return Some(xff.to_string());
+        return Some(normalize_client_ip_str(xff));
     }
     None
 }
@@ -162,14 +186,17 @@ pub(crate) fn rate_limit_bucket_key(headers: &HeaderMap) -> String {
 
 /// Derives a rate-limit bucket key from the TCP peer address and, only when the peer is
 /// a trusted loopback reverse proxy (e.g. local nginx), from `X-Real-IP` / `X-Forwarded-For`.
-/// Direct non-loopback peers cannot spoof proxy headers to bypass throttling.
+/// Direct non-loopback peers cannot spoof proxy headers to bypass throttling, and IPv6
+/// addresses are bucketed by `/64` prefix to prevent suffix rotation.
 pub fn rate_limit_bucket_key_for_peer(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
 ) -> String {
     match peer {
-        Some(addr) if !addr.ip().is_loopback() => addr.ip().to_string(),
-        Some(addr) => extract_forwarded_client_ip(headers).unwrap_or_else(|| addr.ip().to_string()),
+        Some(addr) if !addr.ip().is_loopback() => normalize_ip_bucket(addr.ip()),
+        Some(addr) => {
+            extract_forwarded_client_ip(headers).unwrap_or_else(|| normalize_ip_bucket(addr.ip()))
+        }
         None => rate_limit_bucket_key(headers),
     }
 }

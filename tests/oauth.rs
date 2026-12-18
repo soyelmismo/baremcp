@@ -539,6 +539,18 @@ fn rate_limit_bucket_key_ignores_spoofed_headers_from_non_loopback_peer() {
         rate_limit_bucket_key_for_peer(&headers, Some(loopback_peer)),
         "203.0.113.99"
     );
+
+    // IPv6 addresses in the same /64 must share one rate-limit bucket
+    let v6_a: std::net::SocketAddr = "[2001:db8:abcd:1234::1]:443".parse().expect("v6 a");
+    let v6_b: std::net::SocketAddr = "[2001:db8:abcd:1234:ffff::99]:443".parse().expect("v6 b");
+    assert_eq!(
+        rate_limit_bucket_key_for_peer(&headers, Some(v6_a)),
+        "2001:db8:abcd:1234::/64"
+    );
+    assert_eq!(
+        rate_limit_bucket_key_for_peer(&headers, Some(v6_b)),
+        "2001:db8:abcd:1234::/64"
+    );
 }
 
 #[test]

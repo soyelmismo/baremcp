@@ -162,31 +162,6 @@ fn extract_url_host(rest: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-fn is_blocked_metadata_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.');
-    if matches!(
-        h,
-        "169.254.169.254"
-            | "169.254.170.2"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata"
-            | "fd00:ec2::254"
-    ) {
-        return true;
-    }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_unicast_link_local()
-                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
-            }
-        };
-    }
-    false
-}
-
 fn validate_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -201,7 +176,7 @@ fn validate_url(url: &str) -> Result<&str, String> {
     let Some(host) = extract_url_host(rest) else {
         return Err("invalid upstream HTTP url: missing host".into());
     };
-    if is_blocked_metadata_host(&host) {
+    if super::registry::is_blocked_metadata_host(&host) {
         return Err(format!(
             "invalid upstream HTTP url: link-local/metadata host '{host}' is blocked"
         ));

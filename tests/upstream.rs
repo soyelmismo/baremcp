@@ -459,6 +459,10 @@ async fn upstream_http_blocks_metadata_urls_and_reserved_headers() {
         "http://169.254.169.254/latest/meta-data/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://2852039166/latest/meta-data/",
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://0251.0376.0251.0376/latest/meta-data/",
+        "http://169.254.43518/latest/meta-data/",
     ] {
         assert_invalid_params(
             &server,

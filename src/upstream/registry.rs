@@ -85,6 +85,57 @@ pub fn validate_upstream_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_blocked_metadata_host(host: &str) -> bool {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    if matches!(
+        h.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "fd00:ec2::254"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unicast_link_local()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+            }
+        };
+    }
+    // Reject non-canonical numeric/hex/octal IPv4 notations (e.g. 2852039166, 0xa9fea9fe,
+    // 0251.0376.0251.0376, 169.254.43518) that curl resolves but IpAddr::parse rejects.
+    let labels: Vec<&str> = h.split('.').collect();
+    if !labels.is_empty() && labels.len() <= 4 && labels.iter().all(|l| is_numeric_ipv4_label(l)) {
+        return true;
+    }
+    false
+}
+
 pub fn validate_upstream_url(raw: &str) -> Result<(), String> {
     if raw.is_empty() {
         return Err("invalid MCP url: must not be empty".to_string());
@@ -113,31 +164,9 @@ pub fn validate_upstream_url(raw: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("invalid MCP url: missing host".to_string());
     }
-    let normalized_host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let is_blocked_metadata = matches!(
-        normalized_host.as_str(),
-        "169.254.169.254"
-            | "169.254.170.2"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata"
-            | "fd00:ec2::254"
-    ) || normalized_host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-        match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_unicast_link_local()
-                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
-            }
-        }
-    });
-    if is_blocked_metadata {
+    if is_blocked_metadata_host(host) {
         return Err(format!(
-            "invalid MCP url: link-local/metadata host '{host}' is blocked"
+            "invalid MCP url: link-local, metadata, or non-canonical numeric host '{host}' is blocked"
         ));
     }
     Ok(())
