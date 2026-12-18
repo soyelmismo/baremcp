@@ -1,6 +1,6 @@
 [package]
 name = "baremcp"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Minimal Rust MCP server: direct local shell, SSH terminal bridge, and built-in OAuth 2.1 in one static binary"
