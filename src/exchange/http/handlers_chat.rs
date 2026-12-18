@@ -450,6 +450,9 @@ pub(super) async fn poll_get_handler(
         .unwrap_or_default();
 
     let member_token = extract_member_token(&headers);
+    if let (Some(tok), Some(kid)) = (member_token.as_deref(), auth.agent_key_id()) {
+        state.hub.bind_agent_key_by_token(tok, kid);
+    }
     let is_admin = is_admin_caller(&auth);
     let compact = q.compact.unwrap_or(false);
     let params = PollParams {
@@ -491,6 +494,9 @@ pub(super) async fn poll_post_handler(
         .is_none_or(|t| t.trim().is_empty())
     {
         params.member_token = extract_member_token(&headers);
+    }
+    if let (Some(tok), Some(kid)) = (params.member_token.as_deref(), auth.agent_key_id()) {
+        state.hub.bind_agent_key_by_token(tok, kid);
     }
     let compact = params.compact;
     let is_admin = is_admin_caller(&auth);
@@ -538,6 +544,9 @@ pub(super) async fn send_and_poll_handler(
         Ok(a) => a,
         Err(rej) => return rej.into_response(),
     };
+    if let Some(kid) = auth.agent_key_id() {
+        state.hub.bind_agent_key_by_token(&body.member_token, kid);
+    }
     let is_admin = is_admin_caller(&auth);
     let sent = match state.hub.send_with_access(
         SendParams {

@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,6 +14,7 @@ use crate::oauth::constant_time_eq;
 
 const AGENT_KEYS_FILE: &str = "agent_keys.json";
 const MAX_AGENT_KEYS: usize = 256;
+const MAX_TOTAL_AGENT_KEYS: usize = 512;
 const MAX_LABEL_LEN: usize = 64;
 const KEY_PREFIX: &str = "bmcp_k_";
 const KEY_HASH_DOMAIN: &[u8] = b"baremcp-agent-key-v1:";
@@ -149,8 +152,30 @@ struct PersistedAgentKeys {
     keys: Vec<AgentKeyRecord>,
 }
 
+struct AgentKeyEntry {
+    record: AgentKeyRecord,
+    last_used_ms: AtomicU64,
+}
+
+impl AgentKeyEntry {
+    fn from_record(record: AgentKeyRecord) -> Self {
+        let initial_last_used = record.last_used_ms.unwrap_or(0);
+        Self {
+            record,
+            last_used_ms: AtomicU64::new(initial_last_used),
+        }
+    }
+
+    fn snapshot_record(&self) -> AgentKeyRecord {
+        let mut rec = self.record.clone();
+        let ts = self.last_used_ms.load(Ordering::Relaxed);
+        rec.last_used_ms = (ts > 0).then_some(ts);
+        rec
+    }
+}
+
 pub struct AgentKeyStore {
-    records: RwLock<Vec<AgentKeyRecord>>,
+    records: RwLock<Vec<AgentKeyEntry>>,
     file_path: Option<PathBuf>,
 }
 
@@ -218,6 +243,17 @@ fn set_private_dir_perms(path: &Path) {
 #[cfg(not(unix))]
 fn set_private_dir_perms(_path: &Path) {}
 
+fn open_private_new_file(path: &Path) -> Result<fs::File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn load_keys_from_disk(path: &Path) -> Vec<AgentKeyRecord> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
@@ -238,9 +274,19 @@ fn save_keys_to_disk(path: &Path, records: &[AgentKeyRecord]) -> Result<(), Exch
     })
     .map_err(|e| ExchangeError::Internal(format!("serialize agent keys: {e}")))?;
     let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, payload)
-        .map_err(|e| ExchangeError::Internal(format!("write agent keys temp file: {e}")))?;
-    set_private_file_perms(&tmp);
+    let mut file = open_private_new_file(&tmp)
+        .map_err(|e| ExchangeError::Internal(format!("create agent keys temp file: {e}")))?;
+    if let Err(e) = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(ExchangeError::Internal(format!(
+            "write agent keys temp file: {e}"
+        )));
+    }
+    drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         ExchangeError::Internal(format!("replace agent keys file: {e}"))
@@ -249,13 +295,31 @@ fn save_keys_to_disk(path: &Path, records: &[AgentKeyRecord]) -> Result<(), Exch
     Ok(())
 }
 
+fn prune_revoked_to_cap(records: &mut Vec<AgentKeyRecord>) {
+    while records.len() > MAX_TOTAL_AGENT_KEYS {
+        let oldest_revoked = records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_revoked())
+            .min_by_key(|(_, r)| r.revoked_at_ms.unwrap_or(r.created_at_ms))
+            .map(|(idx, _)| idx);
+        let Some(idx) = oldest_revoked else {
+            break;
+        };
+        records.remove(idx);
+    }
+}
+
 impl AgentKeyStore {
     pub fn new(store_dir: Option<&Path>) -> Self {
         let file_path = store_dir.map(|dir| dir.join(AGENT_KEYS_FILE));
         let records = file_path
             .as_deref()
             .map(load_keys_from_disk)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(AgentKeyEntry::from_record)
+            .collect();
         Self {
             records: RwLock::new(records),
             file_path,
@@ -292,18 +356,20 @@ impl AgentKeyStore {
             .records
             .write()
             .map_err(|_| ExchangeError::Internal("agent key store lock poisoned".into()))?;
-        let active_count = guard.iter().filter(|r| !r.is_revoked()).count();
+        let active_count = guard.iter().filter(|e| !e.record.is_revoked()).count();
         if active_count >= MAX_AGENT_KEYS {
             return Err(ExchangeError::TooManyRequests(format!(
                 "maximum active agent keys ({MAX_AGENT_KEYS}) reached"
             )));
         }
-        let mut next = guard.clone();
+        let mut next: Vec<AgentKeyRecord> =
+            guard.iter().map(AgentKeyEntry::snapshot_record).collect();
         next.push(record.clone());
+        prune_revoked_to_cap(&mut next);
         if let Some(path) = self.file_path.as_deref() {
             save_keys_to_disk(path, &next)?;
         }
-        *guard = next;
+        *guard = next.into_iter().map(AgentKeyEntry::from_record).collect();
         drop(guard);
         Ok((record, plaintext))
     }
@@ -315,17 +381,20 @@ impl AgentKeyStore {
         }
         let candidate_hash = hash_agent_key(trimmed);
         let mut matched: Option<AuthenticatedAgentKey> = None;
-        if let Ok(mut guard) = self.records.write() {
+        if let Ok(guard) = self.records.read() {
             let now = now_ms();
-            for rec in guard.iter_mut() {
-                if rec.is_revoked() {
+            for entry in guard.iter() {
+                if entry.record.is_revoked() {
                     continue;
                 }
-                if constant_time_eq(rec.token_hash.as_bytes(), candidate_hash.as_bytes()) {
-                    rec.last_used_ms = Some(now);
+                if constant_time_eq(
+                    entry.record.token_hash.as_bytes(),
+                    candidate_hash.as_bytes(),
+                ) {
+                    entry.last_used_ms.store(now, Ordering::Relaxed);
                     matched = Some(AuthenticatedAgentKey {
-                        id: rec.id.clone(),
-                        scopes: rec.scopes.clone(),
+                        id: entry.record.id.clone(),
+                        scopes: entry.record.scopes.clone(),
                     });
                 }
             }
@@ -342,7 +411,8 @@ impl AgentKeyStore {
         };
         let mut views: Vec<AgentKeyView> = guard
             .iter()
-            .map(|rec| {
+            .map(|entry| {
+                let rec = entry.snapshot_record();
                 let nicks = active_nicks_by_key
                     .get(&rec.id)
                     .cloned()
@@ -370,7 +440,8 @@ impl AgentKeyStore {
             .records
             .write()
             .map_err(|_| ExchangeError::Internal("agent key store lock poisoned".into()))?;
-        let mut next = guard.clone();
+        let mut next: Vec<AgentKeyRecord> =
+            guard.iter().map(AgentKeyEntry::snapshot_record).collect();
         let Some(rec) = next.iter_mut().find(|r| r.id == target) else {
             return Err(ExchangeError::NotFound(format!(
                 "agent key '{target}' not found"
@@ -383,7 +454,7 @@ impl AgentKeyStore {
         if let Some(path) = self.file_path.as_deref() {
             save_keys_to_disk(path, &next)?;
         }
-        *guard = next;
+        *guard = next.into_iter().map(AgentKeyEntry::from_record).collect();
         drop(guard);
         Ok(updated)
     }
