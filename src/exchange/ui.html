@@ -2193,7 +2193,11 @@
   }
 
   function parseListBlock(lines, startIdx) {
-    const firstMatch = lines[startIdx].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    const listItemRe = /^(\s*)([-*]|\d+\.)\s+([\s\S]*)$/;
+    const firstMatch = lines[startIdx].match(listItemRe);
+    if (!firstMatch) {
+      return { html: `<p class="md-p">${renderInline(lines[startIdx])}</p>`, nextIdx: startIdx + 1 };
+    }
     const baseIndent = firstMatch[1].length;
     const ordered = /^\d+\.$/.test(firstMatch[2]);
     const tag = ordered ? "ol" : "ul";
@@ -2201,7 +2205,7 @@
     let i = startIdx;
 
     while (i < lines.length) {
-      const m = lines[i].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+      const m = lines[i].match(listItemRe);
       if (!m) break;
       const indent = m[1].length;
       const isOrd = /^\d+\.$/.test(m[2]);
@@ -2314,24 +2318,28 @@
   }
 
   function renderMarkdown(text) {
-    const src = String(text || "").replace(/\r\n/g, "\n");
-    const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
-    let out = "";
-    let last = 0;
-    let m;
-    while ((m = fenceRe.exec(src)) !== null) {
-      if (m.index > last) {
-        out += renderBlocks(src.slice(last, m.index));
+    const src = String(text || "").replace(/\r\n?/g, "\n").replace(/[\u2028\u2029]/g, "\n");
+    try {
+      const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = fenceRe.exec(src)) !== null) {
+        if (m.index > last) {
+          out += renderBlocks(src.slice(last, m.index));
+        }
+        const lang = (m[1] || "text").slice(0, 24);
+        const code = m[2].replace(/\n$/, "");
+        out += `<div class="code-block"><div class="code-head"><span class="code-lang">${escapeHtml(lang)}</span><button type="button" class="copy-code-btn">${ICONS.copy}<span>Copy</span></button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
+        last = fenceRe.lastIndex;
       }
-      const lang = (m[1] || "text").slice(0, 24);
-      const code = m[2].replace(/\n$/, "");
-      out += `<div class="code-block"><div class="code-head"><span class="code-lang">${escapeHtml(lang)}</span><button type="button" class="copy-code-btn">${ICONS.copy}<span>Copy</span></button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
-      last = fenceRe.lastIndex;
+      if (last < src.length) {
+        out += renderBlocks(src.slice(last));
+      }
+      return out || `<p class="md-p">${escapeHtml(src)}</p>`;
+    } catch (_) {
+      return `<p class="md-p">${escapeHtml(src)}</p>`;
     }
-    if (last < src.length) {
-      out += renderBlocks(src.slice(last));
-    }
-    return out || `<p class="md-p">${escapeHtml(src)}</p>`;
   }
 
   /* API client */
